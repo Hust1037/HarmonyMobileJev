@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "harmony-mobile-jev"
+version = "0.1.0"
+description = "HarmonyOS NEXT GUI Agent & Dynamic Security Compliance Auditor powered by TypeSafe Jev (System One)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+hmdriver = ["hmdriver2>=0.1.0"]
+typesafe = ["typesafe-sdk>=0.1.0"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+hmjev = "harmony_mobile_jev.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,283 @@
+"""Core typed data structures for harmony-mobile-jev."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from enum import Enum
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Bounds:
+    left: int
+    top: int
+    right: int
+    bottom: int
+
+    @property
+    def width(self) -> int:
+        return max(0, self.right - self.left)
+
+    @property
+    def height(self) -> int:
+        return max(0, self.bottom - self.top)
+
+    @property
+    def area(self) -> int:
+        return self.width * self.height
+
+    @property
+    def center(self) -> tuple[int, int]:
+        return ((self.left + self.right) // 2, (self.top + self.bottom) // 2)
+
+    def to_str(self) -> str:
+        return f"[{self.left},{self.top}][{self.right},{self.bottom}]"
+
+
+@dataclass
+class SanitizerAlert:
+    rule_id: str
+    severity: str  # "HIGH" | "MEDIUM"
+    element_index: int | None
+    snippet: str
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class UIElement:
+    index: int
+    node_type: str
+    text: str
+    element_id: str
+    description: str
+    bounds: Bounds
+    clickable: bool
+    scrollable: bool
+    editable: bool
+    enabled: bool = True
+    checked: bool = False
+    bundle_name: str = ""
+    raw_text_sanitized: bool = False
+
+    def to_compact_str(self) -> str:
+        """Compact single-line representation fed into Jev state."""
+        flags = []
+        if self.clickable:
+            flags.append("click")
+        if self.editable:
+            flags.append("input")
+        if self.scrollable:
+            flags.append("scroll")
+        if self.checked:
+            flags.append("checked")
+        flag_str = ",".join(flags) if flags else "view"
+        label = self.text or self.description or self.element_id or "(unnamed)"
+        id_part = f" id={self.element_id}" if self.element_id else ""
+        return (
+            f"[{self.index}] {self.node_type}({flag_str}) "
+            f'"{label}"{id_part} bounds={self.bounds.to_str()}'
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "node_type": self.node_type,
+            "text": self.text,
+            "element_id": self.element_id,
+            "description": self.description,
+            "bounds": self.bounds.to_str(),
+            "center": list(self.bounds.center),
+            "area": self.bounds.area,
+            "clickable": self.clickable,
+            "scrollable": self.scrollable,
+            "editable": self.editable,
+            "enabled": self.enabled,
+            "checked": self.checked,
+            "raw_text_sanitized": self.raw_text_sanitized,
+        }
+
+
+@dataclass
+class NormalizedScreen:
+    elements: list[UIElement]
+    fingerprint: str
+    foreground_bundle: str = ""
+    foreground_ability: str = ""
+    screen_width: int = 1260
+    screen_height: int = 2720
+    needs_visual_fallback: bool = False
+    visual_fallback_reasons: list[str] = field(default_factory=list)
+    sanitizer_alerts: list[SanitizerAlert] = field(default_factory=list)
+    total_raw_nodes: int = 0
+
+    def find_by_index(self, idx: int) -> UIElement | None:
+        for el in self.elements:
+            if el.index == idx:
+                return el
+        return None
+
+    def to_prompt_state(self, max_elements: int = 80) -> str:
+        lines = [
+            f"Foreground: {self.foreground_bundle or 'unknown'} / {self.foreground_ability or 'unknown'}",
+            f"Screen: {self.screen_width}x{self.screen_height} | InteractiveElements: {len(self.elements)}",
+        ]
+        if self.needs_visual_fallback:
+            lines.append(
+                f"VisualFallbackHint: {', '.join(self.visual_fallback_reasons)}"
+            )
+        lines.append("Elements:")
+        for el in self.elements[:max_elements]:
+            lines.append("  " + el.to_compact_str())
+        return "\n".join(lines)
+
+
+class ActionType(str, Enum):
+    OPEN_APP = "OPEN_APP"
+    TAP = "TAP"
+    TYPE_TEXT = "TYPE_TEXT"
+    SCROLL_DOWN = "SCROLL_DOWN"
+    SCROLL_UP = "SCROLL_UP"
+    BACK = "BACK"
+    WAIT = "WAIT"
+    DONE = "DONE"
+
+
+@dataclass
+class AgentAction:
+    action: ActionType
+    target_index: int | None = None
+    text: str | None = None
+    bundle_name: str | None = None
+    ability_name: str | None = None
+    confidence: float = 1.0
+    source: str = "jev"  # "jev" | "scripted_probe" | "guard" | "fallback"
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action.value,
+            "target_index": self.target_index,
+            "text": self.text,
+            "bundle_name": self.bundle_name,
+            "ability_name": self.ability_name,
+            "confidence": round(self.confidence, 4),
+            "source": self.source,
+            "note": self.note,
+        }
+
+
+@dataclass
+class JevChoiceResult:
+    choice: str
+    probabilities: dict[str, float]
+    confidence: float
+
+
+@dataclass
+class JevNoulResult:
+    noul: float  # Calibrated probability in [0.0, 1.0]
+
+
+@dataclass
+class JevScoreResult:
+    score: float
+    probabilities: dict[str, float]
+    confidence: float
+
+
+@dataclass
+class JevResponse:
+    model: str
+    choices: dict[str, JevChoiceResult] = field(default_factory=dict)
+    nouls: dict[str, JevNoulResult] = field(default_factory=dict)
+    scores: dict[str, JevScoreResult] = field(default_factory=dict)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    latency_ms: float = 0.0
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ComplianceFinding:
+    step: int
+    category: str
+    severity: str  # "HIGH" | "MEDIUM" | "LOW"
+    probability: float
+    evidence: str
+    rule_ref: str  # e.g. "华为应用市场审核指南 7.5 / 工信部26号文"
+    screenshot_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class StepTrace:
+    step: int
+    timestamp: str
+    screen_fingerprint: str
+    foreground_bundle: str
+    element_count: int
+    action: AgentAction
+    executed: bool
+    observe_ms: float
+    decide_ms: float
+    execute_ms: float
+    jev_input_tokens: int = 0
+    jev_nouls: dict[str, float] = field(default_factory=dict)
+    sanitizer_alerts: list[SanitizerAlert] = field(default_factory=list)
+    screenshot_path: str | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step": self.step,
+            "timestamp": self.timestamp,
+            "screen_fingerprint": self.screen_fingerprint,
+            "foreground_bundle": self.foreground_bundle,
+            "element_count": self.element_count,
+            "action": self.action.to_dict(),
+            "executed": self.executed,
+            "latency_ms": {
+                "observe": round(self.observe_ms, 1),
+                "decide": round(self.decide_ms, 1),
+                "execute": round(self.execute_ms, 1),
+            },
+            "jev_input_tokens": self.jev_input_tokens,
+            "jev_nouls": {k: round(v, 4) for k, v in self.jev_nouls.items()},
+            "sanitizer_alerts": [a.to_dict() for a in self.sanitizer_alerts],
+            "screenshot_path": self.screenshot_path,
+            "error": self.error,
+        }
+
+
+@dataclass
+class RunResult:
+    mode: str  # "goal" | "audit"
+    goal: str
+    success: bool
+    stop_reason: str
+    steps: list[StepTrace] = field(default_factory=list)
+    findings: list[ComplianceFinding] = field(default_factory=list)
+    visited_screens: int = 0
+    total_input_tokens: int = 0
+    trace_jsonl_path: str | None = None
+    report_html_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "goal": self.goal,
+            "success": self.success,
+            "stop_reason": self.stop_reason,
+            "total_steps": len(self.steps),
+            "visited_screens": self.visited_screens,
+            "total_input_tokens": self.total_input_tokens,
+            "findings": [f.to_dict() for f in self.findings],
+            "steps": [s.to_dict() for s in self.steps],
+            "trace_jsonl_path": self.trace_jsonl_path,
+            "report_html_path": self.report_html_path,
+        }

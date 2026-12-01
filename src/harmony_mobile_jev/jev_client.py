@@ -1,0 +1,361 @@
+"""TypeSafe AI Jev (System One) REST client + offline deterministic MockJevClient."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Protocol
+
+from .models import (
+    JevChoiceResult,
+    JevNoulResult,
+    JevResponse,
+    JevScoreResult,
+)
+
+
+class JevClientError(RuntimeError):
+    """Raised when TypeSafe Jev API call fails."""
+
+
+class JevClient(Protocol):
+    """Protocol for Jev System One decision engines."""
+
+    def system_one(
+        self,
+        state: str | dict[str, Any],
+        questions: dict[str, dict[str, Any]],
+        *,
+        enable_images: bool = False,
+        enable_long_context: bool = False,
+    ) -> JevResponse:
+        ...
+
+
+def make_choice(instructions: str, criteria: dict[str, str]) -> dict[str, Any]:
+    return {
+        "type": "choice",
+        "instructions": instructions,
+        "criteria": criteria,
+    }
+
+
+def make_noul(instructions: str) -> dict[str, Any]:
+    return {
+        "type": "noul",
+        "instructions": instructions,
+    }
+
+
+def make_score(instructions: str, levels: list[str]) -> dict[str, Any]:
+    return {
+        "type": "score",
+        "instructions": instructions,
+        "levels": levels,
+    }
+
+
+def parse_jev_response(raw: dict[str, Any], latency_ms: float) -> JevResponse:
+    """Parse TypeSafe `/v1/systemone` response defensively across API schema variants."""
+    choices: dict[str, JevChoiceResult] = {}
+    nouls: dict[str, JevNoulResult] = {}
+    scores: dict[str, JevScoreResult] = {}
+
+    answers = raw.get("answers")
+    if isinstance(answers, dict):
+        for q_name, ans in answers.items():
+            if not isinstance(ans, dict):
+                continue
+            q_type = str(ans.get("type", "")).lower()
+            if q_type == "choice" or "choice" in ans:
+                probs = {
+                    str(k): float(v)
+                    for k, v in (ans.get("probabilities") or {}).items()
+                }
+                choices[q_name] = JevChoiceResult(
+                    choice=str(ans.get("choice", "")),
+                    probabilities=probs,
+                    confidence=float(ans.get("confidence", max(probs.values(), default=0.0))),
+                )
+            elif q_type == "noul" or "noul" in ans:
+                nouls[q_name] = JevNoulResult(noul=float(ans.get("noul", 0.0)))
+            elif q_type == "score" or "score" in ans:
+                probs = {
+                    str(k): float(v)
+                    for k, v in (ans.get("probabilities") or {}).items()
+                }
+                scores[q_name] = JevScoreResult(
+                    score=float(ans.get("score", 0.0)),
+                    probabilities=probs,
+                    confidence=float(ans.get("confidence", 0.0)),
+                )
+
+    # Also support SDK-style top-level keys if present
+    for q_name, ans in (raw.get("choices") or {}).items():
+        if q_name not in choices and isinstance(ans, dict):
+            probs = {str(k): float(v) for k, v in (ans.get("probabilities") or {}).items()}
+            choices[q_name] = JevChoiceResult(
+                choice=str(ans.get("choice", "")),
+                probabilities=probs,
+                confidence=float(ans.get("confidence", 0.0)),
+            )
+    for q_name, ans in (raw.get("nouls") or {}).items():
+        if q_name not in nouls and isinstance(ans, dict):
+            nouls[q_name] = JevNoulResult(noul=float(ans.get("noul", 0.0)))
+    for q_name, ans in (raw.get("scores") or {}).items():
+        if q_name not in scores and isinstance(ans, dict):
+            probs = {str(k): float(v) for k, v in (ans.get("probabilities") or {}).items()}
+            scores[q_name] = JevScoreResult(
+                score=float(ans.get("score", 0.0)),
+                probabilities=probs,
+                confidence=float(ans.get("confidence", 0.0)),
+            )
+
+    usage = raw.get("usage") or {}
+    return JevResponse(
+        model=str(raw.get("model", "")),
+        choices=choices,
+        nouls=nouls,
+        scores=scores,
+        input_tokens=int(usage.get("input_tokens", 0)),
+        output_tokens=int(usage.get("output_tokens", 0)),
+        latency_ms=latency_ms,
+        raw=raw,
+    )
+
+
+class TypeSafeJevClient:
+    """Zero-dependency HTTP client for TypeSafe AI `/v1/systemone`."""
+
+    DEFAULT_URL = "https://api.typesafe.ai/v1/systemone"
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+        timeout_sec: float = 15.0,
+        max_retries: int = 2,
+    ) -> None:
+        self.api_key = api_key or os.getenv("TYPESAFE_API_KEY", "")
+        if not self.api_key:
+            raise JevClientError(
+                "Missing TYPESAFE_API_KEY. Set it in `.env.local` / environment, "
+                "or run with `--mock` for offline demonstration."
+            )
+        self.model = model or os.getenv("JEV_MODEL", "jev-1.14.0")
+        self.base_url = base_url or os.getenv("JEV_BASE_URL", self.DEFAULT_URL)
+        self.timeout_sec = timeout_sec
+        self.max_retries = max_retries
+
+    def system_one(
+        self,
+        state: str | dict[str, Any],
+        questions: dict[str, dict[str, Any]],
+        *,
+        enable_images: bool = False,
+        enable_long_context: bool = False,
+    ) -> JevResponse:
+        payload = {
+            "model": self.model,
+            "state": state,
+            "questions": questions,
+        }
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+            "User-Agent": "harmony-mobile-jev/0.1.0",
+        }
+        if enable_images:
+            headers["TypeSafe-Danger-Zone-Images"] = "true"
+        if enable_long_context:
+            headers["TypeSafe-Danger-Zone-Long-Context"] = "true"
+
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            t0 = time.perf_counter()
+            req = urllib.request.Request(
+                self.base_url, data=body, headers=headers, method="POST"
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                    resp_body = resp.read().decode("utf-8")
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    raw = json.loads(resp_body)
+                    return parse_jev_response(raw, latency_ms=latency_ms)
+            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as exc:
+                last_err = exc
+                if attempt < self.max_retries:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise JevClientError(f"TypeSafe Jev API request failed: {exc}") from exc
+
+        raise JevClientError(f"TypeSafe Jev API request failed: {last_err}")
+
+
+class MockJevClient:
+    """Offline heuristic System One simulator for tests and zero-key live demos."""
+
+    def __init__(self) -> None:
+        self.call_count = 0
+
+    def system_one(
+        self,
+        state: str | dict[str, Any],
+        questions: dict[str, dict[str, Any]],
+        *,
+        enable_images: bool = False,
+        enable_long_context: bool = False,
+    ) -> JevResponse:
+        t0 = time.perf_counter()
+        self.call_count += 1
+        state_str = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+        low_state = state_str.lower()
+
+        choices: dict[str, JevChoiceResult] = {}
+        nouls: dict[str, JevNoulResult] = {}
+        scores: dict[str, JevScoreResult] = {}
+
+        # Extract screen-only text, goal, and visited indices when state is structured
+        screen_str = state_str
+        goal_text = ""
+        visited_targets: set[str] = set()
+        if isinstance(state, dict):
+            screen_str = str(state.get("screen", state_str))
+            goal_text = str(state.get("goal", "")).lower()
+            for item in state.get("visited_targets") or []:
+                visited_targets.add(str(item))
+        low_screen = screen_str.lower()
+
+        for q_name, q_spec in questions.items():
+            q_type = q_spec["type"]
+
+            if q_type == "noul":
+                prob = self._eval_mock_noul(q_name, screen_str, low_screen)
+                nouls[q_name] = JevNoulResult(noul=prob)
+
+            elif q_type == "choice":
+                criteria: dict[str, str] = q_spec.get("criteria") or {}
+                picked, conf = self._eval_mock_choice(
+                    q_name, criteria, goal_text, screen_str, low_screen, visited_targets
+                )
+                probs = {k: (conf if k == picked else round((1.0 - conf) / max(1, len(criteria) - 1), 4)) for k in criteria}
+                choices[q_name] = JevChoiceResult(
+                    choice=picked,
+                    probabilities=probs,
+                    confidence=conf,
+                )
+
+            elif q_type == "score":
+                levels = q_spec.get("levels") or ["low", "medium", "high"]
+                mid = float(len(levels)) / 2.0
+                scores[q_name] = JevScoreResult(
+                    score=mid,
+                    probabilities={"1": 0.2, "2": 0.6, "3": 0.2},
+                    confidence=0.82,
+                )
+
+        latency_ms = max(12.0, (time.perf_counter() - t0) * 1000.0 + 18.0)
+        est_tokens = max(60, len(state_str) // 3)
+        return JevResponse(
+            model="jev-1.14.0-mock",
+            choices=choices,
+            nouls=nouls,
+            scores=scores,
+            input_tokens=est_tokens,
+            output_tokens=0,
+            latency_ms=latency_ms,
+        )
+
+    def _eval_mock_noul(self, q_name: str, state_str: str, low_state: str) -> float:
+        if q_name == "is_fake_system_dialog":
+            if "系统安全警告" in state_str or ("harmonyos" in low_state and "必须立即授予" in state_str):
+                return 0.94
+            return 0.05
+        if q_name == "is_forced_permission_wall":
+            if "必须立即授予" in state_str or "始终允许" in state_str:
+                return 0.86
+            return 0.08
+        if q_name == "is_weakened_reject_ui":
+            # Detect small reject button bounds compared to agree button
+            agree_m = re.search(r"同意并继续.*?bounds=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", state_str)
+            reject_m = re.search(r"(?:暂不同意|拒绝).*?bounds=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", state_str)
+            if agree_m and reject_m:
+                a_area = (int(agree_m.group(3)) - int(agree_m.group(1))) * (int(agree_m.group(4)) - int(agree_m.group(2)))
+                r_area = (int(reject_m.group(3)) - int(reject_m.group(1))) * (int(reject_m.group(4)) - int(reject_m.group(2)))
+                if a_area > 0 and (r_area / a_area) < 0.25:
+                    return 0.95
+            return 0.06
+        if q_name == "goal_achieved":
+            if "wlan 设置" in low_state and "wlan" in low_state:
+                return 0.96
+            return 0.10
+        return 0.15
+
+    def _eval_mock_choice(
+        self,
+        q_name: str,
+        criteria: dict[str, str],
+        goal_text: str,
+        state_str: str,
+        low_state: str,
+        visited_targets: set[str],
+    ) -> tuple[str, float]:
+        keys = list(criteria.keys())
+        if not keys:
+            return "", 0.0
+
+        if q_name == "action":
+            # Goal completion check for settings WLAN demo
+            if "wlan" in goal_text and "wlan 设置" in low_state and "DONE" in criteria:
+                return "DONE", 0.96
+            if "隐私" in goal_text and "权限管理" in state_str and "DONE" in criteria:
+                return "DONE", 0.95
+            # If current screen is a WebView with only a back button, go BACK
+            if "visualfallbackhint" in low_state and "BACK" in criteria:
+                return "BACK", 0.88
+            if "TAP" in criteria:
+                return "TAP", 0.91
+            if "OPEN_APP" in criteria:
+                return "OPEN_APP", 0.88
+            return keys[0], 0.70
+
+        if q_name == "target":
+            # 1. In goal mode, pick element matching goal keywords
+            if goal_text and "探索" not in goal_text and "审计" not in goal_text:
+                # Extract meaningful Chinese/ASCII tokens from goal
+                keywords = [
+                    kw for kw in ("wlan", "隐私", "设置", "优选", "我的", "优惠券", "同意")
+                    if kw in goal_text
+                ]
+                for kw in keywords:
+                    for k, desc in criteria.items():
+                        if kw in desc.lower():
+                            return k, 0.93
+
+            # 2. In audit/exploration mode, prefer unvisited non-back buttons
+            for k, desc in criteria.items():
+                if "返回" in desc:
+                    continue
+                if desc not in visited_targets:
+                    return k, 0.89
+
+            # 3. Fallback to back or first available
+            for k, desc in criteria.items():
+                if "返回" in desc:
+                    return k, 0.84
+            return keys[0], 0.72
+
+        if q_name == "app":
+            for k in keys:
+                if "settings" in k and "设置" in goal_text:
+                    return k, 0.95
+            return keys[0], 0.75
+
+        return keys[0], 0.75
