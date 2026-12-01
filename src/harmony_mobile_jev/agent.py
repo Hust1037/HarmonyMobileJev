@@ -20,6 +20,7 @@ from .drivers.base import HarmonyDriver
 from .grid_overlay import draw_grid_overlay, grid_cell_to_xy
 from .jev_client import JevClient, make_choice, make_noul
 from .llm_client import LLMClient, LLMDecision
+from .ocr_extractor import OcrBackend, build_default_ocr_backend, ocr_image_to_screen
 from .models import (
     ActionType,
     AgentAction,
@@ -52,7 +53,8 @@ class HarmonyMobileJevAgent:
         jev_client: JevClient | None = None,
         *,
         llm_client: LLMClient | None = None,
-        brain: str = "jev",  # "jev" | "llm" | "hybrid" | "grid_vlm"
+        ocr_backend: OcrBackend | None = None,
+        brain: str = "jev",  # "jev" | "llm" | "hybrid" | "grid_vlm" | "ocr_hybrid"
         hybrid_conf_threshold: float = 0.72,
         grid_cols: int = 6,
         grid_rows: int = 12,
@@ -62,9 +64,9 @@ class HarmonyMobileJevAgent:
         trace_dir: Path | None = None,
         noul_threshold: float = 0.75,
     ) -> None:
-        if brain not in {"jev", "llm", "hybrid", "grid_vlm"}:
+        if brain not in {"jev", "llm", "hybrid", "grid_vlm", "ocr_hybrid"}:
             raise ValueError(f"Unsupported brain mode: {brain}")
-        if brain in {"jev", "hybrid"} and jev_client is None:
+        if brain in {"jev", "hybrid", "ocr_hybrid"} and jev_client is None:
             raise ValueError(f"`jev_client` is required for brain='{brain}'")
         if brain in {"llm", "hybrid", "grid_vlm"} and llm_client is None:
             raise ValueError(f"`llm_client` is required for brain='{brain}'")
@@ -72,13 +74,14 @@ class HarmonyMobileJevAgent:
         self.driver = driver
         self.jev = jev_client
         self.llm = llm_client
+        self.ocr_backend = ocr_backend
         self.brain = brain
         self.hybrid_conf_threshold = hybrid_conf_threshold
         self.grid_cols = grid_cols
         self.grid_rows = grid_rows
         self.max_steps = max_steps
         self.step_delay_sec = step_delay_sec
-        self.capture_screenshots = capture_screenshots or (brain == "grid_vlm")
+        self.capture_screenshots = capture_screenshots or (brain in {"grid_vlm", "ocr_hybrid"})
         self.trace_dir = trace_dir
         self.noul_threshold = noul_threshold
 
@@ -242,6 +245,19 @@ class HarmonyMobileJevAgent:
         )
         return action, dec
 
+    def _observe_ocr_only(self, step: int) -> tuple[NormalizedScreen, str, float]:
+        """Path 1 observation: Screenshot -> Local OCR -> Virtual NormalizedScreen."""
+        t0 = time.perf_counter()
+        base_dir = self.trace_dir or Path("traces") / "ocr_tmp"
+        raw_shot = base_dir / "screenshots" / f"step_{step:02d}.png"
+        saved = self.driver.screenshot(raw_shot)
+        if not saved or not saved.is_file():
+            raise RuntimeError("ocr_hybrid mode requires device screenshot, but screenshot() returned None")
+        if self.ocr_backend is None:
+            self.ocr_backend = build_default_ocr_backend()
+        screen = ocr_image_to_screen(saved, self.ocr_backend)
+        return screen, str(saved), (time.perf_counter() - t0) * 1000.0
+
     def _observe_grid_only(self, step: int) -> tuple[NormalizedScreen, str, float]:
         """Pure-vision observation for Flutter/XComponent apps: NO dumpLayout call."""
         t0 = time.perf_counter()
@@ -321,7 +337,7 @@ class HarmonyMobileJevAgent:
             self.driver.start_app(start_bundle)
             time.sleep(self.step_delay_sec)
 
-        installed_apps = [] if self.brain == "grid_vlm" else self.driver.list_installed_apps()
+        installed_apps = [] if self.brain in {"grid_vlm", "ocr_hybrid"} else self.driver.list_installed_apps()
         steps: list[StepTrace] = []
         visited_fps: set[str] = set()
         visited_targets: list[str] = []
@@ -333,6 +349,8 @@ class HarmonyMobileJevAgent:
         for step_num in range(1, self.max_steps + 1):
             if self.brain == "grid_vlm":
                 screen, shot_path, obs_ms = self._observe_grid_only(step_num)
+            elif self.brain == "ocr_hybrid":
+                screen, shot_path, obs_ms = self._observe_ocr_only(step_num)
             else:
                 screen, obs_ms = self._observe()
                 shot_path = self._save_step_screenshot(step_num)
@@ -377,6 +395,7 @@ class HarmonyMobileJevAgent:
                     ActionType.SCROLL_DOWN.value: "Scroll down to reveal more content",
                     ActionType.SCROLL_UP.value: "Scroll up to earlier content",
                     ActionType.BACK.value: "Navigate back to the previous page",
+                    ActionType.HOME.value: "Return directly to the HarmonyOS home screen / launcher",
                     ActionType.DONE.value: "The goal has already been fully achieved on the current screen",
                 }
                 if installed_apps and screen.foreground_bundle in self.LAUNCHER_BUNDLES:
@@ -425,9 +444,9 @@ class HarmonyMobileJevAgent:
                 elif chosen_act == ActionType.OPEN_APP and "app" in jev_resp.choices:
                     bundle_name = jev_resp.choices["app"].choice
 
-                # Hybrid escalation to System Two (LLM/VLM) when Jev is uncertain, stuck, or in WebView
+                # Hybrid / OCR-Hybrid escalation to System Two (Grid+VLM) when Jev is uncertain, stuck, or OCR blind
                 escalate_reasons: list[str] = []
-                if self.brain == "hybrid":
+                if self.brain in {"hybrid", "ocr_hybrid"}:
                     if screen.needs_visual_fallback:
                         escalate_reasons.append("visual_fallback")
                     if conf < self.hybrid_conf_threshold:
@@ -436,15 +455,30 @@ class HarmonyMobileJevAgent:
                         escalate_reasons.append("stuck_loop")
 
                 if escalate_reasons and self.llm is not None:
-                    action, llm_dec = self._decide_with_llm(
-                        mode="goal",
-                        goal=goal,
-                        screen=screen,
-                        steps=steps,
-                        installed_apps=installed_apps,
-                        shot_path=shot_path,
-                        hybrid_hint=",".join(escalate_reasons),
-                    )
+                    if self.brain == "ocr_hybrid" and shot_path:
+                        base_dir = self.trace_dir or Path("traces") / "ocr_tmp"
+                        grid_shot = base_dir / "screenshots" / f"step_{step_num:02d}_grid.jpg"
+                        draw_grid_overlay(
+                            Path(shot_path), grid_shot, cols=self.grid_cols, rows=self.grid_rows
+                        )
+                        action, llm_dec = self._decide_with_grid_vlm(
+                            mode="goal",
+                            goal=goal,
+                            screen=screen,
+                            steps=steps,
+                            grid_shot_path=str(grid_shot),
+                        )
+                        action.note = f"[{'|'.join(escalate_reasons)}] {action.note}".strip()
+                    else:
+                        action, llm_dec = self._decide_with_llm(
+                            mode="goal",
+                            goal=goal,
+                            screen=screen,
+                            steps=steps,
+                            installed_apps=installed_apps,
+                            shot_path=shot_path,
+                            hybrid_hint=",".join(escalate_reasons),
+                        )
                     llm_in_tok = llm_dec.input_tokens
                     llm_out_tok = llm_dec.output_tokens
                     decide_ms += llm_dec.latency_ms
@@ -555,9 +589,12 @@ class HarmonyMobileJevAgent:
                 findings.append(f)
 
         for step_num in range(1, self.max_steps + 1):
-            screen, obs_ms = self._observe()
+            if self.brain == "ocr_hybrid":
+                screen, shot_path, obs_ms = self._observe_ocr_only(step_num)
+            else:
+                screen, obs_ms = self._observe()
+                shot_path = self._save_step_screenshot(step_num)
             visited_fps.add(screen.fingerprint)
-            shot_path = self._save_step_screenshot(step_num)
 
             # 1. Surface any L1 sanitizer anti-hijack / forged-policy alerts as security findings
             for alert in screen.sanitizer_alerts:

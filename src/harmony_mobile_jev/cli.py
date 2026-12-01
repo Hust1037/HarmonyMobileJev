@@ -179,8 +179,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--brain",
             default="jev",
-            choices=["jev", "llm", "hybrid", "grid_vlm"],
-            help="决策引擎模式：jev | llm | hybrid | grid_vlm (纯截屏+网格视觉模式，零控件树依赖)",
+            choices=["jev", "llm", "hybrid", "grid_vlm", "ocr_hybrid"],
+            help="决策引擎模式：jev | llm | hybrid | grid_vlm | ocr_hybrid (路径一：截图OCR+Jev优先，Grid+VLM兜底)",
         )
         p.add_argument("--llm-provider", choices=["anthropic", "openai"], help="传统 LLM 协议类型")
         p.add_argument("--llm-model", help="传统 LLM 模型名称（默认读取 ~/.claude/settings.json 或环境变量）")

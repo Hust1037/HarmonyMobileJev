@@ -331,7 +331,7 @@ class MockJevClient:
             if goal_text and "探索" not in goal_text and "审计" not in goal_text:
                 # Extract meaningful Chinese/ASCII tokens from goal
                 keywords = [
-                    kw for kw in ("wlan", "隐私", "设置", "优选", "我的", "优惠券", "同意")
+                    kw for kw in ("wlan", "settings", "隐私", "设置", "优选", "我的", "优惠券", "同意")
                     if kw in goal_text
                 ]
                 for kw in keywords:
