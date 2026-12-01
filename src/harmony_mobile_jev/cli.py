@@ -119,16 +119,23 @@ def cmd_run(args: argparse.Namespace) -> int:
     res = agent.run_goal(goal=args.goal, start_bundle=args.bundle)
     print(f"目标：{res.goal} | 决策模式：{res.brain}")
     print(f"状态：{'成功' if res.success else '未完成'} ({res.stop_reason})")
+    srv_summary = (
+        f" | 纯服务端均耗时：{res.avg_server_decide_ms:.0f}ms (不含RTT)"
+        if res.avg_server_decide_ms is not None
+        else ""
+    )
     print(
         f"步数：{len(res.steps)} | 覆盖页面：{res.visited_screens} | "
+        f"客户端均耗时：{res.avg_decide_ms:.0f}ms{srv_summary} | "
         f"Jev Tokens：{res.total_input_tokens} | LLM Tokens：{res.total_llm_tokens}"
     )
     for s in res.steps:
         loc = f"cell={s.action.grid_cell}" if s.action.grid_cell else f"idx={s.action.target_index}"
+        srv_part = f", srv={s.server_decide_ms:.0f}ms" if s.server_decide_ms is not None else ""
         print(
             f"  Step {s.step:02d} | {s.foreground_bundle} | "
             f"[{s.action.source}] {s.action.action.value}({loc}, conf={s.action.confidence:.2f}) "
-            f"| decide={s.decide_ms:.0f}ms"
+            f"| decide={s.decide_ms:.0f}ms{srv_part}"
         )
     if res.report_html_path:
         print(f"报告已生成：{res.report_html_path}")
@@ -152,8 +159,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
     )
     res = agent.run_security_audit(bundle_name=args.bundle, ability_name=args.ability)
     print(f"审计目标：{args.bundle} | 决策模式：{res.brain}")
+    srv_summary = (
+        f" | 纯服务端均耗时：{res.avg_server_decide_ms:.0f}ms (不含RTT)"
+        if res.avg_server_decide_ms is not None
+        else ""
+    )
     print(
         f"步数：{len(res.steps)} | 覆盖页面：{res.visited_screens} | "
+        f"客户端均耗时：{res.avg_decide_ms:.0f}ms{srv_summary} | "
         f"Jev Tokens：{res.total_input_tokens} | LLM Tokens：{res.total_llm_tokens}"
     )
     print(f"检出安全/合规风险：{len(res.findings)} 项")

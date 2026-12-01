@@ -59,6 +59,7 @@ def _render_html_report(result: RunResult) -> str:
         )
         nouls_str = ", ".join(f"{k}={v:.2f}" for k, v in s.jev_nouls.items()) or "-"
         alerts_str = ", ".join(a.rule_id for a in s.sanitizer_alerts) or "-"
+        srv_part = f" / srv {s.server_decide_ms:.0f}ms" if s.server_decide_ms is not None else ""
         step_rows.append(
             f"<tr>"
             f"<td>#{s.step}</td>"
@@ -67,12 +68,13 @@ def _render_html_report(result: RunResult) -> str:
             f"<td><strong>{html.escape(act.action.value)}</strong> ({html.escape(target_str)})"
             f"<br><span class='muted'>{html.escape(act.source)} · conf={act.confidence:.2f}"
             f"{(' · ' + html.escape(act.note)) if act.note else ''}</span></td>"
-            f"<td>obs {s.observe_ms:.0f}ms / jev {s.decide_ms:.0f}ms / exec {s.execute_ms:.0f}ms</td>"
+            f"<td>obs {s.observe_ms:.0f}ms / decide {s.decide_ms:.0f}ms{srv_part} / exec {s.execute_ms:.0f}ms</td>"
             f"<td><code>{html.escape(nouls_str)}</code></td>"
             f"<td><code>{html.escape(alerts_str)}</code></td>"
             f"</tr>"
         )
 
+    avg_srv_str = f"{result.avg_server_decide_ms:.0f}ms" if result.avg_server_decide_ms is not None else "-"
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -106,7 +108,7 @@ def _render_html_report(result: RunResult) -> str:
     <div class="kpis">
       <div class="card"><div class="kpi-v">{len(result.steps)}</div><div class="kpi-l">执行步数</div></div>
       <div class="card"><div class="kpi-v">{result.visited_screens}</div><div class="kpi-l">覆盖唯一页面数</div></div>
-      <div class="card"><div class="kpi-v">{len(result.findings)}</div><div class="kpi-l">安全/合规发现数</div></div>
+      <div class="card"><div class="kpi-v">{result.avg_decide_ms:.0f}ms / {avg_srv_str}</div><div class="kpi-l">均决策耗时 (含网 / 纯服务端)</div></div>
       <div class="card"><div class="kpi-v">{result.total_input_tokens} / {result.total_llm_tokens}</div><div class="kpi-l">Jev / LLM 累计 Tokens</div></div>
     </div>
 

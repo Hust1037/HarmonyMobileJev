@@ -59,7 +59,11 @@ def make_score(instructions: str, levels: list[str]) -> dict[str, Any]:
     }
 
 
-def parse_jev_response(raw: dict[str, Any], latency_ms: float) -> JevResponse:
+def parse_jev_response(
+    raw: dict[str, Any],
+    latency_ms: float,
+    server_latency_ms: float | None = None,
+) -> JevResponse:
     """Parse TypeSafe `/v1/systemone` response defensively across API schema variants."""
     choices: dict[str, JevChoiceResult] = {}
     nouls: dict[str, JevNoulResult] = {}
@@ -116,6 +120,12 @@ def parse_jev_response(raw: dict[str, Any], latency_ms: float) -> JevResponse:
             )
 
     usage = raw.get("usage") or {}
+    srv_ms = server_latency_ms
+    if srv_ms is None:
+        for k in ("server_latency_ms", "inference_ms", "latency_ms"):
+            if raw.get(k) is not None:
+                srv_ms = float(raw[k])
+                break
     return JevResponse(
         model=str(raw.get("model", "")),
         choices=choices,
@@ -124,6 +134,7 @@ def parse_jev_response(raw: dict[str, Any], latency_ms: float) -> JevResponse:
         input_tokens=int(usage.get("input_tokens", 0)),
         output_tokens=int(usage.get("output_tokens", 0)),
         latency_ms=latency_ms,
+        server_latency_ms=srv_ms,
         raw=raw,
     )
 
@@ -190,7 +201,9 @@ class TypeSafeJevClient:
                     resp_body = resp.read().decode("utf-8")
                     latency_ms = (time.perf_counter() - t0) * 1000.0
                     raw = json.loads(resp_body)
-                    return parse_jev_response(raw, latency_ms=latency_ms)
+                    hdr_ms = resp.headers.get("X-Inference-Latency-Ms")
+                    srv_ms = float(hdr_ms) if hdr_ms else None
+                    return parse_jev_response(raw, latency_ms=latency_ms, server_latency_ms=srv_ms)
             except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as exc:
                 last_err = exc
                 if attempt < self.max_retries:

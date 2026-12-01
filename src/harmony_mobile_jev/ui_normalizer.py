@@ -341,10 +341,13 @@ def normalize_harmony_layout(
             )
         )
 
-    # Flag visual fallback if interactive elements are suspiciously sparse
+    # Flag visual fallback only if interactive elements are sparse (e.g. unadapted Flutter/Game)
     interactive_count = sum(1 for e in elements if e.clickable or e.editable)
     if raw_nodes_count > 0 and interactive_count == 0 and not visual_fallback_reasons:
         visual_fallback_reasons.append("No interactive ArkUI elements found in dumpLayout")
+    elif interactive_count > 3 and visual_fallback_reasons:
+        # App already exposes rich Semantics / child controls despite XComponent/Web container
+        visual_fallback_reasons = []
 
     # Compute deterministic screen fingerprint (for loop/crash/coverage tracking)
     fp_parts = [foreground_bundle, foreground_ability] + [

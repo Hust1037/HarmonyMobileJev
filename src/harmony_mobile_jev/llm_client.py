@@ -41,6 +41,7 @@ class LLMDecision:
     input_tokens: int = 0
     output_tokens: int = 0
     latency_ms: float = 0.0
+    server_latency_ms: float | None = None
     model: str = ""
     raw_text: str = ""
 
@@ -98,6 +99,7 @@ def _build_system_prompt(mode: str, grid_mode: bool = False) -> str:
             "Allowed actions:\n"
             "- TAP: tap the center of `grid_cell` (e.g. \"A2\"). If the target sits near an edge/corner of a cell, "
             "you may optionally add a sub-offset suffix: .T (top), .B (bottom), .L (left), .R (right), .TL, .TR, .BL, .BR (e.g. \"D8.B\").\n"
+            "  Note: The top half of row 1 (A1..F1) is usually the OS status bar; for top search bars or back arrows near the bottom of row 1, use `.B` (e.g. `C1.B`, `A1.B`).\n"
             "- TYPE_TEXT: tap `grid_cell` and type `text`.\n"
             "- SCROLL_DOWN: scroll down to reveal items below.\n"
             "- SCROLL_UP: scroll up.\n"
@@ -171,7 +173,7 @@ class GenerativeLLMClient:
         api_key: str | None = None,
         base_url: str | None = None,
         model: str | None = None,
-        timeout_sec: float = 45.0,
+        timeout_sec: float = 90.0,
         enable_vision: bool = True,
     ) -> None:
         claude_env = load_claude_settings_env()
@@ -260,24 +262,36 @@ class GenerativeLLMClient:
                 media_type = "image/jpeg"
 
         t0 = time.perf_counter()
-        try:
-            raw_text, in_tok, out_tok = self._call_api(
-                sys_prompt, user_prompt, img_b64, media_type=media_type
+        raw_text = ""
+        in_tok = 0
+        out_tok = 0
+        srv_ms: float | None = None
+        parsed: dict[str, Any] | None = None
+        for attempt in range(2):
+            prompt_to_send = user_prompt if attempt == 0 else (
+                user_prompt + "\n\nCRITICAL: Be very brief in thinking and output ONLY the JSON object immediately."
             )
-        except LLMClientError:
-            # If multimodal image block was rejected by a text-only endpoint, retry text-only
-            if img_b64 is not None and not grid_mode:
-                raw_text, in_tok, out_tok = self._call_api(
-                    sys_prompt, user_prompt, None, media_type=media_type
+            try:
+                raw_text, in_tok, out_tok, srv_ms = self._call_api(
+                    sys_prompt, prompt_to_send, img_b64, media_type=media_type
                 )
-            else:
-                raise
+            except LLMClientError:
+                if img_b64 is not None and not grid_mode:
+                    raw_text, in_tok, out_tok, srv_ms = self._call_api(
+                        sys_prompt, prompt_to_send, None, media_type=media_type
+                    )
+                else:
+                    raise
+            try:
+                parsed = _extract_json_object(raw_text)
+                break
+            except Exception as exc:
+                if attempt == 1:
+                    raise LLMClientError(
+                        f"Failed to parse JSON from LLM response: {raw_text[:240]}"
+                    ) from exc
+        assert parsed is not None
         latency_ms = (time.perf_counter() - t0) * 1000.0
-
-        try:
-            parsed = _extract_json_object(raw_text)
-        except Exception as exc:
-            raise LLMClientError(f"Failed to parse JSON from LLM response: {raw_text[:240]}") from exc
 
         tap_xy = parsed.get("tap_xy")
         xy_tuple = (
@@ -298,6 +312,7 @@ class GenerativeLLMClient:
             input_tokens=in_tok,
             output_tokens=out_tok,
             latency_ms=latency_ms,
+            server_latency_ms=srv_ms,
             model=self.model,
             raw_text=raw_text,
         )
@@ -309,7 +324,7 @@ class GenerativeLLMClient:
         img_b64: str | None,
         *,
         media_type: str = "image/png",
-    ) -> tuple[str, int, int]:
+    ) -> tuple[str, int, int, float | None]:
         if self.provider == "anthropic":
             url = (
                 self.base_url
@@ -334,7 +349,7 @@ class GenerativeLLMClient:
 
             payload = {
                 "model": self.model,
-                "max_tokens": 2048,
+                "max_tokens": 4096,
                 "temperature": 0.1,
                 "system": sys_prompt,
                 "messages": [{"role": "user", "content": content}],
@@ -346,17 +361,19 @@ class GenerativeLLMClient:
                 "anthropic-version": "2023-06-01",
                 "User-Agent": "harmony-mobile-jev/0.2.0",
             }
-            raw = self._post_json(url, payload, headers)
+            raw, resp_hdrs = self._post_json(url, payload, headers)
             text_blocks = [
                 blk.get("text", "")
                 for blk in (raw.get("content") or [])
                 if isinstance(blk, dict) and blk.get("type") == "text"
             ]
             usage = raw.get("usage") or {}
+            srv_ms = _extract_server_latency(raw, resp_hdrs)
             return (
                 "\n".join(text_blocks),
                 int(usage.get("input_tokens", 0)),
                 int(usage.get("output_tokens", 0)),
+                srv_ms,
             )
 
         # OpenAI-compatible Chat Completions
@@ -388,31 +405,58 @@ class GenerativeLLMClient:
             "Authorization": f"Bearer {self.api_key}",
             "User-Agent": "harmony-mobile-jev/0.2.0",
         }
-        raw = self._post_json(url, payload, headers)
+        raw, resp_hdrs = self._post_json(url, payload, headers)
         choices = raw.get("choices") or []
         msg_text = ""
         if choices:
             msg_text = str((choices[0].get("message") or {}).get("content") or "")
         usage = raw.get("usage") or {}
+        srv_ms = _extract_server_latency(raw, resp_hdrs)
         return (
             msg_text,
             int(usage.get("prompt_tokens", 0)),
             int(usage.get("completion_tokens", 0)),
+            srv_ms,
         )
 
     def _post_json(
         self, url: str, payload: dict[str, Any], headers: dict[str, str]
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, str]]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        last_err: Exception | None = None
+        for attempt in range(2):
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                    hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                    return json.loads(resp.read().decode("utf-8")), hdrs
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")[:300]
+                raise LLMClientError(f"LLM HTTP {exc.code} from {url}: {err_body}") from exc
+            except (urllib.error.URLError, TimeoutError) as exc:
+                last_err = exc
+                if attempt == 0:
+                    time.sleep(0.8)
+                    continue
+                raise LLMClientError(f"LLM request failed ({url}): {exc}") from exc
+        raise LLMClientError(f"LLM request failed ({url}): {last_err}")
+
+
+def _extract_server_latency(raw: dict[str, Any], headers: dict[str, str]) -> float | None:
+    """Extract pure server GPU inference time (excluding network RTT)."""
+    hdr_val = headers.get("x-inference-latency-ms") or headers.get("x-server-latency-ms")
+    if hdr_val:
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:300]
-            raise LLMClientError(f"LLM HTTP {exc.code} from {url}: {err_body}") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
-            raise LLMClientError(f"LLM request failed ({url}): {exc}") from exc
+            return float(hdr_val)
+        except ValueError:
+            pass
+    for key in ("server_latency_ms", "inference_ms", "latency_ms"):
+        if raw.get(key) is not None:
+            try:
+                return float(raw[key])
+            except (TypeError, ValueError):
+                pass
+    return None
 
 
 class MockLLMClient:

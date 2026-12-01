@@ -38,6 +38,14 @@ REJECT_RE = re.compile(r"(不同意|暂不同意|拒绝|退出|仅浏览|暂不|
 PRIVACY_CONTEXT_RE = re.compile(r"(隐私政策|隐私声明|用户协议|个人信息保护)")
 
 
+def _compute_avg_latencies(steps: list[StepTrace]) -> tuple[float, float | None]:
+    decide_vals = [s.decide_ms for s in steps if s.decide_ms > 0]
+    avg_d = sum(decide_vals) / len(decide_vals) if decide_vals else 0.0
+    srv_vals = [s.server_decide_ms for s in steps if s.server_decide_ms is not None]
+    avg_srv = (sum(srv_vals) / len(srv_vals)) if srv_vals else None
+    return avg_d, avg_srv
+
+
 class HarmonyMobileJevAgent:
     """HarmonyOS NEXT GUI agent & dynamic privacy/security compliance auditor."""
 
@@ -361,6 +369,7 @@ class HarmonyMobileJevAgent:
             llm_in_tok = 0
             llm_out_tok = 0
             decide_ms = 0.0
+            server_decide_ms: float | None = None
             action: AgentAction | None = None
 
             if self.brain == "grid_vlm":
@@ -375,6 +384,7 @@ class HarmonyMobileJevAgent:
                 llm_in_tok = llm_dec.input_tokens
                 llm_out_tok = llm_dec.output_tokens
                 decide_ms = llm_dec.latency_ms
+                server_decide_ms = llm_dec.server_latency_ms
             elif self.brain == "llm":
                 action, llm_dec = self._decide_with_llm(
                     mode="goal",
@@ -387,6 +397,7 @@ class HarmonyMobileJevAgent:
                 llm_in_tok = llm_dec.input_tokens
                 llm_out_tok = llm_dec.output_tokens
                 decide_ms = llm_dec.latency_ms
+                server_decide_ms = llm_dec.server_latency_ms
             else:
                 assert self.jev is not None
                 interactive_criteria = self._build_interactive_criteria(screen)
@@ -429,6 +440,8 @@ class HarmonyMobileJevAgent:
                 jev_resp = self.jev.system_one(state_payload, questions)
                 jev_in_tok = jev_resp.input_tokens
                 decide_ms = jev_resp.latency_ms
+                server_decide_ms = jev_resp.server_latency_ms
+                server_decide_ms = jev_resp.server_latency_ms
 
                 act_res = jev_resp.choices.get("action")
                 chosen_act = ActionType(act_res.choice) if act_res and act_res.choice in ActionType._value2member_map_ else ActionType.WAIT
@@ -482,6 +495,10 @@ class HarmonyMobileJevAgent:
                     llm_in_tok = llm_dec.input_tokens
                     llm_out_tok = llm_dec.output_tokens
                     decide_ms += llm_dec.latency_ms
+                    if llm_dec.server_latency_ms is not None:
+                        server_decide_ms = (server_decide_ms or 0.0) + llm_dec.server_latency_ms
+                    if llm_dec.server_latency_ms is not None:
+                        server_decide_ms = (server_decide_ms or 0.0) + llm_dec.server_latency_ms
                 else:
                     action = AgentAction(
                         action=chosen_act,
@@ -522,6 +539,7 @@ class HarmonyMobileJevAgent:
                     executed=executed,
                     observe_ms=obs_ms,
                     decide_ms=decide_ms,
+                    server_decide_ms=server_decide_ms,
                     execute_ms=exec_ms,
                     jev_input_tokens=jev_in_tok,
                     llm_input_tokens=llm_in_tok,
@@ -540,6 +558,7 @@ class HarmonyMobileJevAgent:
             if self.step_delay_sec > 0:
                 time.sleep(self.step_delay_sec)
 
+        avg_d, avg_srv = _compute_avg_latencies(steps)
         result = RunResult(
             mode="goal",
             brain=self.brain,
@@ -550,6 +569,8 @@ class HarmonyMobileJevAgent:
             visited_screens=len(visited_fps),
             total_input_tokens=total_jev_tokens,
             total_llm_tokens=total_llm_tokens,
+            avg_decide_ms=avg_d,
+            avg_server_decide_ms=avg_srv,
         )
         if self.trace_dir is not None:
             write_run_artifacts(result, self.trace_dir)
@@ -787,6 +808,7 @@ class HarmonyMobileJevAgent:
             llm_in_tok = 0
             llm_out_tok = 0
             decide_ms = 0.0
+            server_decide_ms: float | None = None
             noul_map: dict[str, float] = {}
             action: AgentAction | None = None
 
@@ -802,6 +824,7 @@ class HarmonyMobileJevAgent:
                 llm_in_tok = llm_dec.input_tokens
                 llm_out_tok = llm_dec.output_tokens
                 decide_ms = llm_dec.latency_ms
+                server_decide_ms = llm_dec.server_latency_ms
                 for lf in llm_dec.audit_findings:
                     cat = str(lf.get("category", "LLM_COMPLIANCE_RISK"))
                     add_finding(
@@ -854,6 +877,7 @@ class HarmonyMobileJevAgent:
                 jev_resp = self.jev.system_one(state_payload, questions)
                 jev_in_tok = jev_resp.input_tokens
                 decide_ms = jev_resp.latency_ms
+                server_decide_ms = jev_resp.server_latency_ms
 
                 noul_map = {k: v.noul for k, v in jev_resp.nouls.items()}
                 noul_rules = {
@@ -936,6 +960,8 @@ class HarmonyMobileJevAgent:
                     llm_in_tok = llm_dec.input_tokens
                     llm_out_tok = llm_dec.output_tokens
                     decide_ms += llm_dec.latency_ms
+                    if llm_dec.server_latency_ms is not None:
+                        server_decide_ms = (server_decide_ms or 0.0) + llm_dec.server_latency_ms
                     for lf in llm_dec.audit_findings:
                         cat = str(lf.get("category", "LLM_COMPLIANCE_RISK"))
                         add_finding(
@@ -979,6 +1005,7 @@ class HarmonyMobileJevAgent:
                     executed=executed,
                     observe_ms=obs_ms,
                     decide_ms=decide_ms,
+                    server_decide_ms=server_decide_ms,
                     execute_ms=exec_ms,
                     jev_input_tokens=jev_in_tok,
                     llm_input_tokens=llm_in_tok,
@@ -997,6 +1024,7 @@ class HarmonyMobileJevAgent:
             if self.step_delay_sec > 0:
                 time.sleep(self.step_delay_sec)
 
+        avg_d, avg_srv = _compute_avg_latencies(steps)
         result = RunResult(
             mode="audit",
             brain=self.brain,
@@ -1008,6 +1036,8 @@ class HarmonyMobileJevAgent:
             visited_screens=len(visited_fps),
             total_input_tokens=total_tokens,
             total_llm_tokens=total_llm_tokens,
+            avg_decide_ms=avg_d,
+            avg_server_decide_ms=avg_srv,
         )
         if self.trace_dir is not None:
             write_run_artifacts(result, self.trace_dir)

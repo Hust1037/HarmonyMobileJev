@@ -202,6 +202,7 @@ class JevResponse:
     input_tokens: int = 0
     output_tokens: int = 0
     latency_ms: float = 0.0
+    server_latency_ms: float | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -231,6 +232,7 @@ class StepTrace:
     observe_ms: float
     decide_ms: float
     execute_ms: float
+    server_decide_ms: float | None = None
     jev_input_tokens: int = 0
     llm_input_tokens: int = 0
     llm_output_tokens: int = 0
@@ -251,6 +253,7 @@ class StepTrace:
             "latency_ms": {
                 "observe": round(self.observe_ms, 1),
                 "decide": round(self.decide_ms, 1),
+                "server_decide": round(self.server_decide_ms, 1) if self.server_decide_ms is not None else None,
                 "execute": round(self.execute_ms, 1),
             },
             "jev_input_tokens": self.jev_input_tokens,
@@ -269,12 +272,14 @@ class RunResult:
     goal: str
     success: bool
     stop_reason: str
-    brain: str = "jev"  # "jev" | "llm" | "hybrid"
+    brain: str = "jev"  # "jev" | "llm" | "hybrid" | "grid_vlm" | "ocr_hybrid"
     steps: list[StepTrace] = field(default_factory=list)
     findings: list[ComplianceFinding] = field(default_factory=list)
     visited_screens: int = 0
     total_input_tokens: int = 0
     total_llm_tokens: int = 0
+    avg_decide_ms: float = 0.0
+    avg_server_decide_ms: float | None = None
     trace_jsonl_path: str | None = None
     report_html_path: str | None = None
 
@@ -289,6 +294,8 @@ class RunResult:
             "visited_screens": self.visited_screens,
             "total_input_tokens": self.total_input_tokens,
             "total_llm_tokens": self.total_llm_tokens,
+            "avg_decide_ms": round(self.avg_decide_ms, 1),
+            "avg_server_decide_ms": round(self.avg_server_decide_ms, 1) if self.avg_server_decide_ms is not None else None,
             "findings": [f.to_dict() for f in self.findings],
             "steps": [s.to_dict() for s in self.steps],
             "trace_jsonl_path": self.trace_jsonl_path,
