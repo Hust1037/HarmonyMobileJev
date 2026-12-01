@@ -51,7 +51,10 @@ def _build_jev(args: argparse.Namespace) -> JevClient | None:
         return None
     if getattr(args, "mock", False) or getattr(args, "mock_jev", False):
         return MockJevClient()
-    return TypeSafeJevClient(model=getattr(args, "model", None))
+    return TypeSafeJevClient(
+        model=getattr(args, "model", None),
+        base_url=getattr(args, "jev_url", None),
+    )
 
 
 def _build_llm(args: argparse.Namespace) -> LLMClient | None:
@@ -175,7 +178,8 @@ def build_parser() -> argparse.ArgumentParser:
     def add_common(p: argparse.ArgumentParser) -> None:
         p.add_argument("--serial", help="指定鸿蒙设备 SN（hdc list targets）")
         p.add_argument("--driver", choices=["hdc", "hmdriver2"], help="底层驱动模式")
-        p.add_argument("--model", help="Jev 模型版本（默认 jev-1.14.0）")
+        p.add_argument("--model", help="Jev 模型版本（云端默认 jev-1.14.0，本地服务默认 .）")
+        p.add_argument("--jev-url", help="Jev SystemOne 接口地址（例如本地 http://127.0.0.1:8090/v1/systemone）")
         p.add_argument(
             "--brain",
             default="jev",

@@ -138,17 +138,18 @@ class TypeSafeJevClient:
         api_key: str | None = None,
         model: str | None = None,
         base_url: str | None = None,
-        timeout_sec: float = 15.0,
+        timeout_sec: float = 45.0,
         max_retries: int = 2,
     ) -> None:
+        self.base_url = base_url or os.getenv("JEV_BASE_URL", self.DEFAULT_URL)
+        is_local = any(h in self.base_url for h in ("127.0.0.1", "localhost", "0.0.0.0"))
         self.api_key = api_key or os.getenv("TYPESAFE_API_KEY", "")
-        if not self.api_key:
+        if not self.api_key and not is_local:
             raise JevClientError(
                 "Missing TYPESAFE_API_KEY. Set it in `.env.local` / environment, "
-                "or run with `--mock` for offline demonstration."
+                "point `--jev-url` to a local Jev server, or run with `--mock`."
             )
-        self.model = model or os.getenv("JEV_MODEL", "jev-1.14.0")
-        self.base_url = base_url or os.getenv("JEV_BASE_URL", self.DEFAULT_URL)
+        self.model = model or os.getenv("JEV_MODEL", "." if is_local else "jev-1.14.0")
         self.timeout_sec = timeout_sec
         self.max_retries = max_retries
 
@@ -169,9 +170,10 @@ class TypeSafeJevClient:
 
         headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
             "User-Agent": "harmony-mobile-jev/0.1.0",
         }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         if enable_images:
             headers["TypeSafe-Danger-Zone-Images"] = "true"
         if enable_long_context:
