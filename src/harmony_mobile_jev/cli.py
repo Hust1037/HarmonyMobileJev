@@ -45,7 +45,7 @@ def _build_driver(args: argparse.Namespace) -> HarmonyDriver:
 
 
 def _build_jev(args: argparse.Namespace) -> JevClient:
-    if getattr(args, "mock", False):
+    if getattr(args, "mock", False) or getattr(args, "mock_jev", False):
         return MockJevClient()
     return TypeSafeJevClient(model=getattr(args, "model", None))
 
@@ -147,6 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--driver", choices=["hdc", "hmdriver2"], help="底层驱动模式")
         p.add_argument("--model", help="Jev 模型版本（默认 jev-1.14.0）")
         p.add_argument("--mock", action="store_true", help="使用内置鸿蒙模拟器 + Mock Jev 离线演示")
+        p.add_argument("--mock-jev", action="store_true", help="使用真实鸿蒙设备 + Mock Jev 决策联调")
         p.add_argument(
             "--mock-scenario",
             default="weakened_reject_crash",

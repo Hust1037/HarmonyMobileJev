@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -13,6 +15,28 @@ from typing import Any
 
 class HdcError(RuntimeError):
     """Raised when an `hdc` command fails."""
+
+
+def resolve_hdc_bin(hdc_bin: str | None = None) -> str:
+    """Resolve `hdc` binary from explicit arg, env, PATH, or DevEco Studio SDK."""
+    if hdc_bin and hdc_bin != "hdc":
+        return hdc_bin
+    env_hdc = os.getenv("HDC_BIN")
+    if env_hdc and Path(env_hdc).is_file():
+        return env_hdc
+    found = shutil.which("hdc")
+    if found:
+        return found
+    candidates = [
+        Path("/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc"),
+        Path("/Applications/DevEco-Studio.app/Contents/sdk/default/hms/toolchains/hdc"),
+        Path.home() / "Library/OpenHarmony/Sdk/default/openharmony/toolchains/hdc",
+        Path.home() / "Library/Huawei/Sdk/default/openharmony/toolchains/hdc",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return hdc_bin or "hdc"
 
 
 class HdcUitestDriver:
@@ -28,13 +52,14 @@ class HdcUitestDriver:
         timeout_sec: float = 15.0,
     ) -> None:
         self.serial = serial
-        self.hdc_bin = hdc_bin
+        self.hdc_bin = resolve_hdc_bin(hdc_bin)
         self.timeout_sec = timeout_sec
 
     @classmethod
     def list_devices(cls, hdc_bin: str = "hdc") -> list[str]:
+        resolved = resolve_hdc_bin(hdc_bin)
         proc = subprocess.run(
-            [hdc_bin, "list", "targets"],
+            [resolved, "list", "targets"],
             capture_output=True,
             text=True,
             timeout=10,

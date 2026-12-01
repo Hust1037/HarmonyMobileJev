@@ -263,14 +263,15 @@ def normalize_harmony_layout(
 
         should_emit = False
         if bounds is not None and bounds.width >= 4 and bounds.height >= 4:
-            # Skip root full-screen non-scrollable container wrappers
+            # Skip root / full-viewport container wrappers (e.g. SCBDesktop_Flex_Desktop)
             is_fullscreen_wrapper = (
-                bounds.area >= screen_area * 0.92
+                bounds.area >= screen_area * 0.80
                 and not editable
-                and not effective_text
-                and node_type in {"RootNode", "root", "Column", "Row", "Stack", "Flex", "WindowScene"}
+                and node_type in {"RootNode", "root", "Column", "Row", "Stack", "Flex", "WindowScene", "RelativeContainer"}
             )
-            if is_interactive and not is_fullscreen_wrapper:
+            # Skip redundant child Image inside an already-emitted clickable GridItem/ListItem
+            is_redundant_icon = inside_clickable_parent and node_type == "Image" and not own_text
+            if is_interactive and not is_fullscreen_wrapper and not is_redundant_icon:
                 bkey = (bounds.left, bounds.top, bounds.right, bounds.bottom)
                 if bkey not in seen_clickable_bounds:
                     seen_clickable_bounds.add(bkey)
@@ -278,6 +279,7 @@ def normalize_harmony_layout(
             elif (
                 include_non_interactive_text
                 and not inside_clickable_parent
+                and not is_fullscreen_wrapper
                 and (effective_text or desc)
                 and node_type not in {"RootNode", "root"}
             ):
@@ -300,10 +302,12 @@ def normalize_harmony_layout(
                 }
             )
 
-        # If we already hoisted child labels onto a clickable leaf-like button/row,
-        # avoid emitting duplicate inner static Text elements.
+        # If we hoisted child labels onto a clickable GridItem/ListItem/Button/Row,
+        # avoid emitting duplicate inner static Text or decorative Image elements.
         child_inside_clickable = inside_clickable_parent or (
-            should_emit and (clickable or long_clickable) and hoisted_from_children
+            should_emit
+            and (clickable or long_clickable)
+            and (hoisted_from_children or node_type in {"GridItem", "ListItem"})
         )
         for child in node.get("children") or []:
             _walk(child, inside_clickable_parent=child_inside_clickable)
