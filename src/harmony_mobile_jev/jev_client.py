@@ -244,7 +244,7 @@ class MockJevClient:
         if isinstance(state, dict):
             screen_str = str(state.get("screen", state_str))
             goal_text = str(state.get("goal", "")).lower()
-            for item in state.get("visited_targets") or []:
+            for item in (state.get("visited") or state.get("visited_targets") or []):
                 visited_targets.add(str(item))
         low_screen = screen_str.lower()
 

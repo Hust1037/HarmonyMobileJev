@@ -62,8 +62,14 @@ class UIElement:
     bundle_name: str = ""
     raw_text_sanitized: bool = False
 
-    def to_compact_str(self) -> str:
-        """Compact single-line representation fed into Jev state."""
+    def to_compact_str(
+        self,
+        *,
+        include_bounds: bool = False,
+        include_id: bool = False,
+        max_text_len: int = 42,
+    ) -> str:
+        """Compact single-line representation fed into Jev/LLM state."""
         flags = []
         if self.clickable:
             flags.append("click")
@@ -74,12 +80,20 @@ class UIElement:
         if self.checked:
             flags.append("checked")
         flag_str = ",".join(flags) if flags else "view"
-        label = self.text or self.description or self.element_id or "(unnamed)"
-        id_part = f" id={self.element_id}" if self.element_id else ""
-        return (
-            f"[{self.index}] {self.node_type}({flag_str}) "
-            f'"{label}"{id_part} bounds={self.bounds.to_str()}'
-        )
+        raw_label = self.text or self.description or self.element_id or "(unnamed)"
+        label = raw_label if len(raw_label) <= max_text_len else raw_label[: max_text_len - 2] + ".."
+        id_part = ""
+        if include_id and self.element_id:
+            short_id = self.element_id if len(self.element_id) <= 28 else self.element_id[:26] + ".."
+            id_part = f" id={short_id}"
+        bounds_part = f" bounds={self.bounds.to_str()}" if include_bounds else ""
+        return f'[{self.index}] {self.node_type}({flag_str}) "{label}"{id_part}{bounds_part}'
+
+    def to_brief_label(self, max_text_len: int = 28) -> str:
+        """Ultra-short label for Jev Choice criteria (avoids duplicating full state)."""
+        raw_label = self.text or self.description or "(unnamed)"
+        label = raw_label if len(raw_label) <= max_text_len else raw_label[: max_text_len - 2] + ".."
+        return f'{self.node_type}: "{label}"'
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,10 +133,17 @@ class NormalizedScreen:
                 return el
         return None
 
-    def to_prompt_state(self, max_elements: int = 80) -> str:
+    def to_prompt_state(
+        self,
+        max_elements: int = 40,
+        *,
+        include_bounds: bool = False,
+        include_id: bool = False,
+        max_text_len: int = 42,
+    ) -> str:
         lines = [
-            f"Foreground: {self.foreground_bundle or 'unknown'} / {self.foreground_ability or 'unknown'}",
-            f"Screen: {self.screen_width}x{self.screen_height} | InteractiveElements: {len(self.elements)}",
+            f"Foreground: {self.foreground_bundle or 'unknown'}",
+            f"Screen: {self.screen_width}x{self.screen_height} | Elements: {min(len(self.elements), max_elements)}/{len(self.elements)}",
         ]
         if self.needs_visual_fallback:
             lines.append(
@@ -130,7 +151,14 @@ class NormalizedScreen:
             )
         lines.append("Elements:")
         for el in self.elements[:max_elements]:
-            lines.append("  " + el.to_compact_str())
+            lines.append(
+                "  "
+                + el.to_compact_str(
+                    include_bounds=include_bounds,
+                    include_id=include_id,
+                    max_text_len=max_text_len,
+                )
+            )
         return "\n".join(lines)
 
 

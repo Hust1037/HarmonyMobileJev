@@ -180,11 +180,15 @@ class HarmonyMobileJevAgent:
         except Exception as exc:
             return False, (time.perf_counter() - t0) * 1000.0, str(exc)
 
-    def _build_interactive_criteria(self, screen: NormalizedScreen) -> dict[str, str]:
+    def _build_interactive_criteria(
+        self, screen: NormalizedScreen, max_items: int = 35
+    ) -> dict[str, str]:
         criteria: dict[str, str] = {}
         for el in screen.elements:
             if el.clickable or el.editable:
-                criteria[str(el.index)] = el.to_compact_str()
+                criteria[str(el.index)] = el.to_brief_label()
+                if len(criteria) >= max_items:
+                    break
         return criteria
 
     def _save_step_screenshot(self, step: int) -> str | None:
@@ -227,7 +231,9 @@ class HarmonyMobileJevAgent:
         dec = self.llm.decide(
             mode=mode,
             goal=goal,
-            screen_state=screen.to_prompt_state(),
+            screen_state=screen.to_prompt_state(
+                max_elements=60, include_bounds=True, include_id=False, max_text_len=60
+            ),
             recent_actions=[s.action.to_dict() for s in steps[-4:]],
             installed_apps=installed_apps,
             screenshot_path=Path(shot_path) if shot_path else None,
@@ -432,9 +438,12 @@ class HarmonyMobileJevAgent:
                 state_payload = {
                     "goal": goal,
                     "step": step_num,
-                    "screen": screen.to_prompt_state(),
-                    "recent_actions": [s.action.to_dict() for s in steps[-4:]],
-                    "visited_targets": visited_targets[-12:],
+                    "screen": screen.to_prompt_state(max_elements=35, max_text_len=40),
+                    "recent_actions": [
+                        {"action": s.action.action.value, "idx": s.action.target_index}
+                        for s in steps[-3:]
+                    ],
+                    "visited": visited_targets[-8:],
                 }
 
                 jev_resp = self.jev.system_one(state_payload, questions)
@@ -512,7 +521,7 @@ class HarmonyMobileJevAgent:
             if action.action == ActionType.TAP and action.target_index is not None:
                 el = screen.find_by_index(action.target_index)
                 if el:
-                    visited_targets.append(el.to_compact_str())
+                    visited_targets.append(el.to_brief_label())
 
             # Anti-hijacking guard
             if (
@@ -871,8 +880,8 @@ class HarmonyMobileJevAgent:
                 state_payload = {
                     "goal": goal,
                     "step": step_num,
-                    "screen": screen.to_prompt_state(),
-                    "visited_targets": visited_targets[-20:],
+                    "screen": screen.to_prompt_state(max_elements=35, max_text_len=40),
+                    "visited": visited_targets[-12:],
                 }
                 jev_resp = self.jev.system_one(state_payload, questions)
                 jev_in_tok = jev_resp.input_tokens
@@ -988,7 +997,7 @@ class HarmonyMobileJevAgent:
             if action.action == ActionType.TAP and action.target_index is not None:
                 el = screen.find_by_index(action.target_index)
                 if el:
-                    visited_targets.append(el.to_compact_str())
+                    visited_targets.append(el.to_brief_label())
 
             total_tokens += jev_in_tok
             total_llm_tokens += llm_in_tok + llm_out_tok
