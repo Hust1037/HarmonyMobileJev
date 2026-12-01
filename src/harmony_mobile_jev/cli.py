@@ -47,7 +47,7 @@ def _build_driver(args: argparse.Namespace) -> HarmonyDriver:
 
 def _build_jev(args: argparse.Namespace) -> JevClient | None:
     brain = getattr(args, "brain", "jev")
-    if brain == "llm":
+    if brain in {"llm", "grid_vlm"}:
         return None
     if getattr(args, "mock", False) or getattr(args, "mock_jev", False):
         return MockJevClient()
@@ -121,9 +121,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         f"Jev Tokens：{res.total_input_tokens} | LLM Tokens：{res.total_llm_tokens}"
     )
     for s in res.steps:
+        loc = f"cell={s.action.grid_cell}" if s.action.grid_cell else f"idx={s.action.target_index}"
         print(
             f"  Step {s.step:02d} | {s.foreground_bundle} | "
-            f"[{s.action.source}] {s.action.action.value}(idx={s.action.target_index}, conf={s.action.confidence:.2f}) "
+            f"[{s.action.source}] {s.action.action.value}({loc}, conf={s.action.confidence:.2f}) "
             f"| decide={s.decide_ms:.0f}ms"
         )
     if res.report_html_path:
@@ -178,8 +179,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--brain",
             default="jev",
-            choices=["jev", "llm", "hybrid"],
-            help="决策引擎模式：jev (纯决策模型) | llm (纯传统大模型/VLM) | hybrid (Jev+LLM双系统混合)",
+            choices=["jev", "llm", "hybrid", "grid_vlm"],
+            help="决策引擎模式：jev | llm | hybrid | grid_vlm (纯截屏+网格视觉模式，零控件树依赖)",
         )
         p.add_argument("--llm-provider", choices=["anthropic", "openai"], help="传统 LLM 协议类型")
         p.add_argument("--llm-model", help="传统 LLM 模型名称（默认读取 ~/.claude/settings.json 或环境变量）")

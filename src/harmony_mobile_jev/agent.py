@@ -9,6 +9,7 @@ Implements the droidrun/mobile-jev 4-stage typed control loop adapted for Harmon
 
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .drivers.base import HarmonyDriver
+from .grid_overlay import draw_grid_overlay, grid_cell_to_xy
 from .jev_client import JevClient, make_choice, make_noul
 from .llm_client import LLMClient, LLMDecision
 from .models import (
@@ -50,19 +52,21 @@ class HarmonyMobileJevAgent:
         jev_client: JevClient | None = None,
         *,
         llm_client: LLMClient | None = None,
-        brain: str = "jev",  # "jev" | "llm" | "hybrid"
+        brain: str = "jev",  # "jev" | "llm" | "hybrid" | "grid_vlm"
         hybrid_conf_threshold: float = 0.72,
+        grid_cols: int = 6,
+        grid_rows: int = 12,
         max_steps: int = 15,
         step_delay_sec: float = 0.25,
         capture_screenshots: bool = False,
         trace_dir: Path | None = None,
         noul_threshold: float = 0.75,
     ) -> None:
-        if brain not in {"jev", "llm", "hybrid"}:
+        if brain not in {"jev", "llm", "hybrid", "grid_vlm"}:
             raise ValueError(f"Unsupported brain mode: {brain}")
         if brain in {"jev", "hybrid"} and jev_client is None:
             raise ValueError(f"`jev_client` is required for brain='{brain}'")
-        if brain in {"llm", "hybrid"} and llm_client is None:
+        if brain in {"llm", "hybrid", "grid_vlm"} and llm_client is None:
             raise ValueError(f"`llm_client` is required for brain='{brain}'")
 
         self.driver = driver
@@ -70,9 +74,11 @@ class HarmonyMobileJevAgent:
         self.llm = llm_client
         self.brain = brain
         self.hybrid_conf_threshold = hybrid_conf_threshold
+        self.grid_cols = grid_cols
+        self.grid_rows = grid_rows
         self.max_steps = max_steps
         self.step_delay_sec = step_delay_sec
-        self.capture_screenshots = capture_screenshots
+        self.capture_screenshots = capture_screenshots or (brain == "grid_vlm")
         self.trace_dir = trace_dir
         self.noul_threshold = noul_threshold
 
@@ -112,6 +118,10 @@ class HarmonyMobileJevAgent:
 
             if action.action == ActionType.BACK:
                 self.driver.press_back()
+                return True, (time.perf_counter() - t0) * 1000.0, None
+
+            if action.action == ActionType.HOME:
+                self.driver.press_home()
                 return True, (time.perf_counter() - t0) * 1000.0, None
 
             if action.action == ActionType.SCROLL_DOWN:
@@ -232,6 +242,77 @@ class HarmonyMobileJevAgent:
         )
         return action, dec
 
+    def _observe_grid_only(self, step: int) -> tuple[NormalizedScreen, str, float]:
+        """Pure-vision observation for Flutter/XComponent apps: NO dumpLayout call."""
+        t0 = time.perf_counter()
+        base_dir = self.trace_dir or Path("traces") / "grid_tmp"
+        raw_shot = base_dir / "screenshots" / f"step_{step:02d}.png"
+        saved = self.driver.screenshot(raw_shot)
+        if not saved or not saved.is_file():
+            raise RuntimeError("grid_vlm mode requires device screenshot, but screenshot() returned None")
+        grid_shot = base_dir / "screenshots" / f"step_{step:02d}_grid.jpg"
+        _, orig_w, orig_h = draw_grid_overlay(
+            saved, grid_shot, cols=self.grid_cols, rows=self.grid_rows
+        )
+        fp = hashlib.sha256(saved.read_bytes()).hexdigest()[:16]
+        screen = NormalizedScreen(
+            elements=[],
+            fingerprint=fp,
+            foreground_bundle="visual_only",
+            foreground_ability="",
+            screen_width=orig_w,
+            screen_height=orig_h,
+        )
+        return screen, str(grid_shot), (time.perf_counter() - t0) * 1000.0
+
+    def _decide_with_grid_vlm(
+        self,
+        *,
+        mode: str,
+        goal: str,
+        screen: NormalizedScreen,
+        steps: list[StepTrace],
+        grid_shot_path: str,
+    ) -> tuple[AgentAction, LLMDecision]:
+        assert self.llm is not None
+        dec = self.llm.decide(
+            mode=mode,
+            goal=goal,
+            screen_state=(
+                f"Pure-Vision Grid Mode (NO accessibility tree). "
+                f"Screen: {screen.screen_width}x{screen.screen_height}, "
+                f"Grid: {self.grid_cols} cols (A..F) x {self.grid_rows} rows (1..{self.grid_rows})."
+            ),
+            recent_actions=[s.action.to_dict() for s in steps[-4:]],
+            installed_apps=None,
+            screenshot_path=Path(grid_shot_path),
+            grid_mode=True,
+        )
+        act_type = (
+            ActionType(dec.action)
+            if dec.action in ActionType._value2member_map_
+            else ActionType.WAIT
+        )
+        tap_xy = dec.tap_xy
+        if act_type in {ActionType.TAP, ActionType.TYPE_TEXT} and dec.grid_cell:
+            tap_xy = grid_cell_to_xy(
+                dec.grid_cell,
+                screen.screen_width,
+                screen.screen_height,
+                cols=self.grid_cols,
+                rows=self.grid_rows,
+            )
+        action = AgentAction(
+            action=act_type,
+            tap_xy=tap_xy,
+            grid_cell=dec.grid_cell,
+            text=dec.text,
+            confidence=0.90,
+            source="grid_vlm",
+            note=dec.reasoning,
+        )
+        return action, dec
+
     # ------------------------------------------------------------------
     # Mode 1: Natural-Language Goal Execution (classic mobile-jev)
     # ------------------------------------------------------------------
@@ -240,7 +321,7 @@ class HarmonyMobileJevAgent:
             self.driver.start_app(start_bundle)
             time.sleep(self.step_delay_sec)
 
-        installed_apps = self.driver.list_installed_apps()
+        installed_apps = [] if self.brain == "grid_vlm" else self.driver.list_installed_apps()
         steps: list[StepTrace] = []
         visited_fps: set[str] = set()
         visited_targets: list[str] = []
@@ -250,9 +331,12 @@ class HarmonyMobileJevAgent:
         stop_reason = "max_steps_reached"
 
         for step_num in range(1, self.max_steps + 1):
-            screen, obs_ms = self._observe()
+            if self.brain == "grid_vlm":
+                screen, shot_path, obs_ms = self._observe_grid_only(step_num)
+            else:
+                screen, obs_ms = self._observe()
+                shot_path = self._save_step_screenshot(step_num)
             visited_fps.add(screen.fingerprint)
-            shot_path = self._save_step_screenshot(step_num)
 
             stuck_loop = len(steps) >= 2 and steps[-1].screen_fingerprint == screen.fingerprint and steps[-2].screen_fingerprint == screen.fingerprint
             jev_in_tok = 0
@@ -261,7 +345,19 @@ class HarmonyMobileJevAgent:
             decide_ms = 0.0
             action: AgentAction | None = None
 
-            if self.brain == "llm":
+            if self.brain == "grid_vlm":
+                assert shot_path is not None
+                action, llm_dec = self._decide_with_grid_vlm(
+                    mode="goal",
+                    goal=goal,
+                    screen=screen,
+                    steps=steps,
+                    grid_shot_path=shot_path,
+                )
+                llm_in_tok = llm_dec.input_tokens
+                llm_out_tok = llm_dec.output_tokens
+                decide_ms = llm_dec.latency_ms
+            elif self.brain == "llm":
                 action, llm_dec = self._decide_with_llm(
                     mode="goal",
                     goal=goal,

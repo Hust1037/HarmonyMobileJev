@@ -141,6 +141,7 @@ class ActionType(str, Enum):
     SCROLL_DOWN = "SCROLL_DOWN"
     SCROLL_UP = "SCROLL_UP"
     BACK = "BACK"
+    HOME = "HOME"
     WAIT = "WAIT"
     DONE = "DONE"
 
@@ -150,11 +151,12 @@ class AgentAction:
     action: ActionType
     target_index: int | None = None
     tap_xy: tuple[int, int] | None = None
+    grid_cell: str | None = None
     text: str | None = None
     bundle_name: str | None = None
     ability_name: str | None = None
     confidence: float = 1.0
-    source: str = "jev"  # "jev" | "llm" | "scripted_probe" | "guard"
+    source: str = "jev"  # "jev" | "llm" | "grid_vlm" | "scripted_probe" | "guard"
     note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -162,6 +164,7 @@ class AgentAction:
             "action": self.action.value,
             "target_index": self.target_index,
             "tap_xy": list(self.tap_xy) if self.tap_xy else None,
+            "grid_cell": self.grid_cell,
             "text": self.text,
             "bundle_name": self.bundle_name,
             "ability_name": self.ability_name,
