@@ -111,6 +111,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         jev_client=jev,
         llm_client=llm,
         brain=args.brain,
+        hybrid_conf_threshold=args.hybrid_conf,
         max_steps=args.max_steps,
         step_delay_sec=0.0 if args.mock else args.delay,
         capture_screenshots=not args.mock,
@@ -152,6 +153,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         jev_client=jev,
         llm_client=llm,
         brain=args.brain,
+        hybrid_conf_threshold=args.hybrid_conf,
         max_steps=args.max_steps,
         step_delay_sec=0.0 if args.mock else args.delay,
         capture_screenshots=not args.mock,
@@ -198,6 +200,12 @@ def build_parser() -> argparse.ArgumentParser:
             default="jev",
             choices=["jev", "llm", "hybrid", "grid_vlm", "ocr_hybrid"],
             help="决策引擎模式：jev | llm | hybrid | grid_vlm | ocr_hybrid (路径一：截图OCR+Jev优先，Grid+VLM兜底)",
+        )
+        p.add_argument(
+            "--hybrid-conf",
+            type=float,
+            default=0.72,
+            help="hybrid 模式下 Jev 直行置信度阈值（低于该值升级 LLM，本地2B建议 0.40-0.50）",
         )
         p.add_argument("--llm-provider", choices=["anthropic", "openai"], help="传统 LLM 协议类型")
         p.add_argument("--llm-model", help="传统 LLM 模型名称（默认读取 ~/.claude/settings.json 或环境变量）")
