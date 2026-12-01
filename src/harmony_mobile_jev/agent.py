@@ -181,12 +181,12 @@ class HarmonyMobileJevAgent:
             return False, (time.perf_counter() - t0) * 1000.0, str(exc)
 
     def _build_interactive_criteria(
-        self, screen: NormalizedScreen, max_items: int = 35
+        self, screen: NormalizedScreen, max_items: int = 20
     ) -> dict[str, str]:
         criteria: dict[str, str] = {}
         for el in screen.elements:
             if el.clickable or el.editable:
-                criteria[str(el.index)] = el.to_brief_label()
+                criteria[str(el.index)] = el.to_brief_label(max_text_len=24)
                 if len(criteria) >= max_items:
                     break
         return criteria
@@ -438,12 +438,12 @@ class HarmonyMobileJevAgent:
                 state_payload = {
                     "goal": goal,
                     "step": step_num,
-                    "screen": screen.to_prompt_state(max_elements=35, max_text_len=40),
+                    "screen": screen.to_prompt_state(max_elements=24, max_text_len=32),
                     "recent_actions": [
                         {"action": s.action.action.value, "idx": s.action.target_index}
                         for s in steps[-3:]
                     ],
-                    "visited": visited_targets[-8:],
+                    "visited": visited_targets[-6:],
                 }
 
                 jev_resp = self.jev.system_one(state_payload, questions)
@@ -880,8 +880,8 @@ class HarmonyMobileJevAgent:
                 state_payload = {
                     "goal": goal,
                     "step": step_num,
-                    "screen": screen.to_prompt_state(max_elements=35, max_text_len=40),
-                    "visited": visited_targets[-12:],
+                    "screen": screen.to_prompt_state(max_elements=22, max_text_len=28),
+                    "visited": visited_targets[-8:],
                 }
                 jev_resp = self.jev.system_one(state_payload, questions)
                 jev_in_tok = jev_resp.input_tokens

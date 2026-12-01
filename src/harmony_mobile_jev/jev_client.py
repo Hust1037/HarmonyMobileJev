@@ -204,7 +204,20 @@ class TypeSafeJevClient:
                     hdr_ms = resp.headers.get("X-Inference-Latency-Ms")
                     srv_ms = float(hdr_ms) if hdr_ms else None
                     return parse_jev_response(raw, latency_ms=latency_ms, server_latency_ms=srv_ms)
-            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as exc:
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                if exc.code < 500:
+                    raise JevClientError(
+                        f"TypeSafe Jev API HTTP {exc.code}: {err_body}"
+                    ) from exc
+                last_err = exc
+                if attempt < self.max_retries:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise JevClientError(
+                    f"TypeSafe Jev API HTTP {exc.code}: {err_body}"
+                ) from exc
+            except (urllib.error.URLError, TimeoutError) as exc:
                 last_err = exc
                 if attempt < self.max_retries:
                     time.sleep(0.4 * (attempt + 1))
