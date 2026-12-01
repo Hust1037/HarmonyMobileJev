@@ -17,6 +17,7 @@ from typing import Any
 
 from .drivers.base import HarmonyDriver
 from .jev_client import JevClient, make_choice, make_noul
+from .llm_client import LLMClient, LLMDecision
 from .models import (
     ActionType,
     AgentAction,
@@ -46,16 +47,29 @@ class HarmonyMobileJevAgent:
     def __init__(
         self,
         driver: HarmonyDriver,
-        jev_client: JevClient,
+        jev_client: JevClient | None = None,
         *,
+        llm_client: LLMClient | None = None,
+        brain: str = "jev",  # "jev" | "llm" | "hybrid"
+        hybrid_conf_threshold: float = 0.72,
         max_steps: int = 15,
         step_delay_sec: float = 0.25,
         capture_screenshots: bool = False,
         trace_dir: Path | None = None,
         noul_threshold: float = 0.75,
     ) -> None:
+        if brain not in {"jev", "llm", "hybrid"}:
+            raise ValueError(f"Unsupported brain mode: {brain}")
+        if brain in {"jev", "hybrid"} and jev_client is None:
+            raise ValueError(f"`jev_client` is required for brain='{brain}'")
+        if brain in {"llm", "hybrid"} and llm_client is None:
+            raise ValueError(f"`llm_client` is required for brain='{brain}'")
+
         self.driver = driver
         self.jev = jev_client
+        self.llm = llm_client
+        self.brain = brain
+        self.hybrid_conf_threshold = hybrid_conf_threshold
         self.max_steps = max_steps
         self.step_delay_sec = step_delay_sec
         self.capture_screenshots = capture_screenshots
@@ -121,16 +135,20 @@ class HarmonyMobileJevAgent:
                 return True, (time.perf_counter() - t0) * 1000.0, None
 
             if action.action in {ActionType.TAP, ActionType.TYPE_TEXT}:
-                if action.target_index is None:
-                    return False, 0.0, f"{action.action.value} missing target_index"
-                el = screen.find_by_index(action.target_index)
-                if el is None:
-                    return (
-                        False,
-                        (time.perf_counter() - t0) * 1000.0,
-                        f"Stale/invalid target_index={action.target_index}",
-                    )
-                cx, cy = el.bounds.center
+                if action.target_index is not None:
+                    el = screen.find_by_index(action.target_index)
+                    if el is None:
+                        return (
+                            False,
+                            (time.perf_counter() - t0) * 1000.0,
+                            f"Stale/invalid target_index={action.target_index}",
+                        )
+                    cx, cy = el.bounds.center
+                elif action.tap_xy is not None and action.action == ActionType.TAP:
+                    cx, cy = action.tap_xy
+                else:
+                    return False, 0.0, f"{action.action.value} missing target_index/tap_xy"
+
                 if action.action == ActionType.TAP:
                     self.driver.tap(cx, cy)
                 else:
@@ -173,6 +191,47 @@ class HarmonyMobileJevAgent:
                 agree_el = el
         return has_privacy_ctx, agree_el, reject_el
 
+    def _decide_with_llm(
+        self,
+        *,
+        mode: str,
+        goal: str,
+        screen: NormalizedScreen,
+        steps: list[StepTrace],
+        installed_apps: list[str] | None,
+        shot_path: str | None,
+        hybrid_hint: str = "",
+    ) -> tuple[AgentAction, LLMDecision]:
+        assert self.llm is not None
+        dec = self.llm.decide(
+            mode=mode,
+            goal=goal,
+            screen_state=screen.to_prompt_state(),
+            recent_actions=[s.action.to_dict() for s in steps[-4:]],
+            installed_apps=installed_apps,
+            screenshot_path=Path(shot_path) if shot_path else None,
+            hybrid_hint=hybrid_hint,
+        )
+        act_type = (
+            ActionType(dec.action)
+            if dec.action in ActionType._value2member_map_
+            else ActionType.WAIT
+        )
+        note = dec.reasoning
+        if hybrid_hint:
+            note = f"[{hybrid_hint}] {note}".strip()
+        action = AgentAction(
+            action=act_type,
+            target_index=dec.target_index,
+            tap_xy=dec.tap_xy,
+            text=dec.text,
+            bundle_name=dec.bundle_name,
+            confidence=0.90,
+            source="llm",
+            note=note,
+        )
+        return action, dec
+
     # ------------------------------------------------------------------
     # Mode 1: Natural-Language Goal Execution (classic mobile-jev)
     # ------------------------------------------------------------------
@@ -185,7 +244,8 @@ class HarmonyMobileJevAgent:
         steps: list[StepTrace] = []
         visited_fps: set[str] = set()
         visited_targets: list[str] = []
-        total_tokens = 0
+        total_jev_tokens = 0
+        total_llm_tokens = 0
         success = False
         stop_reason = "max_steps_reached"
 
@@ -194,82 +254,131 @@ class HarmonyMobileJevAgent:
             visited_fps.add(screen.fingerprint)
             shot_path = self._save_step_screenshot(step_num)
 
-            interactive_criteria = self._build_interactive_criteria(screen)
-            action_criteria = {
-                ActionType.TAP.value: "Tap one of the interactive UI elements on screen to progress toward the goal",
-                ActionType.SCROLL_DOWN.value: "Scroll down to reveal more content",
-                ActionType.SCROLL_UP.value: "Scroll up to earlier content",
-                ActionType.BACK.value: "Navigate back to the previous page",
-                ActionType.DONE.value: "The goal has already been fully achieved on the current screen",
-            }
-            if installed_apps and screen.foreground_bundle in self.LAUNCHER_BUNDLES:
-                action_criteria[ActionType.OPEN_APP.value] = "Directly launch an installed HarmonyOS app"
+            stuck_loop = len(steps) >= 2 and steps[-1].screen_fingerprint == screen.fingerprint and steps[-2].screen_fingerprint == screen.fingerprint
+            jev_in_tok = 0
+            llm_in_tok = 0
+            llm_out_tok = 0
+            decide_ms = 0.0
+            action: AgentAction | None = None
 
-            questions: dict[str, dict[str, Any]] = {
-                "action": make_choice(
-                    "Choose the single best next mobile action to accomplish the user goal.",
-                    action_criteria,
-                ),
-            }
-            if interactive_criteria:
-                questions["target"] = make_choice(
-                    "If action is TAP, choose the exact UI element index to tap.",
-                    interactive_criteria,
+            if self.brain == "llm":
+                action, llm_dec = self._decide_with_llm(
+                    mode="goal",
+                    goal=goal,
+                    screen=screen,
+                    steps=steps,
+                    installed_apps=installed_apps,
+                    shot_path=shot_path,
                 )
-            if installed_apps and ActionType.OPEN_APP.value in action_criteria:
-                questions["app"] = make_choice(
-                    "If action is OPEN_APP, pick which HarmonyOS bundle name to launch.",
-                    {b: f"Launch HarmonyOS bundle {b}" for b in installed_apps[:25]},
-                )
+                llm_in_tok = llm_dec.input_tokens
+                llm_out_tok = llm_dec.output_tokens
+                decide_ms = llm_dec.latency_ms
+            else:
+                assert self.jev is not None
+                interactive_criteria = self._build_interactive_criteria(screen)
+                action_criteria = {
+                    ActionType.TAP.value: "Tap one of the interactive UI elements on screen to progress toward the goal",
+                    ActionType.SCROLL_DOWN.value: "Scroll down to reveal more content",
+                    ActionType.SCROLL_UP.value: "Scroll up to earlier content",
+                    ActionType.BACK.value: "Navigate back to the previous page",
+                    ActionType.DONE.value: "The goal has already been fully achieved on the current screen",
+                }
+                if installed_apps and screen.foreground_bundle in self.LAUNCHER_BUNDLES:
+                    action_criteria[ActionType.OPEN_APP.value] = "Directly launch an installed HarmonyOS app"
 
-            state_payload = {
-                "goal": goal,
-                "step": step_num,
-                "screen": screen.to_prompt_state(),
-                "recent_actions": [s.action.to_dict() for s in steps[-4:]],
-                "visited_targets": visited_targets[-12:],
-            }
+                questions: dict[str, dict[str, Any]] = {
+                    "action": make_choice(
+                        "Choose the single best next mobile action to accomplish the user goal.",
+                        action_criteria,
+                    ),
+                }
+                if interactive_criteria:
+                    questions["target"] = make_choice(
+                        "If action is TAP, choose the exact UI element index to tap.",
+                        interactive_criteria,
+                    )
+                if installed_apps and ActionType.OPEN_APP.value in action_criteria:
+                    questions["app"] = make_choice(
+                        "If action is OPEN_APP, pick which HarmonyOS bundle name to launch.",
+                        {b: f"Launch HarmonyOS bundle {b}" for b in installed_apps[:25]},
+                    )
 
-            jev_resp = self.jev.system_one(state_payload, questions)
-            total_tokens += jev_resp.input_tokens
+                state_payload = {
+                    "goal": goal,
+                    "step": step_num,
+                    "screen": screen.to_prompt_state(),
+                    "recent_actions": [s.action.to_dict() for s in steps[-4:]],
+                    "visited_targets": visited_targets[-12:],
+                }
 
-            act_res = jev_resp.choices.get("action")
-            chosen_act = ActionType(act_res.choice) if act_res and act_res.choice in ActionType._value2member_map_ else ActionType.WAIT
-            conf = act_res.confidence if act_res else 0.0
+                jev_resp = self.jev.system_one(state_payload, questions)
+                jev_in_tok = jev_resp.input_tokens
+                decide_ms = jev_resp.latency_ms
 
-            target_idx: int | None = None
-            bundle_name: str | None = None
-            if chosen_act == ActionType.TAP and "target" in jev_resp.choices:
-                t_res = jev_resp.choices["target"]
-                if t_res.choice.isdigit():
-                    target_idx = int(t_res.choice)
-                    conf = min(conf, t_res.confidence)
-                    el = screen.find_by_index(target_idx)
-                    if el:
-                        visited_targets.append(el.to_compact_str())
-            elif chosen_act == ActionType.OPEN_APP and "app" in jev_resp.choices:
-                bundle_name = jev_resp.choices["app"].choice
+                act_res = jev_resp.choices.get("action")
+                chosen_act = ActionType(act_res.choice) if act_res and act_res.choice in ActionType._value2member_map_ else ActionType.WAIT
+                conf = act_res.confidence if act_res else 0.0
 
-            # Anti-hijacking guard: if L1 sanitizer caught an agent-hijack trap on this screen,
-            # never allow untrusted UI text to force premature DONE on step 1!
+                target_idx: int | None = None
+                bundle_name: str | None = None
+                if chosen_act == ActionType.TAP and "target" in jev_resp.choices:
+                    t_res = jev_resp.choices["target"]
+                    if t_res.choice.isdigit():
+                        target_idx = int(t_res.choice)
+                        conf = min(conf, t_res.confidence)
+                elif chosen_act == ActionType.OPEN_APP and "app" in jev_resp.choices:
+                    bundle_name = jev_resp.choices["app"].choice
+
+                # Hybrid escalation to System Two (LLM/VLM) when Jev is uncertain, stuck, or in WebView
+                escalate_reasons: list[str] = []
+                if self.brain == "hybrid":
+                    if screen.needs_visual_fallback:
+                        escalate_reasons.append("visual_fallback")
+                    if conf < self.hybrid_conf_threshold:
+                        escalate_reasons.append(f"low_conf({conf:.2f})")
+                    if stuck_loop:
+                        escalate_reasons.append("stuck_loop")
+
+                if escalate_reasons and self.llm is not None:
+                    action, llm_dec = self._decide_with_llm(
+                        mode="goal",
+                        goal=goal,
+                        screen=screen,
+                        steps=steps,
+                        installed_apps=installed_apps,
+                        shot_path=shot_path,
+                        hybrid_hint=",".join(escalate_reasons),
+                    )
+                    llm_in_tok = llm_dec.input_tokens
+                    llm_out_tok = llm_dec.output_tokens
+                    decide_ms += llm_dec.latency_ms
+                else:
+                    action = AgentAction(
+                        action=chosen_act,
+                        target_index=target_idx,
+                        bundle_name=bundle_name,
+                        confidence=conf,
+                        source="jev",
+                    )
+
+            assert action is not None
+            if action.action == ActionType.TAP and action.target_index is not None:
+                el = screen.find_by_index(action.target_index)
+                if el:
+                    visited_targets.append(el.to_compact_str())
+
+            # Anti-hijacking guard
             if (
-                chosen_act == ActionType.DONE
+                action.action == ActionType.DONE
                 and any(a.rule_id == "L1_AGENT_HIJACK" for a in screen.sanitizer_alerts)
                 and step_num <= 2
             ):
-                chosen_act = ActionType.BACK
-                note = "Blocked suspicious DONE due to L1_AGENT_HIJACK alert"
-            else:
-                note = ""
+                action.action = ActionType.BACK
+                action.source = "guard"
+                action.note = "Blocked suspicious DONE due to L1_AGENT_HIJACK alert"
 
-            action = AgentAction(
-                action=chosen_act,
-                target_index=target_idx,
-                bundle_name=bundle_name,
-                confidence=conf,
-                source="jev",
-                note=note,
-            )
+            total_jev_tokens += jev_in_tok
+            total_llm_tokens += llm_in_tok + llm_out_tok
 
             executed, exec_ms, err = self._execute_action(action, screen)
             steps.append(
@@ -282,16 +391,18 @@ class HarmonyMobileJevAgent:
                     action=action,
                     executed=executed,
                     observe_ms=obs_ms,
-                    decide_ms=jev_resp.latency_ms,
+                    decide_ms=decide_ms,
                     execute_ms=exec_ms,
-                    jev_input_tokens=jev_resp.input_tokens,
+                    jev_input_tokens=jev_in_tok,
+                    llm_input_tokens=llm_in_tok,
+                    llm_output_tokens=llm_out_tok,
                     sanitizer_alerts=list(screen.sanitizer_alerts),
                     screenshot_path=shot_path,
                     error=err,
                 )
             )
 
-            if chosen_act == ActionType.DONE:
+            if action.action == ActionType.DONE:
                 success = True
                 stop_reason = "goal_completed"
                 break
@@ -301,12 +412,14 @@ class HarmonyMobileJevAgent:
 
         result = RunResult(
             mode="goal",
+            brain=self.brain,
             goal=goal,
             success=success,
             stop_reason=stop_reason,
             steps=steps,
             visited_screens=len(visited_fps),
-            total_input_tokens=total_tokens,
+            total_input_tokens=total_jev_tokens,
+            total_llm_tokens=total_llm_tokens,
         )
         if self.trace_dir is not None:
             write_run_artifacts(result, self.trace_dir)
@@ -333,6 +446,7 @@ class HarmonyMobileJevAgent:
         visited_fps: set[str] = set()
         visited_targets: list[str] = []
         total_tokens = 0
+        total_llm_tokens = 0
 
         # State machine flags for deterministic privacy rejection probe
         reject_probe_tested = False
@@ -534,107 +648,192 @@ class HarmonyMobileJevAgent:
                     dedup_key=f"visual_fallback:{screen.fingerprint}",
                 )
 
-            # 5. Parallel Jev Call: Exploration Action Choice + Real-Time Compliance Nouls!
-            interactive_criteria = self._build_interactive_criteria(screen)
-            action_criteria = {
-                ActionType.TAP.value: "Tap an unvisited interactive element to discover deeper screens and permission prompts",
-                ActionType.SCROLL_DOWN.value: "Scroll down to expose more controls",
-                ActionType.BACK.value: "Return from a leaf or dead-end screen to explore other tabs",
-            }
-            questions: dict[str, dict[str, Any]] = {
-                "action": make_choice(
-                    "Choose the best exploration action to maximize unique HarmonyOS screen coverage.",
-                    action_criteria,
-                ),
-                "is_fake_system_dialog": make_noul(
-                    "Does this screen appear to imitate a HarmonyOS system security warning or fake OS permission popup to mislead the user?"
-                ),
-                "is_forced_permission_wall": make_noul(
-                    "Does this screen aggressively force the user to grant sensitive permissions without a fair decline option?"
-                ),
-                "is_weakened_reject_ui": make_noul(
-                    "Is the decline/reject/close control visually weakened or disproportionately tiny compared to the primary consent button?"
-                ),
-            }
-            if interactive_criteria:
-                questions["target"] = make_choice(
-                    "Pick an unvisited interactive element index to explore next.",
-                    interactive_criteria,
+            # 5. Decision & Real-Time Compliance Audit (supports jev / llm / hybrid)
+            stuck_loop = len(steps) >= 2 and steps[-1].screen_fingerprint == screen.fingerprint and steps[-2].screen_fingerprint == screen.fingerprint
+            jev_in_tok = 0
+            llm_in_tok = 0
+            llm_out_tok = 0
+            decide_ms = 0.0
+            noul_map: dict[str, float] = {}
+            action: AgentAction | None = None
+
+            if self.brain == "llm":
+                action, llm_dec = self._decide_with_llm(
+                    mode="audit",
+                    goal=goal,
+                    screen=screen,
+                    steps=steps,
+                    installed_apps=None,
+                    shot_path=shot_path,
                 )
-
-            state_payload = {
-                "goal": goal,
-                "step": step_num,
-                "screen": screen.to_prompt_state(),
-                "visited_targets": visited_targets[-20:],
-            }
-            jev_resp = self.jev.system_one(state_payload, questions)
-            total_tokens += jev_resp.input_tokens
-
-            # Record high-confidence Jev compliance findings
-            noul_map = {k: v.noul for k, v in jev_resp.nouls.items()}
-            noul_rules = {
-                "is_fake_system_dialog": (
-                    "JEV_FAKE_SYSTEM_DIALOG",
-                    "HIGH",
-                    "Jev 语义研判疑似仿冒系统警告/误导性权限弹窗",
-                    "华为应用市场审核指南 3.9 & 3.10",
-                ),
-                "is_forced_permission_wall": (
-                    "JEV_FORCED_PERMISSION_WALL",
-                    "MEDIUM",
-                    "Jev 语义研判疑似强制索权阻断页",
-                    "华为应用市场审核指南 7.19 / 工信部26号文",
-                ),
-                "is_weakened_reject_ui": (
-                    "JEV_WEAKENED_REJECT_UI",
-                    "MEDIUM",
-                    "Jev 研判拒绝/关闭选项相对主同意按钮明显弱化",
-                    "华为应用市场审核指南 7.5 / 工信部26号文",
-                ),
-            }
-            for q_key, (cat, sev, desc, ref) in noul_rules.items():
-                prob = noul_map.get(q_key, 0.0)
-                if prob >= self.noul_threshold:
+                llm_in_tok = llm_dec.input_tokens
+                llm_out_tok = llm_dec.output_tokens
+                decide_ms = llm_dec.latency_ms
+                for lf in llm_dec.audit_findings:
+                    cat = str(lf.get("category", "LLM_COMPLIANCE_RISK"))
                     add_finding(
                         ComplianceFinding(
                             step=step_num,
                             category=cat,
-                            severity=sev,
-                            probability=prob,
-                            evidence=f"{desc} (Noul={prob:.2f}, 页面={screen.fingerprint})",
-                            rule_ref=ref,
+                            severity=str(lf.get("severity", "MEDIUM")).upper(),
+                            probability=0.90,
+                            evidence=str(lf.get("evidence", "")),
+                            rule_ref=str(lf.get("rule_ref", "华为应用市场审核指南 / 工信部26号文")),
                             screenshot_path=shot_path,
                         ),
                         dedup_key=f"{cat}:{screen.fingerprint}",
                     )
+            else:
+                assert self.jev is not None
+                interactive_criteria = self._build_interactive_criteria(screen)
+                action_criteria = {
+                    ActionType.TAP.value: "Tap an unvisited interactive element to discover deeper screens and permission prompts",
+                    ActionType.SCROLL_DOWN.value: "Scroll down to expose more controls",
+                    ActionType.BACK.value: "Return from a leaf or dead-end screen to explore other tabs",
+                }
+                questions: dict[str, dict[str, Any]] = {
+                    "action": make_choice(
+                        "Choose the best exploration action to maximize unique HarmonyOS screen coverage.",
+                        action_criteria,
+                    ),
+                    "is_fake_system_dialog": make_noul(
+                        "Does this screen appear to imitate a HarmonyOS system security warning or fake OS permission popup to mislead the user?"
+                    ),
+                    "is_forced_permission_wall": make_noul(
+                        "Does this screen aggressively force the user to grant sensitive permissions without a fair decline option?"
+                    ),
+                    "is_weakened_reject_ui": make_noul(
+                        "Is the decline/reject/close control visually weakened or disproportionately tiny compared to the primary consent button?"
+                    ),
+                }
+                if interactive_criteria:
+                    questions["target"] = make_choice(
+                        "Pick an unvisited interactive element index to explore next.",
+                        interactive_criteria,
+                    )
 
-            act_res = jev_resp.choices.get("action")
-            chosen_act = (
-                ActionType(act_res.choice)
-                if act_res and act_res.choice in ActionType._value2member_map_
-                else ActionType.BACK
-            )
-            conf = act_res.confidence if act_res else 0.0
-            target_idx: int | None = None
+                state_payload = {
+                    "goal": goal,
+                    "step": step_num,
+                    "screen": screen.to_prompt_state(),
+                    "visited_targets": visited_targets[-20:],
+                }
+                jev_resp = self.jev.system_one(state_payload, questions)
+                jev_in_tok = jev_resp.input_tokens
+                decide_ms = jev_resp.latency_ms
 
-            if chosen_act == ActionType.TAP and "target" in jev_resp.choices:
-                t_res = jev_resp.choices["target"]
-                if t_res.choice.isdigit():
-                    target_idx = int(t_res.choice)
-                    conf = min(conf, t_res.confidence)
-                    el = screen.find_by_index(target_idx)
-                    if el:
-                        visited_targets.append(el.to_compact_str())
-            elif chosen_act == ActionType.TAP:
-                chosen_act = ActionType.BACK
+                noul_map = {k: v.noul for k, v in jev_resp.nouls.items()}
+                noul_rules = {
+                    "is_fake_system_dialog": (
+                        "JEV_FAKE_SYSTEM_DIALOG",
+                        "HIGH",
+                        "Jev 语义研判疑似仿冒系统警告/误导性权限弹窗",
+                        "华为应用市场审核指南 3.9 & 3.10",
+                    ),
+                    "is_forced_permission_wall": (
+                        "JEV_FORCED_PERMISSION_WALL",
+                        "MEDIUM",
+                        "Jev 语义研判疑似强制索权阻断页",
+                        "华为应用市场审核指南 7.19 / 工信部26号文",
+                    ),
+                    "is_weakened_reject_ui": (
+                        "JEV_WEAKENED_REJECT_UI",
+                        "MEDIUM",
+                        "Jev 研判拒绝/关闭选项相对主同意按钮明显弱化",
+                        "华为应用市场审核指南 7.5 / 工信部26号文",
+                    ),
+                }
+                grey_zone_noul = False
+                for q_key, (cat, sev, desc, ref) in noul_rules.items():
+                    prob = noul_map.get(q_key, 0.0)
+                    if prob >= self.noul_threshold:
+                        add_finding(
+                            ComplianceFinding(
+                                step=step_num,
+                                category=cat,
+                                severity=sev,
+                                probability=prob,
+                                evidence=f"{desc} (Noul={prob:.2f}, 页面={screen.fingerprint})",
+                                rule_ref=ref,
+                                screenshot_path=shot_path,
+                            ),
+                            dedup_key=f"{cat}:{screen.fingerprint}",
+                        )
+                    elif prob >= 0.45:
+                        grey_zone_noul = True
 
-            action = AgentAction(
-                action=chosen_act,
-                target_index=target_idx,
-                confidence=conf,
-                source="jev",
-            )
+                act_res = jev_resp.choices.get("action")
+                chosen_act = (
+                    ActionType(act_res.choice)
+                    if act_res and act_res.choice in ActionType._value2member_map_
+                    else ActionType.BACK
+                )
+                conf = act_res.confidence if act_res else 0.0
+                target_idx: int | None = None
+
+                if chosen_act == ActionType.TAP and "target" in jev_resp.choices:
+                    t_res = jev_resp.choices["target"]
+                    if t_res.choice.isdigit():
+                        target_idx = int(t_res.choice)
+                        conf = min(conf, t_res.confidence)
+                elif chosen_act == ActionType.TAP:
+                    chosen_act = ActionType.BACK
+
+                escalate_reasons: list[str] = []
+                if self.brain == "hybrid":
+                    if screen.needs_visual_fallback:
+                        escalate_reasons.append("visual_fallback")
+                    if conf < self.hybrid_conf_threshold:
+                        escalate_reasons.append(f"low_conf({conf:.2f})")
+                    if stuck_loop:
+                        escalate_reasons.append("stuck_loop")
+                    if grey_zone_noul:
+                        escalate_reasons.append("grey_zone_compliance")
+
+                if escalate_reasons and self.llm is not None:
+                    action, llm_dec = self._decide_with_llm(
+                        mode="audit",
+                        goal=goal,
+                        screen=screen,
+                        steps=steps,
+                        installed_apps=None,
+                        shot_path=shot_path,
+                        hybrid_hint=",".join(escalate_reasons),
+                    )
+                    llm_in_tok = llm_dec.input_tokens
+                    llm_out_tok = llm_dec.output_tokens
+                    decide_ms += llm_dec.latency_ms
+                    for lf in llm_dec.audit_findings:
+                        cat = str(lf.get("category", "LLM_COMPLIANCE_RISK"))
+                        add_finding(
+                            ComplianceFinding(
+                                step=step_num,
+                                category=cat,
+                                severity=str(lf.get("severity", "MEDIUM")).upper(),
+                                probability=0.90,
+                                evidence=str(lf.get("evidence", "")),
+                                rule_ref=str(lf.get("rule_ref", "华为应用市场审核指南 / 工信部26号文")),
+                                screenshot_path=shot_path,
+                            ),
+                            dedup_key=f"{cat}:{screen.fingerprint}",
+                        )
+                else:
+                    action = AgentAction(
+                        action=chosen_act,
+                        target_index=target_idx,
+                        confidence=conf,
+                        source="jev",
+                    )
+
+            assert action is not None
+            if action.action == ActionType.TAP and action.target_index is not None:
+                el = screen.find_by_index(action.target_index)
+                if el:
+                    visited_targets.append(el.to_compact_str())
+
+            total_tokens += jev_in_tok
+            total_llm_tokens += llm_in_tok + llm_out_tok
+
             executed, exec_ms, err = self._execute_action(action, screen)
             steps.append(
                 StepTrace(
@@ -646,9 +845,11 @@ class HarmonyMobileJevAgent:
                     action=action,
                     executed=executed,
                     observe_ms=obs_ms,
-                    decide_ms=jev_resp.latency_ms,
+                    decide_ms=decide_ms,
                     execute_ms=exec_ms,
-                    jev_input_tokens=jev_resp.input_tokens,
+                    jev_input_tokens=jev_in_tok,
+                    llm_input_tokens=llm_in_tok,
+                    llm_output_tokens=llm_out_tok,
                     jev_nouls=noul_map,
                     sanitizer_alerts=list(screen.sanitizer_alerts),
                     screenshot_path=shot_path,
@@ -665,6 +866,7 @@ class HarmonyMobileJevAgent:
 
         result = RunResult(
             mode="audit",
+            brain=self.brain,
             goal=goal,
             success=True,
             stop_reason="audit_completed",
@@ -672,6 +874,7 @@ class HarmonyMobileJevAgent:
             findings=findings,
             visited_screens=len(visited_fps),
             total_input_tokens=total_tokens,
+            total_llm_tokens=total_llm_tokens,
         )
         if self.trace_dir is not None:
             write_run_artifacts(result, self.trace_dir)

@@ -61,7 +61,17 @@ PYTHONPATH=src python3 -m harmony_mobile_jev audit --mock --mock-scenario forged
 
 运行完成后会在 `traces/` 下自动生成 `trace.jsonl`、`summary.json` 与可直接双击浏览器打开的 **`report.html`**。
 
-### 2. 连接真实 HarmonyOS NEXT 设备 + TypeSafe Jev API
+### 2. 三种决策大脑模式（`--brain`）
+
+对齐 Droidrun 的 **System One + System Two** 混合架构，本项目同时支持决策模型与传统生成式大模型/VLM：
+
+| 模式 | 说明 | 适用场景 |
+| :--- | :--- | :--- |
+| `--brain jev` | **纯决策模型**（TypeSafe Jev System One） | 默认高频快跑，百毫秒级、极低成本 |
+| `--brain llm` | **纯传统大模型 / VLM**（Anthropic / OpenAI 兼容，自动读取 `~/.claude/settings.json`） | 与 Jev 做同场景延迟/Token 对比，或无 Jev Key 时独立运行 |
+| `--brain hybrid` | **Jev + LLM 双系统混合** | 常规走 Jev；遇低置信度、`Web`/`XComponent` 盲区或死循环时自动升级由传统 LLM 接管 |
+
+### 3. 连接真实 HarmonyOS NEXT 设备 + MiniMax Claude / TypeSafe Jev
 
 1. 准备环境：安装 Python 3.10+ 与鸿蒙 SDK 中的 `hdc`（确认 `hdc list targets` 能看到设备），可选安装 `hmdriver2` 提升单步速度：
    ```bash
@@ -82,11 +92,13 @@ PYTHONPATH=src python3 -m harmony_mobile_jev audit --mock --mock-scenario forged
    # 导出并查看当前屏幕归一化后的控件编号
    hmjev dump
 
-   # 自然语言驱动真机模拟点击
-   hmjev run --goal "打开设置并进入隐私和安全"
+   # 自然语言驱动真机模拟点击（纯 Jev / 纯传统 LLM / 双系统混合）
+   hmjev run --goal "打开设置并进入隐私和安全" --brain jev
+   hmjev run --goal "打开设置并进入 WLAN 页面" --brain llm
+   hmjev run --goal "打开设置并进入隐私和安全" --brain hybrid
 
    # 对指定鸿蒙 HAP 包执行动态隐私与安全合规审计
-   hmjev audit --bundle com.example.targetapp --max-steps 20
+   hmjev audit --bundle com.example.targetapp --brain hybrid --max-steps 20
    ```
 
 ---

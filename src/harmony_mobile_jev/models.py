@@ -149,17 +149,19 @@ class ActionType(str, Enum):
 class AgentAction:
     action: ActionType
     target_index: int | None = None
+    tap_xy: tuple[int, int] | None = None
     text: str | None = None
     bundle_name: str | None = None
     ability_name: str | None = None
     confidence: float = 1.0
-    source: str = "jev"  # "jev" | "scripted_probe" | "guard" | "fallback"
+    source: str = "jev"  # "jev" | "llm" | "scripted_probe" | "guard"
     note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "action": self.action.value,
             "target_index": self.target_index,
+            "tap_xy": list(self.tap_xy) if self.tap_xy else None,
             "text": self.text,
             "bundle_name": self.bundle_name,
             "ability_name": self.ability_name,
@@ -227,6 +229,8 @@ class StepTrace:
     decide_ms: float
     execute_ms: float
     jev_input_tokens: int = 0
+    llm_input_tokens: int = 0
+    llm_output_tokens: int = 0
     jev_nouls: dict[str, float] = field(default_factory=dict)
     sanitizer_alerts: list[SanitizerAlert] = field(default_factory=list)
     screenshot_path: str | None = None
@@ -247,6 +251,8 @@ class StepTrace:
                 "execute": round(self.execute_ms, 1),
             },
             "jev_input_tokens": self.jev_input_tokens,
+            "llm_input_tokens": self.llm_input_tokens,
+            "llm_output_tokens": self.llm_output_tokens,
             "jev_nouls": {k: round(v, 4) for k, v in self.jev_nouls.items()},
             "sanitizer_alerts": [a.to_dict() for a in self.sanitizer_alerts],
             "screenshot_path": self.screenshot_path,
@@ -260,22 +266,26 @@ class RunResult:
     goal: str
     success: bool
     stop_reason: str
+    brain: str = "jev"  # "jev" | "llm" | "hybrid"
     steps: list[StepTrace] = field(default_factory=list)
     findings: list[ComplianceFinding] = field(default_factory=list)
     visited_screens: int = 0
     total_input_tokens: int = 0
+    total_llm_tokens: int = 0
     trace_jsonl_path: str | None = None
     report_html_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "mode": self.mode,
+            "brain": self.brain,
             "goal": self.goal,
             "success": self.success,
             "stop_reason": self.stop_reason,
             "total_steps": len(self.steps),
             "visited_screens": self.visited_screens,
             "total_input_tokens": self.total_input_tokens,
+            "total_llm_tokens": self.total_llm_tokens,
             "findings": [f.to_dict() for f in self.findings],
             "steps": [s.to_dict() for s in self.steps],
             "trace_jsonl_path": self.trace_jsonl_path,

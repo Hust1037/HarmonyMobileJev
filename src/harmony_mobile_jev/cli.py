@@ -12,6 +12,7 @@ from .agent import HarmonyMobileJevAgent
 from .drivers import HdcUitestDriver, HmDriver2Adapter, MockHarmonyDriver
 from .drivers.base import HarmonyDriver
 from .jev_client import JevClient, MockJevClient, TypeSafeJevClient
+from .llm_client import GenerativeLLMClient, LLMClient, MockLLMClient
 from .ui_normalizer import normalize_harmony_layout
 
 
@@ -44,10 +45,26 @@ def _build_driver(args: argparse.Namespace) -> HarmonyDriver:
     return HdcUitestDriver(serial=serial)
 
 
-def _build_jev(args: argparse.Namespace) -> JevClient:
+def _build_jev(args: argparse.Namespace) -> JevClient | None:
+    brain = getattr(args, "brain", "jev")
+    if brain == "llm":
+        return None
     if getattr(args, "mock", False) or getattr(args, "mock_jev", False):
         return MockJevClient()
     return TypeSafeJevClient(model=getattr(args, "model", None))
+
+
+def _build_llm(args: argparse.Namespace) -> LLMClient | None:
+    brain = getattr(args, "brain", "jev")
+    if brain == "jev":
+        return None
+    if getattr(args, "mock", False) and not getattr(args, "live_llm", False):
+        return MockLLMClient()
+    return GenerativeLLMClient(
+        provider=getattr(args, "llm_provider", None),
+        base_url=getattr(args, "llm_base_url", None),
+        model=getattr(args, "llm_model", None),
+    )
 
 
 def _default_trace_dir(prefix: str) -> Path:
@@ -84,24 +101,30 @@ def cmd_dump(args: argparse.Namespace) -> int:
 def cmd_run(args: argparse.Namespace) -> int:
     driver = _build_driver(args)
     jev = _build_jev(args)
+    llm = _build_llm(args)
     trace_dir = Path(args.trace_dir) if args.trace_dir else _default_trace_dir("goal")
     agent = HarmonyMobileJevAgent(
         driver=driver,
         jev_client=jev,
+        llm_client=llm,
+        brain=args.brain,
         max_steps=args.max_steps,
         step_delay_sec=0.0 if args.mock else args.delay,
         capture_screenshots=not args.mock,
         trace_dir=trace_dir,
     )
     res = agent.run_goal(goal=args.goal, start_bundle=args.bundle)
-    print(f"目标：{res.goal}")
+    print(f"目标：{res.goal} | 决策模式：{res.brain}")
     print(f"状态：{'成功' if res.success else '未完成'} ({res.stop_reason})")
-    print(f"步数：{len(res.steps)} | 覆盖页面：{res.visited_screens} | Jev Tokens：{res.total_input_tokens}")
+    print(
+        f"步数：{len(res.steps)} | 覆盖页面：{res.visited_screens} | "
+        f"Jev Tokens：{res.total_input_tokens} | LLM Tokens：{res.total_llm_tokens}"
+    )
     for s in res.steps:
         print(
             f"  Step {s.step:02d} | {s.foreground_bundle} | "
-            f"{s.action.action.value}(idx={s.action.target_index}, conf={s.action.confidence:.2f}) "
-            f"| jev={s.decide_ms:.0f}ms"
+            f"[{s.action.source}] {s.action.action.value}(idx={s.action.target_index}, conf={s.action.confidence:.2f}) "
+            f"| decide={s.decide_ms:.0f}ms"
         )
     if res.report_html_path:
         print(f"报告已生成：{res.report_html_path}")
@@ -111,18 +134,24 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_audit(args: argparse.Namespace) -> int:
     driver = _build_driver(args)
     jev = _build_jev(args)
+    llm = _build_llm(args)
     trace_dir = Path(args.trace_dir) if args.trace_dir else _default_trace_dir("audit")
     agent = HarmonyMobileJevAgent(
         driver=driver,
         jev_client=jev,
+        llm_client=llm,
+        brain=args.brain,
         max_steps=args.max_steps,
         step_delay_sec=0.0 if args.mock else args.delay,
         capture_screenshots=not args.mock,
         trace_dir=trace_dir,
     )
     res = agent.run_security_audit(bundle_name=args.bundle, ability_name=args.ability)
-    print(f"审计目标：{args.bundle}")
-    print(f"步数：{len(res.steps)} | 覆盖页面：{res.visited_screens} | Jev Tokens：{res.total_input_tokens}")
+    print(f"审计目标：{args.bundle} | 决策模式：{res.brain}")
+    print(
+        f"步数：{len(res.steps)} | 覆盖页面：{res.visited_screens} | "
+        f"Jev Tokens：{res.total_input_tokens} | LLM Tokens：{res.total_llm_tokens}"
+    )
     print(f"检出安全/合规风险：{len(res.findings)} 项")
     for f in res.findings:
         print(f"  - [{f.severity}] {f.category} (p={f.probability:.2f}) | {f.evidence}")
@@ -146,8 +175,18 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--serial", help="指定鸿蒙设备 SN（hdc list targets）")
         p.add_argument("--driver", choices=["hdc", "hmdriver2"], help="底层驱动模式")
         p.add_argument("--model", help="Jev 模型版本（默认 jev-1.14.0）")
-        p.add_argument("--mock", action="store_true", help="使用内置鸿蒙模拟器 + Mock Jev 离线演示")
+        p.add_argument(
+            "--brain",
+            default="jev",
+            choices=["jev", "llm", "hybrid"],
+            help="决策引擎模式：jev (纯决策模型) | llm (纯传统大模型/VLM) | hybrid (Jev+LLM双系统混合)",
+        )
+        p.add_argument("--llm-provider", choices=["anthropic", "openai"], help="传统 LLM 协议类型")
+        p.add_argument("--llm-model", help="传统 LLM 模型名称（默认读取 ~/.claude/settings.json 或环境变量）")
+        p.add_argument("--llm-base-url", help="传统 LLM 接口地址")
+        p.add_argument("--mock", action="store_true", help="使用内置鸿蒙模拟器 + Mock 模型离线演示")
         p.add_argument("--mock-jev", action="store_true", help="使用真实鸿蒙设备 + Mock Jev 决策联调")
+        p.add_argument("--live-llm", action="store_true", help="在 --mock 模拟器下强制调用真实 LLM API")
         p.add_argument(
             "--mock-scenario",
             default="weakened_reject_crash",

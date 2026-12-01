@@ -102,12 +102,12 @@ def _render_html_report(result: RunResult) -> str:
 <body>
   <div class="wrap">
     <h1>Harmony MobileJev 执行与安全审计报告</h1>
-    <div class="sub">模式：<code>{html.escape(result.mode)}</code> · 目标：{html.escape(result.goal)} · 终止原因：<code>{html.escape(result.stop_reason)}</code></div>
+    <div class="sub">模式：<code>{html.escape(result.mode)}</code> · 决策大脑：<code>{html.escape(result.brain)}</code> · 目标：{html.escape(result.goal)} · 终止原因：<code>{html.escape(result.stop_reason)}</code></div>
     <div class="kpis">
       <div class="card"><div class="kpi-v">{len(result.steps)}</div><div class="kpi-l">执行步数</div></div>
       <div class="card"><div class="kpi-v">{result.visited_screens}</div><div class="kpi-l">覆盖唯一页面数</div></div>
       <div class="card"><div class="kpi-v">{len(result.findings)}</div><div class="kpi-l">安全/合规发现数</div></div>
-      <div class="card"><div class="kpi-v">{result.total_input_tokens}</div><div class="kpi-l">Jev 累计输入 Tokens</div></div>
+      <div class="card"><div class="kpi-v">{result.total_input_tokens} / {result.total_llm_tokens}</div><div class="kpi-l">Jev / LLM 累计 Tokens</div></div>
     </div>
 
     <h2>合规与安全风险发现</h2>
