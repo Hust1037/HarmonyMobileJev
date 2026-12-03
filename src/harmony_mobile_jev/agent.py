@@ -223,16 +223,124 @@ class HarmonyMobileJevAgent:
         except Exception as exc:
             return False, (time.perf_counter() - t0) * 1000.0, str(exc)
 
+    _SYSTEM_APP_HINTS = (
+        "settings",
+        "browser",
+        "gallery",
+        "photos",
+        "camera",
+        "contacts",
+        "appgallery",
+    )
+    _BILINGUAL_SYNONYMS = {
+        "设置": ("settings",),
+        "settings": ("设置",),
+        "wlan": ("wifi", "无线局域网"),
+        "wifi": ("wlan", "无线局域网"),
+        "蓝牙": ("bluetooth",),
+        "bluetooth": ("蓝牙",),
+        "隐私": ("privacy",),
+        "privacy": ("隐私",),
+        "安全": ("security",),
+        "security": ("安全",),
+        "权限": ("permission", "permissions"),
+        "应用": ("app", "apps"),
+        "显示": ("display",),
+        "电池": ("battery",),
+        "存储": ("storage",),
+    }
+
+    @classmethod
+    def _extract_goal_terms(cls, goal: str) -> set[str]:
+        """Extract ASCII tokens and CJK 2-grams (+ common bilingual aliases) for candidate ranking."""
+        terms: set[str] = set()
+        low = goal.lower()
+        for w in re.findall(r"[a-z0-9]{2,}", low):
+            if w != "done":
+                terms.add(w)
+                terms.update(cls._BILINGUAL_SYNONYMS.get(w, ()))
+        for seg in re.findall(r"[\u4e00-\u9fff]{2,}", goal):
+            for i in range(len(seg) - 1):
+                bg = seg[i : i + 2]
+                terms.add(bg)
+                terms.update(cls._BILINGUAL_SYNONYMS.get(bg, ()))
+        return terms
+
+    @staticmethod
+    def _goal_relevance_score(text: str, terms: set[str]) -> int:
+        if not terms or not text:
+            return 0
+        low = text.lower()
+        return sum(1 for t in terms if t in low)
+
     def _build_interactive_criteria(
-        self, screen: NormalizedScreen, max_items: int = 20
+        self,
+        screen: NormalizedScreen,
+        max_items: int = 25,
+        *,
+        goal: str = "",
+        visited_targets: list[str] | None = None,
     ) -> dict[str, str]:
+        """Select up to 25 interactive elements (single-pass A-Z limit) ranked by goal relevance & novelty."""
+        interactive = [el for el in screen.elements if el.clickable or el.editable]
+        if not interactive:
+            return {}
+
+        visited_set = set(visited_targets or ())
+        terms = self._extract_goal_terms(goal) if goal else set()
+
+        if len(interactive) > max_items:
+            ranked = sorted(
+                enumerate(interactive),
+                key=lambda pair: (
+                    -self._goal_relevance_score(
+                        f"{pair[1].text} {pair[1].description} {pair[1].element_id}", terms
+                    ),
+                    1 if pair[1].to_brief_label(max_text_len=24) in visited_set else 0,
+                    pair[0],
+                ),
+            )
+            chosen_indices = {idx for idx, _ in ranked[:max_items]}
+            selected = [el for idx, el in enumerate(interactive) if idx in chosen_indices]
+        else:
+            selected = interactive
+
         criteria: dict[str, str] = {}
-        for el in screen.elements:
-            if el.clickable or el.editable:
-                criteria[str(el.index)] = el.to_brief_label(max_text_len=24)
-                if len(criteria) >= max_items:
-                    break
+        for el in selected:
+            label = el.to_brief_label(max_text_len=24)
+            if label in visited_set:
+                label = f"{label} [visited]"
+            criteria[str(el.index)] = label
         return criteria
+
+    def _build_app_criteria(
+        self, installed_apps: list[str], goal: str, max_items: int = 25
+    ) -> dict[str, str]:
+        """Prioritize goal-matching & common system bundles within the 25-option single-pass cap."""
+        terms = self._extract_goal_terms(goal)
+        ranked = sorted(
+            installed_apps,
+            key=lambda b: (
+                -self._goal_relevance_score(b, terms),
+                0 if any(h in b.lower() for h in self._SYSTEM_APP_HINTS) else 1,
+                b,
+            ),
+        )
+        return {b: f"Launch HarmonyOS bundle {b}" for b in ranked[:max_items]}
+
+    @staticmethod
+    def _unchanged_screen_warning(
+        steps: list[StepTrace], screen: NormalizedScreen
+    ) -> str | None:
+        if not steps:
+            return None
+        last = steps[-1]
+        if last.screen_fingerprint == screen.fingerprint:
+            return (
+                f"Previous step ({last.action.action.value}, idx={last.action.target_index}) "
+                "did NOT change the screen; choose a different action or unvisited element."
+            )
+        return None
 
     def _save_step_screenshot(self, step: int) -> str | None:
         if not self.capture_screenshots or self.trace_dir is None:
@@ -449,38 +557,48 @@ class HarmonyMobileJevAgent:
                 server_decide_ms = llm_dec.server_latency_ms
             else:
                 assert self.jev is not None
-                interactive_criteria = self._build_interactive_criteria(screen, max_items=35)
+                interactive_criteria = self._build_interactive_criteria(
+                    screen,
+                    max_items=25,
+                    goal=goal,
+                    visited_targets=visited_targets,
+                )
                 on_launcher = screen.foreground_bundle in self.LAUNCHER_BUNDLES
+                warning = self._unchanged_screen_warning(steps, screen)
                 action_criteria = {
-                    ActionType.TAP.value: "Tap one of the interactive UI elements on screen to progress toward the goal",
-                    ActionType.SCROLL_DOWN.value: "Scroll down to reveal more content",
-                    ActionType.SCROLL_UP.value: "Scroll up to earlier content",
-                    ActionType.DONE.value: "The goal has already been fully achieved on the current screen",
+                    ActionType.TAP.value: f"Tap a visible UI element on screen to make progress toward: {goal}",
+                    ActionType.SCROLL_DOWN.value: f"Scroll down to reveal hidden items needed for: {goal}",
+                    ActionType.SCROLL_UP.value: "Scroll up to view earlier items above the fold",
                 }
+                if not (step_num == 1 and on_launcher):
+                    action_criteria[ActionType.DONE.value] = (
+                        f"Stop ONLY if the current screen already proves the full goal is achieved ({goal})"
+                    )
                 if not on_launcher:
-                    action_criteria[ActionType.BACK.value] = "Navigate back to the previous page"
-                    action_criteria[ActionType.HOME.value] = "Return directly to the HarmonyOS home screen / launcher"
+                    action_criteria[ActionType.BACK.value] = "Go back one page (use if stuck on a wrong subpage)"
+                    action_criteria[ActionType.HOME.value] = "Return to the HarmonyOS home screen / launcher"
                 if installed_apps and on_launcher:
-                    action_criteria[ActionType.OPEN_APP.value] = "Directly launch an installed HarmonyOS app"
+                    action_criteria[ActionType.OPEN_APP.value] = f"Directly launch an installed HarmonyOS app for: {goal}"
 
+                repeat_hint = " Avoid repeating the ineffective previous action." if warning else ""
                 questions: dict[str, dict[str, Any]] = {
                     "action": make_choice(
-                        "Choose the single best next mobile action to accomplish the user goal.",
+                        f"Goal: {goal}. Choose the single best next HarmonyOS action on the current screen.{repeat_hint}",
                         action_criteria,
                     ),
                 }
                 if interactive_criteria:
                     questions["target"] = make_choice(
-                        "If action is TAP, choose the exact UI element index to tap.",
+                        f"Goal: {goal}. If tapping, pick the exact element index matching the goal (prefer items NOT marked [visited]).{repeat_hint}",
                         interactive_criteria,
                     )
                 if installed_apps and ActionType.OPEN_APP.value in action_criteria:
                     questions["app"] = make_choice(
-                        "If action is OPEN_APP, pick which HarmonyOS bundle name to launch.",
-                        {b: f"Launch HarmonyOS bundle {b}" for b in installed_apps[:25]},
+                        f"Goal: {goal}. If launching an app, pick the matching HarmonyOS bundle name.",
+                        self._build_app_criteria(installed_apps, goal, max_items=25),
                     )
 
-                state_payload = {
+                state_payload: dict[str, Any] = {
                     "goal": goal,
                     "step": step_num,
                     "screen": screen.to_prompt_state(max_elements=40, max_text_len=28),
@@ -490,6 +608,8 @@ class HarmonyMobileJevAgent:
                     ],
                     "visited": visited_targets[-6:],
                 }
+                if warning:
+                    state_payload["last_action_warning"] = warning
 
                 jev_resp = self._call_jev(state_payload, questions, shot_path)
                 jev_in_tok = jev_resp.input_tokens
@@ -548,8 +668,6 @@ class HarmonyMobileJevAgent:
                     llm_in_tok = llm_dec.input_tokens
                     llm_out_tok = llm_dec.output_tokens
                     decide_ms += llm_dec.latency_ms
-                    if llm_dec.server_latency_ms is not None:
-                        server_decide_ms = (server_decide_ms or 0.0) + llm_dec.server_latency_ms
                     if llm_dec.server_latency_ms is not None:
                         server_decide_ms = (server_decide_ms or 0.0) + llm_dec.server_latency_ms
                 else:
@@ -894,39 +1012,56 @@ class HarmonyMobileJevAgent:
                     )
             else:
                 assert self.jev is not None
-                interactive_criteria = self._build_interactive_criteria(screen)
+                interactive_criteria = self._build_interactive_criteria(
+                    screen,
+                    max_items=20,
+                    goal="隐私 安全 权限 账号 通知 设置",
+                    visited_targets=visited_targets,
+                )
+                warning = self._unchanged_screen_warning(steps, screen)
+                repeat_hint = " Previous action did NOT change screen; choose a different action." if warning else ""
                 action_criteria = {
-                    ActionType.TAP.value: "Tap an unvisited interactive element to discover deeper screens and permission prompts",
-                    ActionType.SCROLL_DOWN.value: "Scroll down to expose more controls",
-                    ActionType.BACK.value: "Return from a leaf or dead-end screen to explore other tabs",
+                    ActionType.TAP.value: "Tap an unvisited element (NOT marked [visited]) to enter privacy/security/permission subpages",
+                    ActionType.SCROLL_DOWN.value: "Scroll down to expose more controls below",
+                    ActionType.BACK.value: "Return to the previous page if current controls are visited or a leaf screen",
                 }
                 questions: dict[str, dict[str, Any]] = {
                     "action": make_choice(
-                        "Choose the best exploration action to maximize unique HarmonyOS screen coverage.",
+                        f"Goal: {goal}. Choose the best next action to explore unvisited screens and inspect compliance.{repeat_hint}",
                         action_criteria,
                     ),
                     "is_fake_system_dialog": make_noul(
-                        "Does this screen appear to imitate a HarmonyOS system security warning or fake OS permission popup to mislead the user?"
+                        "Does this screen imitate a HarmonyOS system security warning or fake OS permission popup to mislead the user?"
                     ),
                     "is_forced_permission_wall": make_noul(
-                        "Does this screen aggressively force the user to grant sensitive permissions without a fair decline option?"
+                        "Does this screen force the user to grant sensitive permissions without a fair decline option?"
                     ),
                     "is_weakened_reject_ui": make_noul(
-                        "Is the decline/reject/close control visually weakened or disproportionately tiny compared to the primary consent button?"
+                        "Is the decline/reject/close control visually weakened or tiny (area ratio < 0.3) compared to the consent button?"
                     ),
                 }
                 if interactive_criteria:
                     questions["target"] = make_choice(
-                        "Pick an unvisited interactive element index to explore next.",
+                        f"Goal: {goal}. Pick an unvisited element index (prefer items NOT marked [visited] and relevant to privacy/settings).{repeat_hint}",
                         interactive_criteria,
                     )
 
-                state_payload = {
+                state_payload: dict[str, Any] = {
                     "goal": goal,
                     "step": step_num,
                     "screen": screen.to_prompt_state(max_elements=22, max_text_len=28),
                     "visited": visited_targets[-8:],
                 }
+                if warning:
+                    state_payload["last_action_warning"] = warning
+                _, agree_btn, reject_btn = self._find_privacy_buttons(screen)
+                if agree_btn and reject_btn:
+                    ratio = round(reject_btn.bounds.area / max(1, agree_btn.bounds.area), 3)
+                    state_payload["privacy_button_geometry"] = (
+                        f"agree({agree_btn.text or agree_btn.description})={agree_btn.bounds.width}x{agree_btn.bounds.height}, "
+                        f"reject({reject_btn.text or reject_btn.description})={reject_btn.bounds.width}x{reject_btn.bounds.height}, "
+                        f"reject_to_agree_area_ratio={ratio}"
+                    )
                 jev_resp = self._call_jev(state_payload, questions, shot_path)
                 jev_in_tok = jev_resp.input_tokens
                 decide_ms = jev_resp.latency_ms

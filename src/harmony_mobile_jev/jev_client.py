@@ -374,7 +374,7 @@ class MockJevClient:
 
             # 2. In audit/exploration mode, prefer unvisited non-back buttons
             for k, desc in criteria.items():
-                if "返回" in desc:
+                if "返回" in desc or "[visited]" in desc:
                     continue
                 if desc not in visited_targets:
                     return k, 0.89

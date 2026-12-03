@@ -69,6 +69,75 @@ class TestHarmonyMobileJevAgent(unittest.TestCase):
         self.assertIn("L1_AGENT_HIJACK", cats)
         self.assertIn("JEV_FAKE_SYSTEM_DIALOG", cats)
 
+    def test_interactive_and_app_criteria_rank_goal_items_within_25(self) -> None:
+        from harmony_mobile_jev.models import Bounds, NormalizedScreen, UIElement
+
+        elements = [
+            UIElement(
+                index=i,
+                node_type="Row",
+                text=f"Item {i}" if i != 39 else "隐私和安全",
+                element_id="",
+                description="",
+                bounds=Bounds(0, i * 20, 100, i * 20 + 18),
+                clickable=True,
+                scrollable=False,
+                editable=False,
+                enabled=True,
+                checked=False,
+            )
+            for i in range(42)
+        ]
+        screen = NormalizedScreen(elements=elements, fingerprint="fp_dense")
+        agent = HarmonyMobileJevAgent(
+            driver=MockHarmonyDriver(),
+            jev_client=MockJevClient(),
+        )
+        criteria = agent._build_interactive_criteria(
+            screen,
+            max_items=25,
+            goal="进入 隐私和安全 页面",
+            visited_targets=['Row: "Item 0"'],
+        )
+        self.assertEqual(len(criteria), 25)
+        self.assertIn("39", criteria)
+        self.assertNotIn("0", criteria)
+
+        small_screen = NormalizedScreen(elements=elements[:10], fingerprint="fp_small")
+        small_criteria = agent._build_interactive_criteria(
+            small_screen,
+            max_items=25,
+            goal="进入 隐私和安全 页面",
+            visited_targets=['Row: "Item 0"'],
+        )
+        self.assertIn("[visited]", small_criteria["0"])
+
+        apps = [f"com.atomicservice.{i:04d}" for i in range(30)] + ["com.huawei.hmos.settings"]
+        app_criteria = agent._build_app_criteria(apps, goal="打开设置并进入 WLAN", max_items=25)
+        self.assertEqual(len(app_criteria), 25)
+        self.assertIn("com.huawei.hmos.settings", app_criteria)
+
+    def test_jev_goal_instructions_include_user_goal(self) -> None:
+        captured: list[dict] = []
+
+        class SpyJev(MockJevClient):
+            def system_one(self, state, questions, **kwargs):
+                captured.append({"state": state, "questions": questions})
+                return super().system_one(state, questions, **kwargs)
+
+        agent = HarmonyMobileJevAgent(
+            driver=MockHarmonyDriver(scenario="compliant"),
+            jev_client=SpyJev(),
+            max_steps=3,
+            step_delay_sec=0.0,
+        )
+        agent.run_goal("打开设置并进入 WLAN 页面")
+        self.assertGreaterEqual(len(captured), 1)
+        q0 = captured[0]["questions"]
+        self.assertIn("打开设置并进入 WLAN 页面", q0["action"]["instructions"])
+        if "target" in q0:
+            self.assertIn("打开设置并进入 WLAN 页面", q0["target"]["instructions"])
+
 
 if __name__ == "__main__":
     unittest.main()

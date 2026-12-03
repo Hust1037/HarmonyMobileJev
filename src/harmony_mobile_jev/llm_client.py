@@ -230,7 +230,11 @@ class GenerativeLLMClient:
                 "or configure `~/.claude/settings.json`."
             )
         self.timeout_sec = timeout_sec
-        self.enable_vision = enable_vision
+        env_vision = os.getenv("LLM_ENABLE_VISION")
+        if env_vision is not None:
+            self.enable_vision = env_vision.strip().lower() not in {"0", "false", "no"}
+        else:
+            self.enable_vision = enable_vision
 
     def decide(
         self,
@@ -277,6 +281,8 @@ class GenerativeLLMClient:
                 )
             except LLMClientError:
                 if img_b64 is not None and not grid_mode:
+                    # Disable non-grid vision for subsequent steps once a text-only model rejects image blocks
+                    self.enable_vision = False
                     raw_text, in_tok, out_tok, srv_ms = self._call_api(
                         sys_prompt, prompt_to_send, None, media_type=media_type
                     )
