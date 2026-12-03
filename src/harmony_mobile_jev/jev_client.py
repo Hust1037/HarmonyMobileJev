@@ -30,6 +30,7 @@ class JevClient(Protocol):
         state: str | dict[str, Any],
         questions: dict[str, dict[str, Any]],
         *,
+        images: list[str] | None = None,
         enable_images: bool = False,
         enable_long_context: bool = False,
     ) -> JevResponse:
@@ -169,14 +170,17 @@ class TypeSafeJevClient:
         state: str | dict[str, Any],
         questions: dict[str, dict[str, Any]],
         *,
+        images: list[str] | None = None,
         enable_images: bool = False,
         enable_long_context: bool = False,
     ) -> JevResponse:
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model,
             "state": state,
             "questions": questions,
         }
+        if images:
+            payload["images"] = images
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
         headers = {
@@ -238,6 +242,7 @@ class MockJevClient:
         state: str | dict[str, Any],
         questions: dict[str, dict[str, Any]],
         *,
+        images: list[str] | None = None,
         enable_images: bool = False,
         enable_long_context: bool = False,
     ) -> JevResponse:

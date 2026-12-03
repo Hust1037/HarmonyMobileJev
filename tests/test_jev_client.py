@@ -57,6 +57,16 @@ class TestJevClient(unittest.TestCase):
         self.assertIn("action", resp.choices)
         self.assertGreater(resp.nouls["is_fake_system_dialog"].noul, 0.8)
 
+    def test_mock_jev_accepts_multimodal_images(self) -> None:
+        client = MockJevClient()
+        resp = client.system_one(
+            state="screen",
+            questions={"action": make_choice("next", {"TAP": "tap"})},
+            images=["data:image/jpeg;base64,abc123"],
+            enable_images=True,
+        )
+        self.assertEqual(resp.choices["action"].choice, "TAP")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,9 @@ Implements the droidrun/mobile-jev 4-stage typed control loop adapted for Harmon
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import re
 import time
 from datetime import datetime, timezone
@@ -69,6 +71,7 @@ class HarmonyMobileJevAgent:
         max_steps: int = 15,
         step_delay_sec: float = 0.25,
         capture_screenshots: bool = False,
+        jev_images: bool = False,
         trace_dir: Path | None = None,
         noul_threshold: float = 0.75,
     ) -> None:
@@ -89,9 +92,49 @@ class HarmonyMobileJevAgent:
         self.grid_rows = grid_rows
         self.max_steps = max_steps
         self.step_delay_sec = step_delay_sec
-        self.capture_screenshots = capture_screenshots or (brain in {"grid_vlm", "ocr_hybrid"})
+        self.jev_images = jev_images
+        self.capture_screenshots = (
+            capture_screenshots or jev_images or (brain in {"grid_vlm", "ocr_hybrid"})
+        )
         self.trace_dir = trace_dir
         self.noul_threshold = noul_threshold
+
+    def _encode_shot_for_jev(self, shot_path: str | None) -> list[str] | None:
+        """Downscale and JPEG-encode a step screenshot for multimodal Jev `/v1/systemone`."""
+        if not self.jev_images or not shot_path:
+            return None
+        p = Path(shot_path)
+        if not p.is_file():
+            return None
+        try:
+            from PIL import Image
+
+            with Image.open(p) as im:
+                rgb = im.convert("RGB")
+                rgb.thumbnail((768, 768))
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=80)
+                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                return [f"data:image/jpeg;base64,{b64}"]
+        except Exception:
+            return None
+
+    def _call_jev(
+        self,
+        state_payload: str | dict[str, Any],
+        questions: dict[str, dict[str, Any]],
+        shot_path: str | None,
+    ) -> Any:
+        assert self.jev is not None
+        shot_imgs = self._encode_shot_for_jev(shot_path)
+        if shot_imgs:
+            return self.jev.system_one(
+                state_payload,
+                questions,
+                images=shot_imgs,
+                enable_images=True,
+            )
+        return self.jev.system_one(state_payload, questions)
 
     def _observe(self) -> tuple[NormalizedScreen, float]:
         t0 = time.perf_counter()
@@ -406,16 +449,18 @@ class HarmonyMobileJevAgent:
                 server_decide_ms = llm_dec.server_latency_ms
             else:
                 assert self.jev is not None
-                interactive_criteria = self._build_interactive_criteria(screen)
+                interactive_criteria = self._build_interactive_criteria(screen, max_items=35)
+                on_launcher = screen.foreground_bundle in self.LAUNCHER_BUNDLES
                 action_criteria = {
                     ActionType.TAP.value: "Tap one of the interactive UI elements on screen to progress toward the goal",
                     ActionType.SCROLL_DOWN.value: "Scroll down to reveal more content",
                     ActionType.SCROLL_UP.value: "Scroll up to earlier content",
-                    ActionType.BACK.value: "Navigate back to the previous page",
-                    ActionType.HOME.value: "Return directly to the HarmonyOS home screen / launcher",
                     ActionType.DONE.value: "The goal has already been fully achieved on the current screen",
                 }
-                if installed_apps and screen.foreground_bundle in self.LAUNCHER_BUNDLES:
+                if not on_launcher:
+                    action_criteria[ActionType.BACK.value] = "Navigate back to the previous page"
+                    action_criteria[ActionType.HOME.value] = "Return directly to the HarmonyOS home screen / launcher"
+                if installed_apps and on_launcher:
                     action_criteria[ActionType.OPEN_APP.value] = "Directly launch an installed HarmonyOS app"
 
                 questions: dict[str, dict[str, Any]] = {
@@ -438,7 +483,7 @@ class HarmonyMobileJevAgent:
                 state_payload = {
                     "goal": goal,
                     "step": step_num,
-                    "screen": screen.to_prompt_state(max_elements=24, max_text_len=32),
+                    "screen": screen.to_prompt_state(max_elements=40, max_text_len=28),
                     "recent_actions": [
                         {"action": s.action.action.value, "idx": s.action.target_index}
                         for s in steps[-3:]
@@ -446,10 +491,9 @@ class HarmonyMobileJevAgent:
                     "visited": visited_targets[-6:],
                 }
 
-                jev_resp = self.jev.system_one(state_payload, questions)
+                jev_resp = self._call_jev(state_payload, questions, shot_path)
                 jev_in_tok = jev_resp.input_tokens
                 decide_ms = jev_resp.latency_ms
-                server_decide_ms = jev_resp.server_latency_ms
                 server_decide_ms = jev_resp.server_latency_ms
 
                 act_res = jev_resp.choices.get("action")
@@ -883,7 +927,7 @@ class HarmonyMobileJevAgent:
                     "screen": screen.to_prompt_state(max_elements=22, max_text_len=28),
                     "visited": visited_targets[-8:],
                 }
-                jev_resp = self.jev.system_one(state_payload, questions)
+                jev_resp = self._call_jev(state_payload, questions, shot_path)
                 jev_in_tok = jev_resp.input_tokens
                 decide_ms = jev_resp.latency_ms
                 server_decide_ms = jev_resp.server_latency_ms

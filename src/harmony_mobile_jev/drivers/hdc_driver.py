@@ -107,17 +107,18 @@ class HdcUitestDriver:
         return sorted(set(bundles))
 
     def get_foreground_app(self) -> tuple[str, str]:
-        """Parse current foreground bundle & ability from `aa dump -l`."""
+        """Parse the active `#FOREGROUND` mission from `aa dump -l`, defaulting to SceneBoard launcher."""
         out = self._shell("aa dump -l", check=False)
-        bundle = ""
-        ability = ""
-        m_bundle = re.search(r"bundle\s+name\s*\[([^\]]+)\]", out, re.IGNORECASE)
-        m_ability = re.search(r"main\s+name\s*\[([^\]]+)\]", out, re.IGNORECASE)
-        if m_bundle:
-            bundle = m_bundle.group(1).strip()
-        if m_ability:
-            ability = m_ability.group(1).strip()
-        return bundle, ability
+        for block in re.split(r"(?=Mission ID #|AbilityRecord ID #)", out):
+            if not re.search(r"state\s+#FOREGROUND", block, re.IGNORECASE):
+                continue
+            m_bundle = re.search(r"bundle\s+name\s*\[([^\]]+)\]", block, re.IGNORECASE)
+            m_ability = re.search(r"main\s+name\s*\[([^\]]+)\]", block, re.IGNORECASE)
+            if m_bundle:
+                bundle = m_bundle.group(1).strip()
+                ability = m_ability.group(1).strip() if m_ability else ""
+                return bundle, ability
+        return "com.ohos.sceneboard", "MainAbility"
 
     def dump_layout(self) -> dict[str, Any]:
         self._shell(f"uitest dumpLayout -p {self.REMOTE_LAYOUT_PATH}")
@@ -127,10 +128,24 @@ class HdcUitestDriver:
             raw = local_file.read_text(encoding="utf-8", errors="replace")
         return json.loads(raw)
 
+    def _resolve_main_ability(self, bundle_name: str) -> str | None:
+        raw = self._shell(f"bm dump -n {shlex.quote(bundle_name)}", check=False)
+        m_main = re.search(r'"mainElementName"\s*:\s*"([^"]+)"', raw)
+        if m_main and m_main.group(1):
+            return m_main.group(1)
+        m_name = re.search(r'"name"\s*:\s*"([^"]*MainAbility)"', raw)
+        if m_name:
+            return m_name.group(1)
+        return None
+
     def start_app(self, bundle_name: str, ability_name: str = "EntryAbility") -> None:
         b = shlex.quote(bundle_name)
         a = shlex.quote(ability_name)
-        self._shell(f"aa start -b {b} -a {a}")
+        out = self._shell(f"aa start -b {b} -a {a}", check=False)
+        if "error:" in out.lower() or "failed" in out.lower():
+            resolved = self._resolve_main_ability(bundle_name)
+            if resolved and resolved != ability_name:
+                self._shell(f"aa start -b {b} -a {shlex.quote(resolved)}", check=False)
 
     def force_stop_app(self, bundle_name: str) -> None:
         b = shlex.quote(bundle_name)

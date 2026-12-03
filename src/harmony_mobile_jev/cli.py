@@ -115,6 +115,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         max_steps=args.max_steps,
         step_delay_sec=0.0 if args.mock else args.delay,
         capture_screenshots=not args.mock,
+        jev_images=getattr(args, "jev_images", False),
         trace_dir=trace_dir,
     )
     res = agent.run_goal(goal=args.goal, start_bundle=args.bundle)
@@ -157,6 +158,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         max_steps=args.max_steps,
         step_delay_sec=0.0 if args.mock else args.delay,
         capture_screenshots=not args.mock,
+        jev_images=getattr(args, "jev_images", False),
         trace_dir=trace_dir,
     )
     res = agent.run_security_audit(bundle_name=args.bundle, ability_name=args.ability)
@@ -195,6 +197,11 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--driver", choices=["hdc", "hmdriver2"], help="底层驱动模式")
         p.add_argument("--model", help="Jev 模型版本（云端默认 jev-1.14.0，本地服务默认 .）")
         p.add_argument("--jev-url", help="Jev SystemOne 接口地址（例如本地 http://127.0.0.1:8090/v1/systemone）")
+        p.add_argument(
+            "--jev-images",
+            action="store_true",
+            help="将缩放后的设备截图一并发送给多模态 Jev 模型（/v1/systemone images）",
+        )
         p.add_argument(
             "--brain",
             default="jev",
