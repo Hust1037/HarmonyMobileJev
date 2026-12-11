@@ -332,6 +332,7 @@ def run_security_audit_loop(
                 hybrid_hint=f"llm_lease({lease_reason})",
                 working_memory=memory,
                 force_vision=need_vis,
+                role="executor",
             )
             lease.on_llm_decision(llm_dec.handoff, reason=llm_dec.reasoning)
             llm_in_tok = llm_dec.input_tokens
@@ -521,6 +522,7 @@ def run_security_audit_loop(
                         hybrid_hint=",".join(escalate_reasons),
                         working_memory=memory,
                         force_vision=request_vision,
+                        role="executor",
                     )
                     lease.consecutive_llm_steps = 1
                     lease.on_llm_decision(llm_dec.handoff, reason=llm_dec.reasoning)

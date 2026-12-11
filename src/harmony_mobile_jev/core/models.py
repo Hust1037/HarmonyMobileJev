@@ -117,6 +117,7 @@ class UIElement:
         include_bounds: bool = False,
         include_id: bool = False,
         max_text_len: int = 42,
+        deduplicate_pipe: bool = False,
     ) -> str:
         """Compact single-line representation fed into Jev/LLM state."""
         flags = []
@@ -130,7 +131,12 @@ class UIElement:
             flags.append("checked")
         flag_str = ",".join(flags) if flags else "view"
         raw_label = self.text or self.description or self.element_id or "(unnamed)"
-        label = raw_label if len(raw_label) <= max_text_len else raw_label[: max_text_len - 2] + ".."
+        if deduplicate_pipe:
+            label = compact_pipe_text(raw_label, max_len=max_text_len)
+        elif len(raw_label) <= max_text_len:
+            label = raw_label
+        else:
+            label = raw_label[: max_text_len - 2] + ".."
         id_part = ""
         if include_id and self.element_id:
             short_id = self.element_id if len(self.element_id) <= 28 else self.element_id[:26] + ".."
@@ -220,22 +226,34 @@ class NormalizedScreen:
         include_id: bool = False,
         max_text_len: int = 42,
         prioritize_interactive: bool = True,
+        deduplicate_pipe: bool = False,
     ) -> str:
         if len(self.elements) <= max_elements or not prioritize_interactive:
             selected = self.elements[:max_elements]
         else:
             interactive = [el for el in self.elements if el.clickable or el.editable]
-            if len(interactive) >= max_elements:
-                selected = interactive[:max_elements]
-            else:
-                chosen_ids = {el.index for el in interactive}
-                selected = list(interactive)
-                for el in self.elements:
-                    if len(selected) >= max_elements:
-                        break
-                    if el.index not in chosen_ids:
-                        selected.append(el)
-                selected.sort(key=lambda el: el.index)
+            static_ctx = [
+                el for el in self.elements
+                if not (el.clickable or el.editable) and (el.text or el.description)
+            ]
+            # Reserve a few slots for static page headers/values so dense screens stay readable
+            static_reserve = min(len(static_ctx), max(0, max_elements // 6)) if static_ctx else 0
+            interactive_cap = max(1, max_elements - static_reserve)
+            selected = list(interactive[:interactive_cap])
+            chosen_ids = {el.index for el in selected}
+            for el in static_ctx:
+                if len(selected) >= max_elements:
+                    break
+                if el.index not in chosen_ids:
+                    selected.append(el)
+                    chosen_ids.add(el.index)
+            for el in self.elements:
+                if len(selected) >= max_elements:
+                    break
+                if el.index not in chosen_ids:
+                    selected.append(el)
+                    chosen_ids.add(el.index)
+            selected.sort(key=lambda el: el.index)
 
         lines = [
             f"Foreground: {self.foreground_bundle or 'unknown'}",
@@ -253,6 +271,7 @@ class NormalizedScreen:
                     include_bounds=include_bounds,
                     include_id=include_id,
                     max_text_len=max_text_len,
+                    deduplicate_pipe=deduplicate_pipe,
                 )
             )
         return "\n".join(lines)

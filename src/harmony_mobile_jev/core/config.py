@@ -24,6 +24,7 @@ CONFIG_TO_ENV: dict[str, str] = {
     "vision": "HMJEV_VISION",
     "max_steps": "HMJEV_MAX_STEPS",
     "hybrid_conf": "HMJEV_HYBRID_CONF",
+    "context_window": "HMJEV_CONTEXT_WINDOW",
 }
 
 BRAIN_MODE_OPTIONS: tuple[dict[str, str], ...] = (

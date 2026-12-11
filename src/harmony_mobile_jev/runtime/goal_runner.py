@@ -129,6 +129,8 @@ def run_goal_loop(
     goal: str,
     start_bundle: str | None = None,
     wait_sec: float | None = None,
+    initial_memory: list[str] | None = None,
+    session_summary: str = "",
 ) -> RunResult:
     """Execute natural-language goal automation with Plan-and-Execute Dual-System coordination."""
     target_app_names = extract_target_app_names(goal)
@@ -210,6 +212,8 @@ def run_goal_loop(
     active_subgoal = ""
     subgoal_steps = 0
     memory = WorkingMemory()
+    if initial_memory:
+        memory.update(initial_memory)
     lease = SystemTwoLease()
     nav_guard = NavigationGuard(launcher_bundles=agent.LAUNCHER_BUNDLES)
     steps: list[StepTrace] = []
@@ -344,6 +348,9 @@ def run_goal_loop(
                 shot_path=shot_path,
                 working_memory=memory,
                 force_vision=need_vis,
+                role="executor",
+                expected_app_bundles=expected_app_bundles,
+                session_summary=session_summary,
             )
             llm_in_tok = llm_dec.input_tokens
             llm_out_tok = llm_dec.output_tokens
@@ -387,7 +394,12 @@ def run_goal_loop(
                 working_memory=memory,
                 plan_steps=plan.to_compact_list() if plan.planned_by_llm else None,
                 force_vision=need_vis,
+                role="manager",
+                expected_app_bundles=expected_app_bundles,
+                session_summary=session_summary,
             )
+            if llm_dec.step_status == "done" and llm_dec.step_result:
+                agent.context_manager.learn_from_step(screen.foreground_bundle, llm_dec.step_result)
             subgoal_steps = 0
             _apply_llm_plan_updates(
                 agent=agent, step_num=step_num, plan=plan, memory=memory, llm_dec=llm_dec
@@ -695,6 +707,7 @@ def run_goal_loop(
                         )
                         action.note = f"[{'|'.join(escalate_reasons)}] {action.note}".strip()
                     else:
+                        esc_role = "manager" if step_budget_exceeded else "executor"
                         action, llm_dec = agent._decide_with_llm(
                             mode="goal",
                             goal=goal,
@@ -706,7 +719,12 @@ def run_goal_loop(
                             working_memory=memory,
                             plan_steps=plan.to_compact_list() if plan.planned_by_llm else None,
                             force_vision=request_vision,
+                            role=esc_role,
+                            expected_app_bundles=expected_app_bundles,
+                            session_summary=session_summary,
                         )
+                        if llm_dec.step_status == "done" and llm_dec.step_result:
+                            agent.context_manager.learn_from_step(screen.foreground_bundle, llm_dec.step_result)
                     if (
                         action.action == ActionType.TAP
                         and need_input

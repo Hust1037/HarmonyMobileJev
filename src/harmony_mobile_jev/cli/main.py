@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..cognition.context_manager import DEFAULT_CONTEXT_WINDOW_TOKENS, resolve_context_char_budget
 from ..cognition.jev_client import JevClient, MockJevClient, TypeSafeJevClient
 from ..cognition.llm_client import GenerativeLLMClient, LLMClient, MockLLMClient, load_claude_settings_env
 from ..core.config import (
@@ -34,7 +35,7 @@ from ..execution.drivers.base import HarmonyDriver
 from ..execution.drivers.hdc_driver import resolve_hdc_bin
 from ..perception.ui_normalizer import normalize_harmony_layout
 from ..reporting.console import MobilerunConsole
-from ..runtime.agent import HarmonyMobileJevAgent
+from ..runtime import HarmonyChatSession, HarmonyMobileJevAgent, load_session_snapshot
 
 VALID_BRAINS = ("jev", "llm", "hybrid", "grid_vlm", "ocr_hybrid")
 
@@ -111,6 +112,16 @@ def _resolve_steps(args: argparse.Namespace, default: int = 15) -> int:
     if env_steps.isdigit() and int(env_steps) > 0:
         return int(env_steps)
     return default
+
+
+def _resolve_context_window(args: argparse.Namespace) -> int:
+    cw = getattr(args, "context_window", None)
+    if cw is not None and int(cw) > 0:
+        return int(cw)
+    env_cw = os.getenv("HMJEV_CONTEXT_WINDOW", "").strip()
+    if env_cw.isdigit() and int(env_cw) > 0:
+        return int(env_cw)
+    return DEFAULT_CONTEXT_WINDOW_TOKENS
 
 
 def _default_hybrid_conf() -> float:
@@ -262,6 +273,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"  Driver        : {driver_name} (serial={serial} | hmdriver2: {hm2_status})")
     print(f"  Max steps     : {_resolve_steps(args)}")
     print(f"  Vision        : {_resolve_vision(args)}")
+    cw = _resolve_context_window(args)
+    print(f"  Context window: {cw} tokens ({resolve_context_char_budget(cw)} chars budget)")
+    sess = load_session_snapshot()
+    if sess:
+        s_turns = int(sess.get("turns_executed") or 0)
+        s_sum = len(str(sess.get("rolling_summary") or ""))
+        s_mem = len(sess.get("memory") or []) if isinstance(sess.get("memory"), list) else 0
+        print(f"  Session state : turns={s_turns}, summary={s_sum} chars, memory={s_mem} item(s) (--fresh 可重置)")
+    else:
+        print("  Session state : clean (将在每次 hmjev run 时自动跨轮记忆与滚动压缩)")
 
     print("\n🧠 Models & Credentials")
     print(f"  Jev URL       : {os.getenv('JEV_BASE_URL', 'https://api.typesafe.ai/v1/systemone')}")
@@ -319,6 +340,8 @@ def cmd_configure(args: argparse.Namespace) -> int:
         flag_updates["vision"] = bool(args.vision)
     if getattr(args, "max_steps", None) is not None:
         flag_updates["max_steps"] = int(args.max_steps)
+    if getattr(args, "context_window", None) is not None:
+        flag_updates["context_window"] = int(args.context_window)
     if getattr(args, "hybrid_conf", None) is not None:
         flag_updates["hybrid_conf"] = round(min(max(float(args.hybrid_conf), 0.05), 0.95), 2)
 
@@ -465,8 +488,20 @@ def cmd_run(args: argparse.Namespace) -> int:
         trace_dir=trace_dir,
         on_event=console.handle_event,
         auto_launch_app=not is_mock,
+        context_window=_resolve_context_window(args),
     )
-    res = agent.run_goal(goal=goal, start_bundle=args.bundle)
+    session = HarmonyChatSession(agent=agent)
+    if getattr(args, "fresh", False):
+        session.clear()
+        if not bool(getattr(args, "quiet", False)):
+            print("🧹 已清空历史会话，以全新上下文开始执行")
+    elif (session.turns_executed > 0 or session.session_memory.items) and not bool(getattr(args, "quiet", False)):
+        print(
+            f"🧠 继承跨次会话上下文: turns={session.turns_executed} | "
+            f"summary={len(session.rolling_summary)} chars | "
+            f"memory={len(session.session_memory.items)} item(s) (--fresh 可重置)"
+        )
+    res = session.run_turn(goal, start_bundle=args.bundle)
     console.print_summary(res)
     return 0 if res.success else 1
 
@@ -511,10 +546,12 @@ def cmd_audit(args: argparse.Namespace) -> int:
         trace_dir=trace_dir,
         on_event=console.handle_event,
         auto_launch_app=not is_mock,
+        context_window=_resolve_context_window(args),
     )
     res = agent.run_security_audit(bundle_name=bundle, ability_name=args.ability)
     console.print_summary(res)
     return 0
+
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -577,6 +614,12 @@ def build_parser() -> argparse.ArgumentParser:
             help="hybrid 模式下 Jev 直行置信度阈值（默认 0.35，低于该值升级 LLM 介入）",
         )
         p.add_argument(
+            "--context-window",
+            type=int,
+            default=None,
+            help="显式限制 LLM 上下文窗口 Token 上限（例如 8192 / 16384，触发自动分层压缩）",
+        )
+        p.add_argument(
             "-p",
             "--provider",
             "--llm-provider",
@@ -627,6 +670,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--llm-key", help="默认 LLM API Key")
     p_cfg.add_argument("--vision", action=argparse.BooleanOptionalAction, default=None, help="默认是否开启视觉")
     p_cfg.add_argument("--steps", "--max-steps", dest="max_steps", type=int, help="默认最大步数")
+    p_cfg.add_argument("--context-window", type=int, default=None, help="默认 LLM 上下文窗口 Token 上限")
     p_cfg.set_defaults(func=cmd_configure)
 
     p_dump = sub.add_parser("dump", help="采集并打印归一化后的鸿蒙控件树索引")
@@ -634,7 +678,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dump.add_argument("--bundle", help="可选：先启动指定 BundleName")
     p_dump.set_defaults(func=cmd_dump)
 
-    p_run = sub.add_parser("run", help="自然语言驱动鸿蒙模拟点击（例如：hmjev run \"打开设置并进入 WLAN\"）")
+    p_run = sub.add_parser("run", help="自然语言驱动鸿蒙模拟点击（默认自动继承跨次会话记忆与滚动摘要压缩）")
     add_common(p_run)
     p_run.add_argument("goal_pos", nargs="?", metavar="GOAL", help="自然语言任务目标（位置参数，如：\"打开浏览器设置中心\"）")
     p_run.add_argument("-g", "--goal", dest="goal", help="自然语言任务目标（兼容旧参数写法）")
@@ -642,6 +686,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--steps", "--max-steps", dest="max_steps", type=int, default=None, help="最大执行步数（默认 15）")
     p_run.add_argument("--delay", type=float, default=0.35, help="每步操作后等待秒数")
     p_run.add_argument("--trace-dir", help="轨迹与 HTML 报告输出目录")
+    p_run.add_argument(
+        "--fresh",
+        "--new-session",
+        dest="fresh",
+        action="store_true",
+        help="开启全新会话，清空之前自动保存的跨次摘要与记忆",
+    )
     p_run.set_defaults(func=cmd_run)
 
     p_audit = sub.add_parser("audit", help="鸿蒙应用动态隐私与安全合规遍历审计模式")

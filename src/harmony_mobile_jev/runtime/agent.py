@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from ..cognition.context_manager import MobileContextManager
 from ..cognition.criteria import (
     build_app_criteria,
     build_interactive_buckets,
@@ -86,6 +87,9 @@ class HarmonyMobileJevAgent:
         noul_threshold: float = 0.75,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         auto_launch_app: bool | None = None,
+        context_window: int | None = None,
+        cards_dir: Path | None = None,
+        app_memory_path: Path | None = None,
     ) -> None:
         if brain not in {"jev", "llm", "hybrid", "grid_vlm", "ocr_hybrid"}:
             raise ValueError(f"Unsupported brain mode: {brain}")
@@ -94,6 +98,9 @@ class HarmonyMobileJevAgent:
         if brain in {"llm", "hybrid", "grid_vlm"} and llm_client is None:
             raise ValueError(f"`llm_client` is required for brain='{brain}'")
 
+        from ..execution.drivers.mock_driver import MockHarmonyDriver
+
+        is_mock_driver = isinstance(driver, MockHarmonyDriver)
         self.driver = driver
         self.jev = jev_client
         self.llm = llm_client
@@ -112,12 +119,19 @@ class HarmonyMobileJevAgent:
         self.noul_threshold = noul_threshold
         self.on_event = on_event
         if auto_launch_app is None:
-            from ..execution.drivers.mock_driver import MockHarmonyDriver
-
-            self.auto_launch_app = not isinstance(driver, MockHarmonyDriver)
+            self.auto_launch_app = not is_mock_driver
         else:
             self.auto_launch_app = auto_launch_app
         self._active_goal_wait_sec: float | None = None
+        self._active_session_summary: str = ""
+        self._last_run_memory: list[str] = []
+        self.context_window = context_window
+        self.context_manager = MobileContextManager(
+            context_window=context_window,
+            cards_dir=cards_dir,
+            app_memory_path=app_memory_path,
+            enable_persistent_memory=(not is_mock_driver) or (app_memory_path is not None),
+        )
         self.router = EscalationRouter()
         self.executor = ActionExecutor(driver, default_step_delay_sec=step_delay_sec)
         self._ondemand_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -125,15 +139,30 @@ class HarmonyMobileJevAgent:
     # ------------------------------------------------------------------
     # Public Execution Entrypoints
     # ------------------------------------------------------------------
-    def run_goal(self, goal: str, start_bundle: str | None = None) -> RunResult:
+    def run_goal(
+        self,
+        goal: str,
+        start_bundle: str | None = None,
+        *,
+        initial_memory: list[str] | None = None,
+        session_summary: str = "",
+    ) -> RunResult:
         wait_sec = infer_wait_seconds(goal)
         self._active_goal_wait_sec = wait_sec
+        self._active_session_summary = session_summary
+        self._last_run_memory = list(initial_memory or [])
         try:
             return run_goal_loop(
-                self, goal=goal, start_bundle=start_bundle, wait_sec=wait_sec
+                self,
+                goal=goal,
+                start_bundle=start_bundle,
+                wait_sec=wait_sec,
+                initial_memory=initial_memory,
+                session_summary=session_summary,
             )
         finally:
             self._active_goal_wait_sec = None
+            self._active_session_summary = ""
             self._cleanup_ondemand_tmp()
 
     def run_security_audit(
@@ -365,35 +394,65 @@ class HarmonyMobileJevAgent:
         working_memory: WorkingMemory | None = None,
         plan_steps: list[dict[str, Any]] | None = None,
         force_vision: bool = False,
+        role: str = "executor",
+        expected_app_bundles: set[str] | None = None,
+        session_summary: str = "",
     ) -> tuple[AgentAction, LLMDecision]:
         assert self.llm is not None
+        ranked_apps = (
+            rank_installed_apps_for_llm(installed_apps, goal, limit=12)
+            if installed_apps
+            else None
+        )
+        mob_state = self.context_manager.prepare_llm_state(
+            mode=mode,
+            goal=goal,
+            screen=screen,
+            steps=steps,
+            installed_apps=ranked_apps,
+            launcher_bundles=self.LAUNCHER_BUNDLES,
+            expected_app_bundles=expected_app_bundles,
+            hybrid_hint=hybrid_hint,
+            working_memory=working_memory.snapshot() if working_memory is not None else None,
+            plan_steps=plan_steps,
+            role=role,
+            session_summary=session_summary or self._active_session_summary,
+        )
         kwargs: dict[str, Any] = {
-            "mode": mode,
-            "goal": goal,
-            "screen_state": screen.to_prompt_state(
-                max_elements=60, include_bounds=True, include_id=True, max_text_len=100
-            ),
-            "recent_actions": [s.action.to_dict() for s in steps[-6:]],
-            "installed_apps": rank_installed_apps_for_llm(installed_apps, goal),
+            "mode": mob_state.mode,
+            "goal": mob_state.goal,
+            "screen_state": mob_state.screen_state,
+            "recent_actions": mob_state.action_history,
+            "installed_apps": mob_state.installed_apps,
             "screenshot_path": Path(shot_path) if shot_path else None,
-            "hybrid_hint": hybrid_hint,
+            "hybrid_hint": mob_state.hybrid_hint,
         }
         try:
             sig = inspect.signature(self.llm.decide)
             params = sig.parameters
             accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
             if working_memory is not None and (accepts_var_kw or "working_memory" in params):
-                kwargs["working_memory"] = working_memory.snapshot()
-            if plan_steps is not None and (accepts_var_kw or "plan_steps" in params):
-                kwargs["plan_steps"] = plan_steps
+                kwargs["working_memory"] = mob_state.working_memory
+            if mob_state.plan_steps is not None and (accepts_var_kw or "plan_steps" in params):
+                kwargs["plan_steps"] = mob_state.plan_steps
             if accepts_var_kw or "force_vision" in params:
                 kwargs["force_vision"] = force_vision
+            if accepts_var_kw or "role" in params:
+                kwargs["role"] = mob_state.role
+            if mob_state.app_hints and (accepts_var_kw or "app_hints" in params):
+                kwargs["app_hints"] = mob_state.app_hints
+            if mob_state.session_summary and (accepts_var_kw or "session_summary" in params):
+                kwargs["session_summary"] = mob_state.session_summary
+            if accepts_var_kw or "max_context_chars" in params:
+                kwargs["max_context_chars"] = self.context_manager.max_prompt_chars
         except (TypeError, ValueError):
             pass
 
         dec = self.llm.decide(**kwargs)
         if working_memory is not None and dec.memory:
             working_memory.update(dec.memory)
+        if working_memory is not None:
+            self._last_run_memory = working_memory.snapshot()
 
         act_type = (
             ActionType(dec.action)
