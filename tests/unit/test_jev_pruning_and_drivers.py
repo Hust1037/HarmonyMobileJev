@@ -1,0 +1,241 @@
+"""Unit tests for Jev input pruning (<8K budget), single-pass criteria, and daemon-first drivers."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from harmony_mobile_jev.cognition.criteria import build_interactive_criteria
+from harmony_mobile_jev.cognition.jev_client import MockJevClient
+from harmony_mobile_jev.core.models import Bounds, NormalizedScreen, UIElement, compact_pipe_text
+from harmony_mobile_jev.execution.drivers import (
+    HdcUitestDriver,
+    HmDriver2Adapter,
+    create_harmony_driver,
+)
+from harmony_mobile_jev.execution.drivers.mock_driver import MockHarmonyDriver
+from harmony_mobile_jev.runtime.agent import HarmonyMobileJevAgent
+
+
+class TestJevPruningAndDrivers(unittest.TestCase):
+    def test_compact_pipe_text_and_jev_state_prune_noise(self) -> None:
+        raw = "正在充电 94%, 现在 | 正在充电 94% | 现在 | 充电时段 | 今日亮屏时长, 5 小时 | 今日亮屏时长"
+        compacted = compact_pipe_text(raw, max_len=24)
+        self.assertEqual(compacted.count("正在充电 94%"), 1)
+        self.assertNotIn(" | ", compacted)
+        self.assertLessEqual(len(compacted), 24)
+
+        elements = [
+            UIElement(
+                index=0,
+                node_type="Text",
+                text="设置中心",
+                element_id="",
+                description="",
+                bounds=Bounds(40, 140, 400, 220),
+                clickable=False,
+                scrollable=False,
+                editable=False,
+            ),
+            *[
+                UIElement(
+                    index=i,
+                    node_type="genericContainer",
+                    text=f"列表项_{i} | 列表项_{i}",
+                    element_id="",
+                    description="",
+                    bounds=Bounds(40, 260 + i * 90, 1200, 340 + i * 90),
+                    clickable=True,
+                    scrollable=False,
+                    editable=False,
+                )
+                for i in range(1, 28)
+            ],
+        ]
+        scr = NormalizedScreen(
+            elements=elements,
+            fingerprint="fp_settings",
+            foreground_bundle="com.huawei.hmos.settings",
+        )
+        crit = build_interactive_criteria(scr, max_items=11, goal="打开蓝牙设置", compact=True)
+        self.assertLessEqual(len(crit), 11)
+        for lbl in crit.values():
+            self.assertNotIn("genericContainer:", lbl)
+
+        state_str = scr.to_jev_state(
+            max_elements=14,
+            max_text_len=16,
+            priority_indices={int(k) for k in crit},
+        )
+        self.assertIn("App: com.huawei.hmos.settings", state_str)
+        self.assertIn("[0] 设置中心", state_str)
+        self.assertNotIn("1260x2720", state_str)
+        self.assertLessEqual(len(state_str.splitlines()), 15)
+
+    def test_goal_runner_prunes_redundant_jev_fields_and_action_criteria(self) -> None:
+        captured: list[dict] = []
+
+        class CaptureJev(MockJevClient):
+            def system_one(self, state, questions, **kwargs):
+                captured.append({"state": state, "questions": questions})
+                return super().system_one(state, questions, **kwargs)
+
+        class MultiStepSettingsDriver(MockHarmonyDriver):
+            def list_installed_apps(self):
+                return ["com.ohos.sceneboard", "com.huawei.hmos.settings"]
+
+        agent = HarmonyMobileJevAgent(
+            driver=MultiStepSettingsDriver(scenario="compliant"),
+            jev_client=CaptureJev(),
+            max_steps=4,
+            step_delay_sec=0.0,
+        )
+        res = agent.run_goal("打开设置并进入 WLAN 页面")
+        self.assertTrue(res.success)
+        self.assertGreaterEqual(len(captured), 2)
+
+        for call in captured:
+            st = call["state"]
+            qs = call["questions"]
+            self.assertNotIn("action_counts", st)
+            self.assertNotIn("visited", st)
+            self.assertNotIn("overall_goal", st)
+            self.assertNotIn("step", st)
+            if "recent_actions" in st:
+                self.assertLessEqual(len(st["recent_actions"]), 2)
+                for ra in st["recent_actions"]:
+                    self.assertNotIn("note", ra)
+                    self.assertNotIn("bundle", ra)
+            # action_criteria must stay concise without embedding the user goal repeatedly
+            for desc in qs["action"]["criteria"].values():
+                self.assertNotIn("打开设置并进入 WLAN 页面", desc)
+                self.assertLessEqual(len(desc), 48)
+            # Serialized JSON stays ultra-compact (<1.2KB even before Bocha expansion)
+            payload_chars = len(json.dumps(call, ensure_ascii=False))
+            self.assertLess(payload_chars, 1200)
+
+    def test_hmdriver2_app_label_lookup_and_main_ability_fallback(self) -> None:
+        class FakeHmDriver:
+            def __init__(self) -> None:
+                self.shell_calls: list[str] = []
+                self.started: list[tuple[str, ...]] = []
+
+            def list_apps(self):
+                return [
+                    "com.atomicservice.001",
+                    "com.huawei.hmos.settings",
+                    "com.niche.hiddenapp",
+                    "com.demo.ledger",
+                ]
+
+            def get_app_info(self, bundle_name: str):
+                if bundle_name == "com.demo.ledger":
+                    return {"label": "随手记账本"}
+                return {}
+
+            def shell(self, cmd: str):
+                self.shell_calls.append(cmd)
+                if "com.niche.hiddenapp" in cmd:
+                    return '{"label": "极速小众工具", "mainElementName": "MainAbility"}'
+                return "{}"
+
+            def current_app(self):
+                return ("com.niche.hiddenapp", "MainAbility")
+
+            def dump_hierarchy(self):
+                return json.dumps({
+                    "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2720]"},
+                    "children": [],
+                })
+
+            def start_app(self, bundle_name: str, ability_name: str | None = None):
+                self.started.append((bundle_name, ability_name or ""))
+                if ability_name == "EntryAbility":
+                    raise RuntimeError("EntryAbility not found")
+
+        fake = FakeHmDriver()
+        adapter = HmDriver2Adapter(driver_instance=fake)
+
+        # 1. Native get_app_info lookup
+        self.assertEqual(adapter.find_app_bundle("随手记账本"), "com.demo.ledger")
+        # 2. Cached bm dump -n label lookup
+        self.assertEqual(adapter.find_app_bundle("极速小众工具"), "com.niche.hiddenapp")
+        shell_count_after_first = len(fake.shell_calls)
+        self.assertEqual(adapter.find_app_bundle("极速小众工具"), "com.niche.hiddenapp")
+        self.assertEqual(len(fake.shell_calls), shell_count_after_first)
+        # 3. MainAbility fallback on start_app
+        adapter.start_app("com.niche.hiddenapp")
+        self.assertEqual(
+            fake.started,
+            [("com.niche.hiddenapp", "EntryAbility"), ("com.niche.hiddenapp", "MainAbility")],
+        )
+        # 4. Fast RPC observe_snapshot handles JSON string hierarchy
+        fg_b, fg_a, tree = adapter.observe_snapshot()
+        self.assertEqual((fg_b, fg_a), ("com.niche.hiddenapp", "MainAbility"))
+        self.assertEqual(tree["attributes"]["type"], "RootNode")
+
+    def test_auto_driver_policy_prefers_hmdriver2_and_falls_back_to_hdc(self) -> None:
+        class FakeAdapter:
+            def __init__(self, serial=None) -> None:
+                self.serial = serial
+
+        with patch("harmony_mobile_jev.execution.drivers.HmDriver2Adapter", FakeAdapter):
+            drv, label = create_harmony_driver("auto", serial="SN99")
+            self.assertIsInstance(drv, FakeAdapter)
+            self.assertIn("hmdriver2 daemon", label)
+            self.assertIn("SN99", label)
+
+        with patch(
+            "harmony_mobile_jev.execution.drivers.HmDriver2Adapter",
+            side_effect=RuntimeError("hmdriver2 is not installed"),
+        ):
+            drv_fb, label_fb = create_harmony_driver("auto", serial="SN99")
+            self.assertIsInstance(drv_fb, HdcUitestDriver)
+            self.assertIn("auto fallback", label_fb)
+
+    def test_hdc_observe_snapshot_merges_aa_and_dumplayout_into_one_shell_call(self) -> None:
+        shell_cmds: list[str] = []
+
+        class SpyHdcDriver(HdcUitestDriver):
+            def _shell(self, shell_cmd: str, check: bool = True) -> str:
+                shell_cmds.append(shell_cmd)
+                return (
+                    "Mission ID #12\n"
+                    "  bundle name [com.huawei.hmos.settings]\n"
+                    "  main name [MainAbility]\n"
+                    "  state #FOREGROUND\n"
+                    "__HMJEV_SPLIT__\n"
+                    "DumpLayout saved successfully\n"
+                )
+
+            def _recv_remote_layout(self):
+                return {"attributes": {"type": "RootNode", "bounds": "[0,0][1260,2720]"}, "children": []}
+
+        drv = SpyHdcDriver()
+        fg_b, fg_a, layout = drv.observe_snapshot()
+        self.assertEqual(len(shell_cmds), 1)
+        self.assertIn("aa dump -l", shell_cmds[0])
+        self.assertIn("uitest dumpLayout", shell_cmds[0])
+        self.assertEqual((fg_b, fg_a), ("com.huawei.hmos.settings", "MainAbility"))
+        self.assertEqual(layout["attributes"]["type"], "RootNode")
+
+    def test_cli_and_setup_default_driver_is_auto(self) -> None:
+        import os
+        import tempfile
+        from harmony_mobile_jev.cli.setup_service import get_setup_snapshot
+
+        old_env = os.environ.copy()
+        try:
+            os.environ.pop("HARMONY_DRIVER", None)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                snap = get_setup_snapshot(Path(tmpdir) / "missing_cfg.json")
+                self.assertEqual(snap["settings"]["driver"], "auto")
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+
+if __name__ == "__main__":
+    unittest.main()

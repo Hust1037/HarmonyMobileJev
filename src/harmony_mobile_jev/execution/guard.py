@@ -1,0 +1,90 @@
+"""Universal, app-agnostic execution safety invariants (`NavigationGuard`).
+
+Enforces structural runtime invariants that hold across ALL HarmonyOS apps:
+1. Root-Back Protection: tracks each app's root screen fingerprint and in-app navigation
+   depth so a stray `BACK` on an app's home/root screen cannot pop the app off the OS task
+   stack into an unrelated background app (e.g., WeChat / Launcher).
+2. Loop Rhythm Tracking: deterministically tracks iteration completion for `StepKind.LOOP`
+   tasks (e.g., scroll + wait N seconds × K items) so Jev executes at full speed and stops
+   on the exact target count.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from ..core.models import ActionType, AgentAction, NormalizedScreen
+
+
+@dataclass
+class NavigationGuard:
+    """App-agnostic navigation depth tracker & Root-Back safety invariant."""
+
+    launcher_bundles: frozenset[str] = frozenset({
+        "com.ohos.sceneboard",
+        "com.ohos.launcher",
+        "com.huawei.hmos.launcher",
+    })
+    app_root_fps: dict[str, str] = field(default_factory=dict)
+    in_app_depth: dict[str, int] = field(default_factory=dict)
+    _last_bundle: str = ""
+    _last_fp: str = ""
+    _last_action: ActionType | None = None
+
+    def observe(self, screen: NormalizedScreen) -> None:
+        """Update per-app root fingerprint and navigation depth after observing a screen."""
+        fg = screen.foreground_bundle or ""
+        if not fg or fg in self.launcher_bundles or fg in {"visual_ocr", "visual_only"}:
+            self._last_bundle = fg
+            self._last_fp = screen.fingerprint
+            return
+
+        if fg not in self.app_root_fps:
+            # First observed screen inside this app is treated as its root anchor
+            self.app_root_fps[fg] = screen.fingerprint
+            self.in_app_depth[fg] = 0
+        elif fg != self._last_bundle:
+            # Switched into a previously-seen app: if on its root fp, depth=0
+            if screen.fingerprint == self.app_root_fps[fg]:
+                self.in_app_depth[fg] = 0
+        else:
+            # Stayed inside the same app — update depth based on previous action & screen change
+            changed = bool(self._last_fp and screen.fingerprint != self._last_fp)
+            if changed:
+                if self._last_action == ActionType.BACK:
+                    self.in_app_depth[fg] = max(0, self.in_app_depth.get(fg, 0) - 1)
+                elif self._last_action in {ActionType.TAP, ActionType.TYPE_TEXT, ActionType.PRESS_ENTER}:
+                    if screen.fingerprint == self.app_root_fps[fg]:
+                        self.in_app_depth[fg] = 0
+                    else:
+                        self.in_app_depth[fg] = self.in_app_depth.get(fg, 0) + 1
+
+        self._last_bundle = fg
+        self._last_fp = screen.fingerprint
+
+    def record_action(self, action: AgentAction) -> None:
+        self._last_action = action.action
+
+    def is_at_app_root(self, screen: NormalizedScreen) -> bool:
+        fg = screen.foreground_bundle or ""
+        if not fg or fg in self.launcher_bundles:
+            return False
+        root_fp = self.app_root_fps.get(fg)
+        depth = self.in_app_depth.get(fg, 0)
+        return depth == 0 or (root_fp is not None and screen.fingerprint == root_fp)
+
+    def would_exit_expected_app(
+        self,
+        action: AgentAction,
+        screen: NormalizedScreen,
+        *,
+        expected_app_bundles: set[str],
+        allow_exit_app: bool = False,
+    ) -> bool:
+        """Return True if executing `BACK` right now risks popping out of an expected app."""
+        if allow_exit_app or action.action != ActionType.BACK:
+            return False
+        fg = screen.foreground_bundle or ""
+        if not fg or fg not in expected_app_bundles:
+            return False
+        return self.is_at_app_root(screen)

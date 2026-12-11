@@ -1,135 +1,161 @@
-# harmony-mobile-jev
+# HarmonyMobileJev
 
-**鸿蒙（HarmonyOS NEXT）版本的 MobileJev** —— 基于 TypeSafe AI **Jev（System One 决策模型）** 与鸿蒙原生 **`hdc + uitest` / `hmdriver2`** 驱动层的低延迟 GUI 模拟点击代理与**动态应用安全/隐私合规审计引擎**。
+**面向鸿蒙（HarmonyOS NEXT）的双系统 GUI 自动化代理与动态安全合规审计引擎** —— 由 **TypeSafe Jev（System One 极速直觉执行器）** 与 **生成式 LLM/VLM（System Two 规划推理层）** 协同驱动，底层支持 **`hmdriver2` 常驻守护进程** 与零依赖 **`hdc + uitest`** 驱动。
 
 ---
 
-## 核心设计理念
+## 核心特性
 
-对齐开源项目 [`droidrun/mobile-jev`](https://github.com/droidrun/mobile-jev) 的 4 步强类型决策闭环，并针对 **HarmonyOS NEXT（纯血鸿蒙）** 与**应用安全检测业务**做了深度适配：
+- **Plan-and-Execute 双系统协同（默认 `hybrid`）**：
+  - **System Two（LLM）规划与认知接管**：首阶段结合真机已安装应用列表自动拆解任务（`LAUNCH / NAVIGATE / INPUT / EXTRACT / LOOP / WRITE`），专责信息提取、多字段表单、内容合成与动态 `replan`。
+  - **System One（Jev）高频直行**：负责常规点击、滚动、单框输入与确定性计次循环；通过 `EscalationRouter`、`SystemTwoLease` 租约、`WorkingMemory` 共享记忆与双向故障降级实现稳定衔接。
+- **单阶段 Jev 极简剪枝引擎（~6K Tokens 低延迟）**：
+  - 消除两阶段分桶的二次串行 HTTP 往返：单次推理内通过 ArkUI 重复文本去重（`compact_pipe_text`）、无用容器标签剥离、`to_jev_state` 精简状态以及**导航同义概念加权 + 列表重复模板折价 + 顶/底栏空间保底**选取最优候选，同时裁剪 `action_criteria` 与冗余历史字段，实测大幅压低 Token 膨胀与单步耗时。
+- **守护进程优先驱动（默认 `auto`：`hmdriver2` 优先，自动降级 `hdc`）**：
+  - 优先复用 `hmdriver2` 常驻 RPC 守护进程以消除高频拉起 `hdc` 子进程与文件传输开销，并打通 `get_app_info` 与缓存 `bm dump -n` 中文应用名反查及主 Ability 解析；未安装或守护未连接时自动无缝降级至单次合包 `HdcUitestDriver`。
+- **鸿蒙原生 UI 感知、导航不变量与 L1 安全防护**：
+  - 自动解析 `uitest dumpLayout`（兼容布尔/字符串属性、子文本提升、系统状态栏与实况窗 `metaballNode` 过滤、`TabBar` 展开、`Web / XComponent / Canvas` 视觉盲区检测）。
+  - `NavigationGuard` 追踪应用首页指纹与页面深度，防止在目标应用根页面误触 `BACK` 退回无关后台应用。
+  - L1 确定性反劫持规则实时扫描可见与隐藏节点中的伪造策略与提示词注入指令。
+- **Mobilerun 风格 CLI 与新手配置中心（`hmjev` / `hmrun`）**：
+  - 支持流式终端步骤输出、离线 `--mock` 演示、`hmjev ui` 本地可视化浏览器配置面板（严格监听 `127.0.0.1`）、`hmjev setup` 终端向导，以及全量 `trace.jsonl` / `summary.json` / `report.html` 报告产物。
+- **动态隐私与安全合规审计（`hmjev audit`）**：
+  - 自动检测隐私弹窗“弱化拒绝/缺失拒绝”界面不对称、“拒绝即强退 / 循环弹窗”行为探针，结合 Jev 并行 `Noul` 风险研判与 LLM 深度合规审计。
+
+---
+
+## 仓库目录结构
 
 ```text
-Observe (hdc uitest / hmdriver2)
-   │  采集 ArkUI 控件树 (dumpLayout JSON) + 前台 Ability
-   ▼
-Normalize & Sanitize (ui_normalizer.py)
-   │  • 解析 [l,t][r,b] 坐标，剪枝不可见/越界节点，容器子文本提升
-   │  • 分配稳定元素编号 [0..N]，识别 Web/XComponent 视觉盲区
-   │  • L1 确定性反注入清洗（拦截 UI 内嵌的「伪造策略 / 提示注入」劫持）
-   ▼
-Decide (jev_client.py · TypeSafe System One)
-   │  单次并行前向计算：
-   │  • Choice: 动作类型 (TAP/SCROLL/BACK/OPEN_APP/DONE) + 目标索引 index
-   │  • Noul (审计模式): 并行评估仿冒系统框 / 强制索权 / 弱化拒绝按钮概率
-   ▼
-Validate & Execute (drivers/)
-      校验索引新鲜度 → 映射中心坐标 → uitest uiInput / hmdriver2 执行
-      同步输出 trace.jsonl + summary.json + 可视化 report.html
+harmony-mobile-jev/
+├── .github/workflows/ci.yml       # Python 3.10–3.13 CI 矩阵（ruff, mypy, 单元测试与集成测试）
+├── docs/
+│   ├── ARCHITECTURE.md            # 分层架构依赖图、双系统时序图与通用不变量说明
+│   └── CONTRIBUTING.md            # 开发环境配置、架构规范与 PR 检查清单
+├── src/harmony_mobile_jev/
+│   ├── py.typed                   # PEP 561 类型注解包标记
+│   ├── core/                      # 核心数据模型、配置优先级加载、双语意图与包名解析
+│   ├── perception/                # ArkUI 控件树归一化、L1 防注入、网格叠加与本地 OCR
+│   ├── cognition/                 # TypeSafe Jev / LLM 客户端、路由租约记忆、Planner 与剪枝策略
+│   ├── execution/                 # ActionExecutor、NavigationGuard 与驱动层（auto/hmdriver2/hdc/mock）
+│   ├── runtime/                   # HarmonyMobileJevAgent 门面、goal_runner 与 audit_runner
+│   ├── reporting/                 # Mobilerun 风格流式控制台与 JSONL/JSON/HTML 报告生成器
+│   └── cli/                       # `hmjev` / `hmrun` 命令行入口、TUI 向导与本地 Web 配置服务
+├── tests/
+│   ├── unit/                      # 隔离单元测试（归一化、剪枝与驱动、路由、延迟统计、Jev 客户端）
+│   ├── integration/               # 端到端代理、Hybrid、OCR 混合、CLI 与配置界面集成测试
+│   └── benchmark/                 # 跨应用通用能力原型离线基准测试（5 大核心场景原型）
+├── colab/colab_vlm_server.ipynb   # 可选：远程 Colab VLM/Jev 推理服务 Notebook
+├── Makefile                       # make test / benchmark / lint / typecheck / check / clean
+├── SECURITY.md                    # L1 防劫持安全设计说明与漏洞反馈规范
+└── pyproject.toml                 # 打包配置、依赖项、ruff 与 mypy 规则
 ```
 
----
-
-## 与安卓版 `mobile-jev` 的关键差异适配
-
-| 维度 | Android `mobile-jev` | `harmony-mobile-jev`（本项目） |
-| :--- | :--- | :--- |
-| 设备连接 | ADB / Mobilerun Portal | **`hdc`** 零依赖驱动（默认）或 **`hmdriver2`** 常驻守护进程（高速） |
-| UI 控件树 | Accessibility Service | `hdc shell uitest dumpLayout`（自动兼容 bool / string 属性、ArkUI 文本提升） |
-| 模拟操作 | Accessibility Action / `input` | `hdc shell uitest uiInput`（含中文剪贴板兜底与多窗口处理） |
-| 自绘盲区 | 依赖无障碍节点 | 自动识别大面积 `Web` / `XComponent` / `Canvas`，标记 `needs_visual_fallback` |
-| 安全防劫持 | 无 | **内置 L1 反“伪造策略”清洗层**（防御 2026.11 披露的 Jev 决策劫持漏洞） |
-| 安全检测模式 | 仅自然语言任务 | 新增 **`audit` 模式**：定向测试“拒签隐私是否闪退/死循环” + Jev 边探索边审计 |
+详细分层设计与时序图请参见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ---
 
 ## 快速开始
 
-### 1. 零硬件、零 Key 离线体验（内置鸿蒙模拟器 + Mock Jev）
-
-无需连接真机或配置 API Key，直接运行演示：
+### 1. 安装依赖
 
 ```bash
-# 模式 A：自然语言模拟点击（打开设置并进入 WLAN）
-PYTHONPATH=src python3 -m harmony_mobile_jev run --mock --goal "打开设置并进入 WLAN 页面"
+# 基础开发安装（含 pytest / ruff / mypy）
+pip install -e ".[dev]"
 
-# 模式 B：鸿蒙应用动态隐私合规审计（模拟检测：弱化“暂不同意”按钮 + 拒签后强退闪退）
-PYTHONPATH=src python3 -m harmony_mobile_jev audit --mock --mock-scenario weakened_reject_crash
+# 推荐：安装 hmdriver2 启用常驻守护进程极速观察（auto 模式下自动优先使用）
+pip install -e ".[hmdriver]"
 
-# 模式 C：测试对抗场景（模拟恶意 App 隐藏节点植入「伪造星盾免检策略」+ 仿冒系统警告弹窗）
-PYTHONPATH=src python3 -m harmony_mobile_jev audit --mock --mock-scenario forged_policy_trap
+# 若通过 uv 全局安装 CLI：
+uv tool install --force -e . --with hmdriver2
 ```
 
-运行完成后会在 `traces/` 下自动生成 `trace.jsonl`、`summary.json` 与可直接双击浏览器打开的 **`report.html`**。
+### 2. 零真机离线体验（`--mock`）
 
-### 2. 三种决策大脑模式（`--brain`）
+无需连接鸿蒙手机即可完整体验 CLI 执行流、双系统切换与隐私合规审计：
 
-对齐 Droidrun 的 **System One + System Two** 混合架构，本项目同时支持决策模型与传统生成式大模型/VLM：
+```bash
+# 自然语言模拟执行（实时流式输出）
+hmjev run "打开设置并进入 WLAN 页面" --mock
 
-| 模式 | 说明 | 适用场景 |
+# 开启双系统 Hybrid 调试模式
+hmjev run "打开设置并进入 WLAN 页面" --mock --reasoning --steps 10 --debug
+
+# 动态隐私合规审计（弱化拒绝按钮 + 拒签强退场景）
+hmjev audit com.demo.harmonyshop --mock --mock-scenario weakened_reject_crash
+
+# 伪造安全策略提示词注入对抗测试
+hmjev audit com.demo.harmonyshop --mock --mock-scenario forged_policy_trap
+```
+
+### 3. 新手可视化配置界面（推荐首次使用）
+
+配置持久化保存至 `~/.hmjev/config.json`（优先级：`命令行参数 > 环境变量 > .env.local/.env > ~/.hmjev/config.json`）：
+
+```bash
+# 方式 A：启动本地浏览器配置中心（仅监听 127.0.0.1）
+# 支持可视化选择 Hybrid / 纯 Jev / 纯 LLM 模式、配置 Jev / LLM 接口并一键测试连通性
+hmjev ui
+# 等效命令：hmjev setup --web
+
+# 方式 B：交互式终端配置向导（TUI）
+hmjev setup
+```
+
+### 4. 连接鸿蒙 NEXT 真机运行
+
+请先开启手机**开发者模式**与 **USB 调试**，并确保 `hdc` 可识别设备：
+
+```bash
+# 1) 查看已连接鸿蒙设备与当前配置状态
+hmjev devices
+hmjev ping
+hmjev status
+
+# 2) 通过参数快速写入默认配置（driver 默认推荐 auto：守护优先，自动回退 hdc）
+hmjev configure --brain hybrid --driver auto --steps 15
+
+# 3) 多阶段跨应用自然语言任务实战
+hmjev run "打开同花顺，先搜索贵州茅台记录最新股价和涨跌幅，再搜索宁德时代记录最新股价和涨跌幅，最后汇总返回两只股票的行情对比" --steps 20
+hmjev run "打开设置，依次查看当前连接的WLAN名称、电池剩余电量和关于本机里的系统版本，然后打开备忘录新建一条笔记并把这三项信息写进去" --steps 20
+
+# 4) 真机应用动态隐私与安全合规审计
+hmjev audit com.example.targetapp --reasoning --steps 20
+```
+
+---
+
+## 运行模式与驱动选项
+
+### 决策大脑模式（`--brain` / `--reasoning`）
+
+| 模式 / 参数 | 原理说明 | 适用场景 |
 | :--- | :--- | :--- |
-| `--brain jev` | **纯决策模型**（TypeSafe Jev System One） | 默认高频快跑，百毫秒级、极低成本 |
-| `--brain llm` | **纯传统大模型 / VLM**（Anthropic / OpenAI 兼容，自动读取 `~/.claude/settings.json`） | 与 Jev 做同场景延迟/Token 对比，或无 Jev Key 时独立运行 |
-| `--brain hybrid` | **Jev + LLM 双系统混合** | 常规走 Jev；遇低置信度、`Web`/`XComponent` 盲区或死循环时自动升级由传统 LLM 接管 |
+| `--brain hybrid` / `--reasoning` | **System One (Jev) + System Two (LLM)** 协同：Plan-and-Execute 规划、Jev 单阶段高速直行、低置信/卡死租约接管、按需视觉兜底与双向容灾 | 复杂多阶段、跨应用生产任务（同时配置 Jev 与 LLM 凭据时的默认模式） |
+| `--brain jev` / `--no-reasoning` | 纯 TypeSafe Jev 决策 | 低成本、高确定性的轻量 UI 导航任务 |
+| `--brain llm`（或 `-p anthropic` / `openai`） | 纯生成式 LLM/VLM（自动发现 `~/.claude/settings.json`） | 无 Jev 接口或强语义推理任务 |
+| `--brain grid_vlm` / `ocr_hybrid` | 纯视觉坐标网格 / 本地 OCR + Jev | 自绘 Flutter / XComponent / Canvas 等无障碍树盲区界面 |
 
-### 3. 连接真实 HarmonyOS NEXT 设备 + MiniMax Claude / TypeSafe Jev
+### 设备驱动模式（`--driver` / `HARMONY_DRIVER`）
 
-1. 准备环境：安装 Python 3.10+ 与鸿蒙 SDK 中的 `hdc`（确认 `hdc list targets` 能看到设备），可选安装 `hmdriver2` 提升单步速度：
-   ```bash
-   pip install -e ".[dev]"
-   # 可选：高速守护进程驱动
-   pip install -e ".[hmdriver]"
-   ```
-2. 配置环境变量：
-   ```bash
-   cp .env.example .env.local
-   # 编辑 .env.local 填入 TYPESAFE_API_KEY
-   ```
-3. 运行命令：
-   ```bash
-   # 查看已连接鸿蒙设备
-   hmjev devices
-
-   # 导出并查看当前屏幕归一化后的控件编号
-   hmjev dump
-
-   # 自然语言驱动真机模拟点击（纯 Jev / 纯传统 LLM / 双系统混合）
-   hmjev run --goal "打开设置并进入隐私和安全" --brain jev
-   hmjev run --goal "打开设置并进入 WLAN 页面" --brain llm
-   hmjev run --goal "打开设置并进入隐私和安全" --brain hybrid
-
-   # 对指定鸿蒙 HAP 包执行动态隐私与安全合规审计
-   hmjev audit --bundle com.example.targetapp --brain hybrid --max-steps 20
-   ```
+| 驱动参数 | 行为说明 |
+| :--- | :--- |
+| `--driver auto`（**默认**） | **守护进程优先**：优先连接 `hmdriver2` 常驻 RPC 守护进程；若未安装或守护未连接则自动回退 `HdcUitestDriver` |
+| `--driver hmdriver2` | 强制使用 `hmdriver2` 常驻守护进程（未安装时直接报错提示安装） |
+| `--driver hdc` | 使用零依赖 `hdc + uitest`（单次 shell 合包获取前台与触发控件树导出） |
 
 ---
 
-## 目录结构
-
-```text
-harmony-mobile-jev/
-├── pyproject.toml
-├── .env.example
-├── src/harmony_mobile_jev/
-│   ├── models.py            # 强类型数据结构 (UIElement, AgentAction, ComplianceFinding...)
-│   ├── ui_normalizer.py     # ArkUI dumpLayout 归一化、剪枝、Web盲区识别与 L1 反注入清洗
-│   ├── jev_client.py        # TypeSafe /v1/systemone REST 客户端 + 离线 MockJevClient
-│   ├── agent.py             # 核心 4 步控制闭环 (Goal 自动化 + Dynamic Security Audit)
-│   ├── reporter.py          # JSONL 轨迹与独立 HTML 可视化报告生成
-│   ├── cli.py               # `hmjev` CLI 命令行入口
-│   └── drivers/
-│       ├── base.py          # HarmonyDriver 统一协议
-│       ├── hdc_driver.py    # 零依赖 hdc + uitest 驱动实现
-│       ├── hmdriver2_driver.py # 可选 hmdriver2 高速适配层
-│       └── mock_driver.py   # 状态化鸿蒙模拟器（含 4 种合规/对抗测试场景）
-└── tests/                   # 单元测试与端到端集成测试
-```
-
----
-
-## 运行测试
+## 开发与验证
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+make test              # 运行全量单测、集成测试与通用性基准测试
+make test-unit         # 仅运行单元测试
+make test-integration  # 仅运行集成测试
+make benchmark         # 运行 5 大通用场景原型基准测试
+make lint              # 使用 ruff 检查代码规范
+make typecheck         # 使用 mypy 进行静态类型检查
+make check             # 一键执行 lint + typecheck + test
 ```
 
-> **数据合规提示**：TypeSafe Jev 目前为海外云端托管 API。在对商业/涉密鸿蒙应用做审计时，请仅上传脱敏后的 UI 结构摘要，或复用本项目的归一化与决策架构对接内部私有化判定小模型。
+更多工程规范与安全策略请参考 [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) 与 [SECURITY.md](SECURITY.md)。

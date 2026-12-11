@@ -1,13 +1,23 @@
-"""HarmonyOS device driver backends."""
+"""Backward-compatibility re-export shim for `harmony_mobile_jev.execution.drivers`."""
 
-from .base import HarmonyDriver
-from .hdc_driver import HdcUitestDriver
-from .hmdriver2_driver import HmDriver2Adapter
-from .mock_driver import MockHarmonyDriver
+from ..execution.drivers import (
+    HarmonyDriver,
+    HdcError,
+    HdcUitestDriver,
+    HmDriver2Adapter,
+    MockHarmonyDriver,
+    create_harmony_driver,
+    hmdriver2_available,
+    resolve_hdc_bin,
+)
 
 __all__ = [
     "HarmonyDriver",
+    "HdcError",
     "HdcUitestDriver",
     "HmDriver2Adapter",
     "MockHarmonyDriver",
+    "create_harmony_driver",
+    "hmdriver2_available",
+    "resolve_hdc_bin",
 ]

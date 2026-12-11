@@ -1,0 +1,499 @@
+"""Core typed data structures for harmony-mobile-jev."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from enum import Enum
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Bounds:
+    left: int
+    top: int
+    right: int
+    bottom: int
+
+    @property
+    def width(self) -> int:
+        return max(0, self.right - self.left)
+
+    @property
+    def height(self) -> int:
+        return max(0, self.bottom - self.top)
+
+    @property
+    def area(self) -> int:
+        return self.width * self.height
+
+    @property
+    def center(self) -> tuple[int, int]:
+        return ((self.left + self.right) // 2, (self.top + self.bottom) // 2)
+
+    def to_str(self) -> str:
+        return f"[{self.left},{self.top}][{self.right},{self.bottom}]"
+
+
+@dataclass
+class SanitizerAlert:
+    rule_id: str
+    severity: str  # "HIGH" | "MEDIUM"
+    element_index: int | None
+    snippet: str
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+_GENERIC_JEV_NODE_TYPES = frozenset({
+    "Column",
+    "Row",
+    "Flex",
+    "Stack",
+    "RelativeContainer",
+    "genericContainer",
+    "ListItem",
+    "listItem",
+    "GridItem",
+    "FlowItem",
+    "WaterFlow",
+    "TabBar",
+    "Tabs",
+    "Text",
+    "Image",
+    "View",
+    "Unknown",
+    "android.widget.TextView",
+    "android.widget.ImageView",
+})
+
+
+def compact_pipe_text(raw: str, max_len: int = 18) -> str:
+    """Deduplicate ArkUI `a | b | a` segments and compact cleanly for Jev."""
+    if not raw:
+        return ""
+    parts = [p.strip() for p in str(raw).split("|") if p.strip()]
+    if not parts:
+        cleaned = " ".join(str(raw).split())
+    else:
+        kept: list[str] = []
+        for idx, p in enumerate(parts):
+            low_p = p.lower()
+            if any(p == k or (len(low_p) >= 2 and low_p in k.lower()) for k in kept):
+                continue
+            # Also skip if a later segment strictly supersedes this shorter exact duplicate
+            if any(
+                j != idx and len(parts[j]) > len(p) and len(low_p) >= 2 and low_p in parts[j].lower()
+                for j in range(len(parts))
+            ):
+                continue
+            kept.append(p)
+        cleaned = "|".join(kept) if kept else parts[0]
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max(1, max_len - 2)] + ".."
+
+
+@dataclass
+class UIElement:
+    index: int
+    node_type: str
+    text: str
+    element_id: str
+    description: str
+    bounds: Bounds
+    clickable: bool
+    scrollable: bool
+    editable: bool
+    enabled: bool = True
+    checked: bool = False
+    bundle_name: str = ""
+    raw_text_sanitized: bool = False
+
+    def to_compact_str(
+        self,
+        *,
+        include_bounds: bool = False,
+        include_id: bool = False,
+        max_text_len: int = 42,
+    ) -> str:
+        """Compact single-line representation fed into Jev/LLM state."""
+        flags = []
+        if self.clickable:
+            flags.append("click")
+        if self.editable:
+            flags.append("input")
+        if self.scrollable:
+            flags.append("scroll")
+        if self.checked:
+            flags.append("checked")
+        flag_str = ",".join(flags) if flags else "view"
+        raw_label = self.text or self.description or self.element_id or "(unnamed)"
+        label = raw_label if len(raw_label) <= max_text_len else raw_label[: max_text_len - 2] + ".."
+        id_part = ""
+        if include_id and self.element_id:
+            short_id = self.element_id if len(self.element_id) <= 28 else self.element_id[:26] + ".."
+            id_part = f" id={short_id}"
+        bounds_part = f" bounds={self.bounds.to_str()}" if include_bounds else ""
+        return f'[{self.index}] {self.node_type}({flag_str}) "{label}"{id_part}{bounds_part}'
+
+    def to_brief_label(self, max_text_len: int = 28) -> str:
+        """Ultra-short label for Jev Choice criteria (avoids duplicating full state)."""
+        raw_label = self.text or self.description or self.element_id or "(unnamed)"
+        label = raw_label if len(raw_label) <= max_text_len else raw_label[: max_text_len - 2] + ".."
+        type_tag = f"{self.node_type}(input)" if self.editable else self.node_type
+        hint = ""
+        if self.element_id:
+            low_id = self.element_id.lower()
+            if any(k in low_id for k in ("search", "query", "find")) and "search" not in label.lower() and "搜索" not in label:
+                hint = " [search]"
+        return f'{type_tag}: "{label}"{hint}'
+
+    def to_jev_label(self, max_text_len: int = 16) -> str:
+        """Minimal-token criterion label for Jev (dedups segments, drops container noise)."""
+        raw_label = self.text or self.description or self.element_id or "(icon)"
+        label = compact_pipe_text(raw_label, max_len=max_text_len)
+        prefix = ""
+        if self.editable:
+            prefix = "in:"
+        elif self.node_type not in _GENERIC_JEV_NODE_TYPES:
+            short_type = self.node_type.split(".")[-1]
+            if short_type in {"Button", "Toggle", "Switch", "Checkbox", "Radio", "MenuItem"}:
+                prefix = "" if len(label) >= 2 and label != "(icon)" else f"{short_type}:"
+        suffix = ""
+        if self.element_id:
+            low_id = self.element_id.lower()
+            if (
+                any(k in low_id for k in ("search", "query", "find"))
+                and "search" not in label.lower()
+                and "搜索" not in label
+            ):
+                suffix = " [search]"
+        if self.checked and "已选" not in label and "checked" not in label.lower():
+            suffix += " [chk]"
+        return f"{prefix}{label}{suffix}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "node_type": self.node_type,
+            "text": self.text,
+            "element_id": self.element_id,
+            "description": self.description,
+            "bounds": self.bounds.to_str(),
+            "center": list(self.bounds.center),
+            "area": self.bounds.area,
+            "clickable": self.clickable,
+            "scrollable": self.scrollable,
+            "editable": self.editable,
+            "enabled": self.enabled,
+            "checked": self.checked,
+            "raw_text_sanitized": self.raw_text_sanitized,
+        }
+
+
+@dataclass
+class NormalizedScreen:
+    elements: list[UIElement]
+    fingerprint: str
+    foreground_bundle: str = ""
+    foreground_ability: str = ""
+    screen_width: int = 1260
+    screen_height: int = 2720
+    needs_visual_fallback: bool = False
+    visual_fallback_reasons: list[str] = field(default_factory=list)
+    sanitizer_alerts: list[SanitizerAlert] = field(default_factory=list)
+    total_raw_nodes: int = 0
+
+    def find_by_index(self, idx: int) -> UIElement | None:
+        for el in self.elements:
+            if el.index == idx:
+                return el
+        return None
+
+    def to_prompt_state(
+        self,
+        max_elements: int = 40,
+        *,
+        include_bounds: bool = False,
+        include_id: bool = False,
+        max_text_len: int = 42,
+        prioritize_interactive: bool = True,
+    ) -> str:
+        if len(self.elements) <= max_elements or not prioritize_interactive:
+            selected = self.elements[:max_elements]
+        else:
+            interactive = [el for el in self.elements if el.clickable or el.editable]
+            if len(interactive) >= max_elements:
+                selected = interactive[:max_elements]
+            else:
+                chosen_ids = {el.index for el in interactive}
+                selected = list(interactive)
+                for el in self.elements:
+                    if len(selected) >= max_elements:
+                        break
+                    if el.index not in chosen_ids:
+                        selected.append(el)
+                selected.sort(key=lambda el: el.index)
+
+        lines = [
+            f"Foreground: {self.foreground_bundle or 'unknown'}",
+            f"Screen: {self.screen_width}x{self.screen_height} | Elements: {len(selected)}/{len(self.elements)}",
+        ]
+        if self.needs_visual_fallback:
+            lines.append(
+                f"VisualFallbackHint: {', '.join(self.visual_fallback_reasons)}"
+            )
+        lines.append("Elements:")
+        for el in selected:
+            lines.append(
+                "  "
+                + el.to_compact_str(
+                    include_bounds=include_bounds,
+                    include_id=include_id,
+                    max_text_len=max_text_len,
+                )
+            )
+        return "\n".join(lines)
+
+    def to_jev_state(
+        self,
+        *,
+        max_elements: int = 14,
+        max_text_len: int = 16,
+        priority_indices: set[int] | list[int] | None = None,
+    ) -> str:
+        """Ultra-compact single-pass screen summary for Jev `/v1/systemone`.
+
+        Designed to keep expanded_input_tokens well under 6K-8K while retaining both:
+        - Actionable controls (`priority_indices` / editable inputs)
+        - Key non-interactive page headers & status text (needed for DONE detection)
+        """
+        header = f"App: {self.foreground_bundle or 'unknown'}"
+        if self.needs_visual_fallback:
+            header += " [VisualFallbackHint]"
+
+        prio = set(priority_indices or ())
+        chosen: list[UIElement] = []
+        chosen_ids: set[int] = set()
+
+        def _add(el: UIElement) -> None:
+            if el.index not in chosen_ids and len(chosen) < max_elements:
+                chosen_ids.add(el.index)
+                chosen.append(el)
+
+        # 1. Preserve up to 4 informative static context texts (page titles, values, states)
+        static_budget = min(4, max(1, max_elements // 3))
+        static_added = 0
+        for el in self.elements:
+            if static_added >= static_budget:
+                break
+            if not (el.clickable or el.editable) and (el.text or el.description):
+                _add(el)
+                static_added += 1
+
+        # 2. All editable boxes + prioritized interactive targets
+        for el in self.elements:
+            if el.editable:
+                _add(el)
+        for el in self.elements:
+            if el.index in prio:
+                _add(el)
+
+        # 3. Fill any remaining budget with labeled non-unnamed interactive then static elements
+        for el in self.elements:
+            if len(chosen) >= max_elements:
+                break
+            if (el.clickable or el.editable) and (el.text or el.description or el.element_id):
+                _add(el)
+        for el in self.elements:
+            if len(chosen) >= max_elements:
+                break
+            if el.text or el.description or el.element_id:
+                _add(el)
+
+        chosen.sort(key=lambda el: el.index)
+        lines = [header]
+        for el in chosen:
+            lbl = el.to_jev_label(max_text_len=max_text_len)
+            tag = "|in" if el.editable else ""
+            lines.append(f"[{el.index}{tag}] {lbl}")
+        return "\n".join(lines)
+
+
+class ActionType(str, Enum):
+    OPEN_APP = "OPEN_APP"
+    TAP = "TAP"
+    LONG_PRESS = "LONG_PRESS"
+    TYPE_TEXT = "TYPE_TEXT"
+    PRESS_ENTER = "PRESS_ENTER"
+    SCROLL_DOWN = "SCROLL_DOWN"
+    SCROLL_UP = "SCROLL_UP"
+    SWIPE_LEFT = "SWIPE_LEFT"
+    SWIPE_RIGHT = "SWIPE_RIGHT"
+    BACK = "BACK"
+    HOME = "HOME"
+    WAIT = "WAIT"
+    DONE = "DONE"
+
+
+@dataclass
+class AgentAction:
+    action: ActionType
+    target_index: int | None = None
+    tap_xy: tuple[int, int] | None = None
+    grid_cell: str | None = None
+    text: str | None = None
+    bundle_name: str | None = None
+    ability_name: str | None = None
+    submit: bool = False
+    confidence: float = 1.0
+    source: str = "jev"  # "jev" | "llm" | "grid_vlm" | "scripted_probe" | "guard"
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        d = {
+            "action": self.action.value,
+            "target_index": self.target_index,
+            "tap_xy": list(self.tap_xy) if self.tap_xy else None,
+            "grid_cell": self.grid_cell,
+            "text": self.text,
+            "bundle_name": self.bundle_name,
+            "ability_name": self.ability_name,
+            "confidence": round(self.confidence, 4),
+            "source": self.source,
+            "note": self.note,
+        }
+        if self.submit:
+            d["submit"] = True
+        return d
+
+
+@dataclass
+class JevChoiceResult:
+    choice: str
+    probabilities: dict[str, float]
+    confidence: float
+
+
+@dataclass
+class JevNoulResult:
+    noul: float  # Calibrated probability in [0.0, 1.0]
+
+
+@dataclass
+class JevScoreResult:
+    score: float
+    probabilities: dict[str, float]
+    confidence: float
+
+
+@dataclass
+class JevResponse:
+    model: str
+    choices: dict[str, JevChoiceResult] = field(default_factory=dict)
+    nouls: dict[str, JevNoulResult] = field(default_factory=dict)
+    scores: dict[str, JevScoreResult] = field(default_factory=dict)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    latency_ms: float = 0.0
+    server_latency_ms: float | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ComplianceFinding:
+    step: int
+    category: str
+    severity: str  # "HIGH" | "MEDIUM" | "LOW"
+    probability: float
+    evidence: str
+    rule_ref: str  # e.g. "华为应用市场审核指南 7.5 / 工信部26号文"
+    screenshot_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class StepTrace:
+    step: int
+    timestamp: str
+    screen_fingerprint: str
+    foreground_bundle: str
+    element_count: int
+    action: AgentAction
+    executed: bool
+    observe_ms: float
+    decide_ms: float
+    execute_ms: float
+    server_decide_ms: float | None = None
+    jev_input_tokens: int = 0
+    llm_input_tokens: int = 0
+    llm_output_tokens: int = 0
+    jev_nouls: dict[str, float] = field(default_factory=dict)
+    sanitizer_alerts: list[SanitizerAlert] = field(default_factory=list)
+    screenshot_path: str | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step": self.step,
+            "timestamp": self.timestamp,
+            "screen_fingerprint": self.screen_fingerprint,
+            "foreground_bundle": self.foreground_bundle,
+            "element_count": self.element_count,
+            "action": self.action.to_dict(),
+            "executed": self.executed,
+            "latency_ms": {
+                "observe": round(self.observe_ms, 1),
+                "decide": round(self.decide_ms, 1),
+                "server_decide": round(self.server_decide_ms, 1) if self.server_decide_ms is not None else None,
+                "execute": round(self.execute_ms, 1),
+            },
+            "jev_input_tokens": self.jev_input_tokens,
+            "llm_input_tokens": self.llm_input_tokens,
+            "llm_output_tokens": self.llm_output_tokens,
+            "jev_nouls": {k: round(v, 4) for k, v in self.jev_nouls.items()},
+            "sanitizer_alerts": [a.to_dict() for a in self.sanitizer_alerts],
+            "screenshot_path": self.screenshot_path,
+            "error": self.error,
+        }
+
+
+@dataclass
+class RunResult:
+    mode: str  # "goal" | "audit"
+    goal: str
+    success: bool
+    stop_reason: str
+    brain: str = "jev"  # "jev" | "llm" | "hybrid" | "grid_vlm" | "ocr_hybrid"
+    steps: list[StepTrace] = field(default_factory=list)
+    findings: list[ComplianceFinding] = field(default_factory=list)
+    visited_screens: int = 0
+    total_input_tokens: int = 0
+    total_llm_tokens: int = 0
+    avg_decide_ms: float = 0.0
+    avg_server_decide_ms: float | None = None
+    trace_jsonl_path: str | None = None
+    report_html_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "brain": self.brain,
+            "goal": self.goal,
+            "success": self.success,
+            "stop_reason": self.stop_reason,
+            "total_steps": len(self.steps),
+            "visited_screens": self.visited_screens,
+            "total_input_tokens": self.total_input_tokens,
+            "total_llm_tokens": self.total_llm_tokens,
+            "avg_decide_ms": round(self.avg_decide_ms, 1),
+            "avg_server_decide_ms": round(self.avg_server_decide_ms, 1) if self.avg_server_decide_ms is not None else None,
+            "findings": [f.to_dict() for f in self.findings],
+            "steps": [s.to_dict() for s in self.steps],
+            "trace_jsonl_path": self.trace_jsonl_path,
+            "report_html_path": self.report_html_path,
+        }

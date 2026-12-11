@@ -76,7 +76,7 @@ class TestServerLatencyTracking(unittest.TestCase):
         self.assertFalse(scr.needs_visual_fallback)
 
     def test_colab_notebook_is_valid_json(self) -> None:
-        nb_path = Path(__file__).resolve().parents[1] / "colab" / "colab_vlm_server.ipynb"
+        nb_path = Path(__file__).resolve().parents[2] / "colab" / "colab_vlm_server.ipynb"
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         self.assertEqual(nb["nbformat"], 4)
         self.assertGreaterEqual(len(nb["cells"]), 4)
