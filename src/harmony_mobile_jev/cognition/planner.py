@@ -28,6 +28,46 @@ _PLACEHOLDER_INPUT_RE = re.compile(
 )
 
 
+_KEYBOARD_TYPE_CUE_RE = re.compile(
+    r"(?:输入框|搜索框|文本框|编辑器|正文|键入|粘贴|填写|填入|写进|写入|输入[“\"「]|"
+    r"search\s*box|text\s*field|editor|type\b|paste\b|enter\s+text)",
+    re.IGNORECASE,
+)
+_UI_SELECTION_CUE_RE = re.compile(
+    r"(?:日历|日期|入住|离店|时间段|筛选|排序|星级|评分|价格区间|价位|开关|单选|复选|多选|"
+    r"勾选|标签页|频道|picker|calendar|date|filter|sort|toggle|checkbox|radio|switch)",
+    re.IGNORECASE,
+)
+_RELATIVE_PICKER_VALUE_RE = re.compile(
+    r"^(?:今天|明天|后天|大后天|本?周[一二三四五六日天末]|下周[一二三四五六日天末]|"
+    r"上?个月|下个月|\d{1,2}月\d{1,2}日?|\d{4}[-/]\d{1,2}[-/]\d{1,2}|"
+    r"[¥￥]?\d+\s*[-~到至]\s*[¥￥]?\d+|"
+    r"(?:价格|距离|评分|销量)?(?:从低到高|从高到低|优先|最低|最高)|"
+    r"(?:仅看|只看|启用|开启|关闭|打开|允许|同意|拒绝).*)$",
+    re.IGNORECASE,
+)
+_PICKER_ACTION_VERB_RE = re.compile(
+    r"(?:选择|点选|勾选|切换|挑选|选中|select|choose|pick|toggle)",
+    re.IGNORECASE,
+)
+
+
+def is_non_keyboard_selection_step(intent: str, input_text: str | None = None) -> bool:
+    """Return True when an `input` candidate actually represents a UI picker/filter/radio selection."""
+    intent_clean = (intent or "").strip()
+    txt_clean = (input_text or "").strip()
+    if txt_clean and _RELATIVE_PICKER_VALUE_RE.match(txt_clean):
+        return True
+    has_type_cue = bool(_KEYBOARD_TYPE_CUE_RE.search(intent_clean))
+    if _UI_SELECTION_CUE_RE.search(intent_clean) and not has_type_cue:
+        return True
+    if _PICKER_ACTION_VERB_RE.search(intent_clean) and not has_type_cue:
+        # Preserve genuine search-input steps whose intent literally quotes the search keyword
+        if not (txt_clean and re.search(rf'["“「『]{re.escape(txt_clean)}["”」』]', intent_clean)):
+            return True
+    return False
+
+
 def is_ungrounded_placeholder_text(
     text: str | None,
     goal: str,
@@ -126,6 +166,9 @@ class PlanStep:
         intent = str(raw.get("intent") or raw.get("description") or "").strip()[:140]
         target_app = str(raw.get("target_app") or "").strip() or None
         input_text = str(raw.get("input_text") or "").strip() or None
+        if kind == StepKind.INPUT and is_non_keyboard_selection_step(intent, input_text):
+            kind = StepKind.NAVIGATE
+            input_text = None
         try:
             target_count = max(1, min(int(raw.get("target_count") or 1), 30))
         except (TypeError, ValueError):

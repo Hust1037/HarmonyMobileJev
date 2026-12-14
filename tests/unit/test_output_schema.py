@@ -384,6 +384,84 @@ class TestMobilerunOutputConstraints(unittest.TestCase):
         self.assertEqual(dec.action, "TAP")
         self.assertEqual(dec.target_index, 0)
 
+    def test_non_keyboard_selections_coerced_to_navigate_and_unconfirmed_done_rejected(self) -> None:
+        from harmony_mobile_jev.cognition.output_schema import validate_and_sanitize_plan
+        from harmony_mobile_jev.cognition.planner import PlanStep, StepKind
+        from harmony_mobile_jev.cognition.router import WorkingMemory
+        from harmony_mobile_jev.core.models import Bounds, NormalizedScreen, UIElement
+        from harmony_mobile_jev.runtime.goal_runner import _screen_matches_completion_cues
+
+        plan = validate_and_sanitize_plan(
+            {
+                "steps": [
+                    {"kind": "input", "intent": "将入住日期设置为下周五", "input_text": "下周五"},
+                    {"kind": "input", "intent": "按价格从低到高排序筛选", "input_text": "价格从低到高"},
+                    {"kind": "input", "intent": "勾选同意协议单选框", "input_text": "同意"},
+                    {"kind": "input", "intent": "在搜索框输入\"全季酒店\"", "input_text": "全季酒店"},
+                ]
+            }
+        )
+        self.assertEqual([s["kind"] for s in plan], ["navigate", "navigate", "navigate", "input"])
+        self.assertIsNone(plan[0]["input_text"])
+        self.assertIsNone(plan[1]["input_text"])
+        self.assertIsNone(plan[2]["input_text"])
+        self.assertEqual(plan[3]["input_text"], "全季酒店")
+
+        st_pick = PlanStep.from_dict({"kind": "input", "intent": "选择明天入住", "input_text": "明天"}, 1)
+        self.assertEqual(st_pick.kind, StepKind.NAVIGATE)
+        self.assertIsNone(st_pick.input_text)
+
+        dec_replan = validate_and_sanitize_decision(
+            {
+                "action": "TAP",
+                "target_index": 0,
+                "replan": [
+                    {"kind": "input", "intent": "打开日历选择下周五", "input_text": "下周五"},
+                    {"kind": "input", "intent": "搜索\"全季酒店\"", "input_text": "全季酒店"},
+                ],
+                "reasoning": "先选日期再搜索",
+            },
+            mode="goal",
+            role="manager",
+            has_plan=True,
+            valid_indices={0},
+        )
+        self.assertEqual(dec_replan["replan"][0]["kind"], "navigate")
+        self.assertIsNone(dec_replan["replan"][0]["input_text"])
+        self.assertEqual(dec_replan["replan"][1]["kind"], "input")
+
+        wm = WorkingMemory()
+        wm.bind_texts({"日期": "下周五"})
+        self.assertIsNone(wm.resolve_text_binding("在搜索框输入关键词"))
+
+        with self.assertRaises(OutputValidationError):
+            validate_and_sanitize_decision(
+                {
+                    "action": "DONE",
+                    "step_status": "done",
+                    "reasoning": "已读取全季酒店价格，但页面未确认入住日期为下周五（需在日期栏选下周五）。",
+                },
+                mode="goal",
+                role="manager",
+                has_plan=True,
+            )
+
+        scr = NormalizedScreen(
+            elements=[
+                UIElement(0, "Row", "全季酒店 ¥381起", "", "", Bounds(40, 400, 1200, 600), True, False, False),
+            ],
+            fingerprint="fp_hotel",
+            foreground_bundle="com.demo.hotel",
+        )
+        self.assertFalse(
+            _screen_matches_completion_cues(
+                scr,
+                done_when="日期栏显示下周五",
+                goal_subject="全季酒店",
+                goal="看下全季酒店最低价格",
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

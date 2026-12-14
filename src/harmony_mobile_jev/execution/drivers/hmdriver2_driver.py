@@ -29,6 +29,63 @@ def _ensure_hdc_in_path() -> None:
             os.environ["PATH"] = f"{hdc_dir}{os.pathsep}{cur_path}" if cur_path else hdc_dir
 
 
+def _install_framed_recv_patch(client: Any) -> bool:
+    """Wrap HmClient._recv_msg with newline/JSON-framed reading so >4KB payloads never truncate."""
+    if (
+        client is None
+        or not callable(getattr(client, "_recv_msg", None))
+        or not hasattr(client, "sock")
+    ):
+        return False
+    if getattr(client, "_hmjev_framed_recv_installed", False):
+        return True
+
+    def _framed_recv_msg(buff_size: int = 4096, decode: bool = False, print: bool = True):
+        sock = getattr(client, "sock", None)
+        if sock is None:
+            return "" if decode else bytearray()
+        if getattr(client, "_hmjev_rx_sock", None) is not sock:
+            client._hmjev_rx_sock = sock
+            client._hmjev_rx_buf = bytearray()
+        rx_buf: bytearray = client._hmjev_rx_buf
+        read_chunk = max(int(buff_size or 4096), 65536)
+        decoder = json.JSONDecoder()
+
+        try:
+            while True:
+                nl_idx = rx_buf.find(b"\n")
+                if nl_idx != -1:
+                    frame = bytes(rx_buf[:nl_idx])
+                    del rx_buf[: nl_idx + 1]
+                    return frame.decode("utf-8", errors="replace") if decode else bytearray(frame)
+                if rx_buf:
+                    try:
+                        txt = rx_buf.decode("utf-8")
+                        stripped = txt.lstrip()
+                        if stripped.startswith("{"):
+                            lead = len(txt) - len(stripped)
+                            _, end_pos = decoder.raw_decode(stripped)
+                            consumed = len(txt[: lead + end_pos].encode("utf-8"))
+                            frame = bytes(rx_buf[:consumed])
+                            del rx_buf[:consumed]
+                            return frame.decode("utf-8", errors="replace") if decode else bytearray(frame)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        pass
+                chunk = sock.recv(read_chunk)
+                if not chunk:
+                    frame = bytes(rx_buf)
+                    rx_buf.clear()
+                    return frame.decode("utf-8", errors="replace") if decode else bytearray(frame)
+                rx_buf.extend(chunk)
+        except Exception:
+            rx_buf.clear()
+            return "" if decode else bytearray()
+
+    client._recv_msg = _framed_recv_msg
+    client._hmjev_framed_recv_installed = True
+    return True
+
+
 class HmDriver2Adapter:
     """Persistent RPC driver for `hmdriver2` with complete app-label & ability resolution."""
 
@@ -43,8 +100,11 @@ class HmDriver2Adapter:
         self._bundle_meta_cache: dict[str, str] = {}
         self._app_label_cache: dict[str, str] = {}
         self._hdc_helper = hdc_helper
+        self._capture_layout_supported: bool | None = None
+        self._socket_layout_api: str | None = None
         if driver_instance is not None:
             self._driver = driver_instance
+            _install_framed_recv_patch(getattr(self._driver, "_client", None))
             return
         _ensure_hdc_in_path()
         try:
@@ -55,6 +115,7 @@ class HmDriver2Adapter:
                 "or switch to `--driver hdc`."
             ) from exc
         self._driver = Driver(serial) if serial else Driver()
+        _install_framed_recv_patch(getattr(self._driver, "_client", None))
 
     def _get_hdc_helper(self) -> HdcUitestDriver:
         if self._hdc_helper is None:
@@ -147,7 +208,43 @@ class HmDriver2Adapter:
                     return alt_b, alt_a
         return fg_bundle, fg_ability
 
+    def _dump_layout_via_socket(self) -> dict[str, Any] | None:
+        if self._capture_layout_supported is False:
+            return None
+        client = getattr(self._driver, "_client", None)
+        if client is None or not callable(getattr(client, "invoke_captures", None)):
+            return None
+        if not _install_framed_recv_patch(client):
+            return None
+        apis_to_try = (
+            (self._socket_layout_api,)
+            if self._socket_layout_api
+            else ("dumpLayout", "captureLayout")
+        )
+        for api_name in apis_to_try:
+            try:
+                resp = client.invoke_captures(api_name)
+                raw = getattr(resp, "result", None)
+                if isinstance(raw, str):
+                    raw = json.loads(raw)
+                if isinstance(raw, dict) and raw:
+                    self._capture_layout_supported = True
+                    self._socket_layout_api = api_name
+                    return raw
+            except Exception as exc:
+                low_err = str(exc).lower()
+                if "illegal capture api" in low_err or "not support" in low_err:
+                    continue
+                if hasattr(client, "_hmjev_rx_buf"):
+                    client._hmjev_rx_buf.clear()
+                return None
+        self._capture_layout_supported = False
+        return None
+
     def dump_layout(self) -> dict[str, Any]:
+        sock_layout = self._dump_layout_via_socket()
+        if sock_layout is not None:
+            return sock_layout
         raw = self._driver.dump_hierarchy()
         if isinstance(raw, str):
             try:
@@ -161,7 +258,12 @@ class HmDriver2Adapter:
         return parsed
 
     def observe_snapshot(self) -> tuple[str, str, dict[str, Any]]:
-        """Merge foreground lookup and layout capture when `driver.shell` is available."""
+        """Prefer framed 8012 socket layout capture; fall back to merged shell + recv."""
+        if type(self).dump_layout is HmDriver2Adapter.dump_layout:
+            sock_layout = self._dump_layout_via_socket()
+            if sock_layout is not None:
+                fg_bundle, fg_ability = self.get_foreground_app()
+                return fg_bundle, fg_ability, sock_layout
         if (
             type(self).get_foreground_app is HmDriver2Adapter.get_foreground_app
             and type(self).dump_layout is HmDriver2Adapter.dump_layout

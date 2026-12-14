@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from ..core.models import ActionType, NormalizedScreen
@@ -32,20 +33,33 @@ class WorkingMemory:
             oldest = next(iter(self.text_bindings))
             del self.text_bindings[oldest]
 
+    _NON_TYPING_SLOTS_RE = re.compile(
+        r"(?:日期|时间|日历|筛选|排序|开关|单选|复选|选项|标签|date|time|calendar|filter|sort|toggle|radio|checkbox|option)",
+        re.IGNORECASE,
+    )
+
     def resolve_text_binding(self, intent: str) -> str | None:
         """Resolve a concrete bound text matching `intent`, or the sole binding on input intents."""
         if not self.text_bindings:
             return None
         intent_low = (intent or "").lower()
-        for slot, val in reversed(list(self.text_bindings.items())):
-            s_low = slot.lower()
-            if s_low in intent_low or (len(s_low) >= 2 and any(tok in intent_low for tok in s_low.split() if len(tok) >= 2)):
-                return val
-        if len(self.text_bindings) == 1 and any(
+        explicit_type = any(
             kw in intent_low
             for kw in ("搜索", "检索", "查询", "输入", "粘贴", "填入", "填写", "search", "type", "paste", "enter", "input")
-        ):
-            return next(iter(self.text_bindings.values()))
+        )
+        typing_candidates = [
+            (slot, val)
+            for slot, val in self.text_bindings.items()
+            if not self._NON_TYPING_SLOTS_RE.search(slot)
+        ]
+        for slot, val in reversed(list(self.text_bindings.items())):
+            s_low = slot.lower()
+            if self._NON_TYPING_SLOTS_RE.search(slot) and not any(kw in intent_low for kw in ("输入", "键入", "type")):
+                continue
+            if s_low in intent_low or (len(s_low) >= 2 and any(tok in intent_low for tok in s_low.split() if len(tok) >= 2)):
+                return val
+        if len(typing_candidates) == 1 and explicit_type:
+            return typing_candidates[0][1]
         return None
 
     def add_coord_hint(self, bundle: str, label: str, x: int, y: int) -> None:
@@ -211,6 +225,36 @@ class EscalationRouter:
 
     _NON_DRIFT_BUNDLES = frozenset({"visual_ocr", "visual_only"})
 
+    @classmethod
+    def is_unexpected_app_drift(
+        cls,
+        screen: NormalizedScreen,
+        *,
+        expected_app_bundles: set[str] | None = None,
+        confirmed_non_drift_bundles: set[str] | None = None,
+        launcher_bundles: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Return True when the foreground app unexpectedly left expected_app_bundles."""
+        fg = screen.foreground_bundle
+        if not expected_app_bundles or not fg:
+            return False
+        if (
+            fg in launcher_bundles
+            or fg in cls._NON_DRIFT_BUNDLES
+            or fg in (confirmed_non_drift_bundles or ())
+            or fg in expected_app_bundles
+            or "permissionmanager" in fg.lower()
+        ):
+            return False
+        hosted_compat_app = bool(
+            fg == "com.huawei.shell_assistant"
+            and any(
+                el.node_type.startswith("android.") or ":id/" in el.element_id
+                for el in screen.elements
+            )
+        )
+        return not hosted_compat_app
+
     def evaluate(
         self,
         *,
@@ -231,6 +275,10 @@ class EscalationRouter:
         action_history: list[tuple[str, str] | tuple[str, str, str]] | None = None,
         step_budget_exceeded: bool = False,
         prob_margin: float | None = None,
+        target_conf: float | None = None,
+        target_margin: float | None = None,
+        target_count: int = 0,
+        target_is_anchor: bool = False,
     ) -> EscalationDecision:
         reasons: list[str] = []
         request_vision = False
@@ -244,14 +292,32 @@ class EscalationRouter:
             reasons.append(f"low_conf({conf:.2f})")
         elif prob_margin is not None and prob_margin < 0.06 and conf < 0.48:
             reasons.append(f"ambiguous_margin({prob_margin:.2f})")
+
+        if target_conf is not None and target_count >= 2:
+            uniform_p = 1.0 / max(2, target_count)
+            target_floor = min(hybrid_conf_threshold, max(0.20, 2.5 * uniform_p))
+            allow_diluted = chosen_act == ActionType.TAP
+            if target_is_anchor and target_conf >= max(0.14, 1.8 * uniform_p):
+                if target_margin is not None and target_margin < 0.02 and target_conf < hybrid_conf_threshold:
+                    reasons.append(f"ambiguous_target({target_margin:.2f})")
+            elif target_conf < target_floor:
+                reasons.append(f"low_conf({target_conf:.2f})")
+            elif target_conf < hybrid_conf_threshold:
+                # Allow N-diluted target softmax on TAP if Top1 clearly leads Top2 (margin >= 0.08)
+                if not allow_diluted or target_margin is None or target_margin < 0.08:
+                    reasons.append(f"low_conf({target_conf:.2f})")
+            elif target_margin is not None and target_margin < 0.04 and target_conf < 0.45:
+                reasons.append(f"ambiguous_margin({target_margin:.2f})")
+
+        eff_escape_conf = min(conf, target_conf) if target_conf is not None else conf
         if chosen_act in {ActionType.BACK, ActionType.HOME}:
             min_escape_conf = (
                 0.70
                 if (action_history and action_history[-1][1] == "llm")
                 else max(hybrid_conf_threshold, 0.55)
             )
-            if conf < min_escape_conf:
-                reasons.append(f"low_conf_escape({conf:.2f})")
+            if eff_escape_conf < min_escape_conf:
+                reasons.append(f"low_conf_escape({eff_escape_conf:.2f})")
 
         # Signal 2: Universal progress watchdog (stuck / unchanged / budget exceeded)
         if unchanged_streak >= 2:
@@ -282,23 +348,16 @@ class EscalationRouter:
                     reasons.append(f"repeat_cycle_check({cycles}x[{'->'.join(pat)}])")
 
             fg = screen.foreground_bundle
-            hosted_compat_app = bool(
-                fg == "com.huawei.shell_assistant"
-                and any(
-                    el.node_type.startswith("android.") or ":id/" in el.element_id
-                    for el in screen.elements
-                )
-            )
             if (
-                expected_app_bundles
-                and fg
-                and not hosted_compat_app
-                and fg not in launcher_bundles
-                and fg not in self._NON_DRIFT_BUNDLES
-                and fg not in (confirmed_non_drift_bundles or ())
-                and fg not in expected_app_bundles
+                self.is_unexpected_app_drift(
+                    screen,
+                    expected_app_bundles=expected_app_bundles,
+                    confirmed_non_drift_bundles=confirmed_non_drift_bundles,
+                    launcher_bundles=launcher_bundles,
+                )
                 and conf < 0.92
             ):
+                assert expected_app_bundles is not None
                 expected_label = (
                     next(iter(expected_app_bundles))
                     if len(expected_app_bundles) == 1

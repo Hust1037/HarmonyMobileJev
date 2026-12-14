@@ -10,6 +10,17 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .planner import is_non_keyboard_selection_step
+
+_UNCONFIRMED_DONE_RE = re.compile(
+    r"(?:"
+    r"(?:尚未|还未|仍未|未(?:能)?)(?:确认|选择|选中|勾选|设置|修改|切换|完成|满足)"
+    r"|需(?:先|要)?(?:在|点|去)[^\n。；;]{1,24}(?:选|改|设|点|切)"
+    r"|(?:not\s+yet\s+(?:selected|set|confirmed|filtered)|unconfirmed|remaining\s+condition)"
+    r")",
+    re.IGNORECASE,
+)
+
 DECISION_ACTIONS: tuple[str, ...] = (
     "TAP",
     "LONG_PRESS",
@@ -101,7 +112,7 @@ def build_mobile_action_tool(
         props["text"] = {"type": ["string", "null"]}
     else:
         props["target_index"] = {"type": ["integer", "null"]}
-        if allow_tap_xy or mode == "audit":
+        if allow_tap_xy:
             props["tap_xy"] = {
                 "type": ["array", "null"],
                 "items": {"type": "integer"},
@@ -119,6 +130,7 @@ def build_mobile_action_tool(
             props["memory"] = {"type": "array", "items": {"type": "string"}, "maxItems": 4}
             props["subgoal"] = {"type": "string"}
             props["done_when"] = {"type": "string"}
+            props["executor_steps"] = {"type": ["integer", "null"]}
             props["text_bindings"] = {
                 "type": "array",
                 "maxItems": 4,
@@ -137,7 +149,7 @@ def build_mobile_action_tool(
             # Executor scope omits step_status/step_result/replan to shrink output budget.
             props["memory"] = {"type": "array", "items": {"type": "string"}, "maxItems": 3}
 
-        if role == "manager" and has_plan and mode != "audit":
+        if role == "manager" and mode != "audit":
             props["replan"] = {
                 "type": "array",
                 "maxItems": 6,
@@ -148,6 +160,8 @@ def build_mobile_action_tool(
                         "intent": {"type": "string"},
                         "target_app": {"type": ["string", "null"]},
                         "input_text": {"type": ["string", "null"]},
+                        "target_count": {"type": "integer"},
+                        "wait_sec": {"type": ["number", "null"]},
                         "done_when": {"type": ["string", "null"]},
                     },
                     "required": ["kind", "intent"],
@@ -263,6 +277,7 @@ def validate_and_sanitize_decision(
     grid_mode: bool = False,
     valid_indices: set[int] | None = None,
     plan_steps: list[dict[str, Any]] | None = None,
+    allow_tap_xy: bool = True,
 ) -> dict[str, Any]:
     """Validate required fields, indices, and terminal gates; clamp all string/list lengths."""
     if not isinstance(parsed, dict):
@@ -294,6 +309,12 @@ def validate_and_sanitize_decision(
         if raw_act == "TYPE_TEXT" and not (text and text.strip()):
             raise OutputValidationError("TYPE_TEXT requires non-empty string 'text'.")
     else:
+        if not allow_tap_xy and tap_xy is not None:
+            if target_index is None and raw_act in {"TAP", "LONG_PRESS", "TYPE_TEXT"}:
+                raise OutputValidationError(
+                    "tap_xy is disabled without a screenshot; use a visible 'target_index' or BACK/HOME/OPEN_APP/SCROLL/WAIT."
+                )
+            tap_xy = None
         if target_index is not None and valid_indices and target_index not in valid_indices:
             sample = sorted(valid_indices)[:15]
             raise OutputValidationError(
@@ -313,6 +334,7 @@ def validate_and_sanitize_decision(
         if raw_act == "OPEN_APP" and not bundle_name:
             raise OutputValidationError("OPEN_APP requires non-empty 'bundle_name'.")
 
+    raw_st = str(parsed.get("step_status") or "").strip().lower()
     if raw_act == "DONE" and plan_steps:
         remaining = [
             s for s in plan_steps
@@ -322,8 +344,10 @@ def validate_and_sanitize_decision(
             (s for s in remaining if str(s.get("status") or "") == "in_progress"),
             None,
         )
+        manager_confirmed_done = (role == "manager" and raw_st == "done")
         if (
-            len(remaining) >= 2
+            not manager_confirmed_done
+            and len(remaining) >= 2
             and cur_in_prog is not None
             and str(cur_in_prog.get("kind") or "") in {"launch", "input", "navigate"}
             and any(str(s.get("status") or "") == "pending" for s in remaining)
@@ -331,7 +355,15 @@ def validate_and_sanitize_decision(
             raise OutputValidationError(
                 f"Cannot emit DONE while PlanStep #{cur_in_prog.get('id')} ({cur_in_prog.get('kind')}) "
                 f"is still in_progress with {len(remaining) - 1} pending step(s) left. "
-                "Execute the next UI action (e.g. TYPE_TEXT/TAP) for the current step instead of DONE."
+                "Execute the next UI action (e.g. TYPE_TEXT/TAP) or set step_status='done' if all goal requirements are met."
+            )
+    if raw_act == "DONE" and (role == "manager" or has_plan):
+        done_probe = f"{parsed.get('reasoning') or ''} {parsed.get('step_result') or ''}"
+        unconf_m = _UNCONFIRMED_DONE_RE.search(done_probe)
+        if unconf_m is not None:
+            raise OutputValidationError(
+                f"Cannot emit DONE while an unconfirmed/unselected page condition remains ({unconf_m.group(0)!r}). "
+                "Complete the remaining selection/navigation action on screen first."
             )
 
     # Field scoping & hard length clamping
@@ -358,6 +390,12 @@ def validate_and_sanitize_decision(
     handoff = "jev" if raw_act == "DONE" else ("llm" if raw_handoff == "llm" else "jev")
     subgoal = "" if raw_act == "DONE" else str(parsed.get("subgoal") or "").strip()[:60]
     done_when = "" if raw_act == "DONE" else str(parsed.get("done_when") or "").strip()[:60]
+    executor_steps: int | None = None
+    if allow_plan_fields and parsed.get("executor_steps") not in (None, ""):
+        try:
+            executor_steps = max(1, min(int(parsed["executor_steps"]), 6))
+        except (TypeError, ValueError):
+            executor_steps = None
     text_bindings: dict[str, str] = {}
     raw_bindings = parsed.get("text_bindings")
     if allow_plan_fields:
@@ -385,7 +423,16 @@ def validate_and_sanitize_decision(
     if role == "manager" and isinstance(parsed.get("replan"), list):
         for item in parsed["replan"][:6]:
             if isinstance(item, dict) and str(item.get("intent") or "").strip():
-                replan_list.append(item)
+                r_intent = str(item.get("intent") or "").strip()
+                r_kind = str(item.get("kind") or "navigate").strip().lower()
+                r_inp = str(item["input_text"]).strip()[:60] if item.get("input_text") else None
+                if r_kind == "input" and is_non_keyboard_selection_step(r_intent, r_inp):
+                    norm_item = dict(item)
+                    norm_item["kind"] = "navigate"
+                    norm_item["input_text"] = None
+                    replan_list.append(norm_item)
+                else:
+                    replan_list.append(item)
 
     findings: list[dict[str, Any]] = []
     if mode == "audit" and isinstance(parsed.get("audit_findings"), list):
@@ -410,6 +457,7 @@ def validate_and_sanitize_decision(
         "memory": mem_items,
         "subgoal": subgoal,
         "done_when": done_when,
+        "executor_steps": executor_steps,
         "text_bindings": text_bindings,
         "step_status": step_status,
         "step_result": step_result,
@@ -433,11 +481,15 @@ def validate_and_sanitize_plan(parsed: dict[str, Any]) -> list[dict[str, Any]]:
         kind = str(item.get("kind") or "navigate").strip().lower()
         if kind not in PLAN_STEP_KINDS:
             kind = "navigate"
+        raw_input_text = str(item["input_text"]).strip()[:60] if item.get("input_text") else None
+        if kind == "input" and is_non_keyboard_selection_step(intent, raw_input_text):
+            kind = "navigate"
+            raw_input_text = None
         step: dict[str, Any] = {
             "kind": kind,
             "intent": intent[:80],
             "target_app": str(item["target_app"]).strip() if item.get("target_app") else None,
-            "input_text": str(item["input_text"]).strip()[:60] if item.get("input_text") else None,
+            "input_text": raw_input_text,
         }
         if item.get("target_count") is not None:
             try:

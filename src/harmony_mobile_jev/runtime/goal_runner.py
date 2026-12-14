@@ -24,18 +24,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..cognition.anchor_memory import compute_page_signature
 from ..cognition.criteria import (
     build_app_criteria,
     build_interactive_criteria,
     is_top_search_candidate,
     rank_installed_apps_for_llm,
+    select_focused_max_items,
 )
 from ..cognition.jev_client import JevClientError, make_choice
-from ..cognition.llm_client import LLMClientError, LLMDecision
+from ..cognition.llm_client import GenerativeLLMClient, LLMClientError, LLMDecision
 from ..cognition.planner import PlanState, PlanStep, StepKind
 from ..cognition.router import SystemTwoLease, WorkingMemory
 from ..core.intent import (
     extract_explicit_launch_app_names,
+    extract_goal_terms,
     extract_input_text_from_goal,
     extract_target_app_names,
     is_multi_phase_goal,
@@ -91,17 +94,25 @@ class LoopState:
     nav_subgoal_text: str = ""
     nav_done_when: str = ""
     nav_subgoal_ttl: int = 0
+    dynamic_manager: bool = False
+    needs_manager_init: bool = False
+    needs_manager_reassess: bool = False
     final_verify_count: int = 0
+    plan_events: list[dict[str, Any]] = field(default_factory=list)
     steps: list[StepTrace] = field(default_factory=list)
     visited_fps: set[str] = field(default_factory=set)
     visited_targets: list[str] = field(default_factory=list)
     ineffective_by_fp: dict[str, set[int]] = field(default_factory=dict)
     dead_end_taps_by_fp: dict[str, set[int]] = field(default_factory=dict)
     dead_end_keys_by_bundle: dict[str, set[str]] = field(default_factory=dict)
+    drift_coords_by_bundle: dict[str, list[tuple[int, int, int]]] = field(default_factory=dict)
     failed_bundles: set[str] = field(default_factory=set)
     typed_in_step_ids: set[int] = field(default_factory=set)
     recent_jev_taps: list[tuple[int | None, str, int, str, bool]] = field(default_factory=list)
-    pending_nav_edge: tuple[str, int, str, str] | None = None
+    pending_nav_edge: tuple[str, int, str, str, tuple[int, int] | None] | None = None
+    pending_anchor_tap: tuple[NormalizedScreen, str, UIElement, str] | None = None
+    commit_anchor_candidate: tuple[NormalizedScreen, str, UIElement, str] | None = None
+    anchor_blocked_sigs: set[tuple[str, int]] = field(default_factory=set)
     last_tapped_key: str = ""
     last_tapped_coords: tuple[int, int] | None = None
     step_target_keys: list[str] = field(default_factory=list)
@@ -116,6 +127,16 @@ def _clear_nav_subgoal(state: LoopState) -> None:
     state.nav_subgoal_text = ""
     state.nav_done_when = ""
     state.nav_subgoal_ttl = 0
+
+
+def _record_plan_event(
+    agent: HarmonyMobileJevAgent,
+    state: LoopState,
+    event_type: str,
+    **payload: Any,
+) -> None:
+    state.plan_events.append({"type": event_type, **payload})
+    agent._emit(event_type, **payload)
 
 
 _BUNDLE_NOISE_SEGS = frozenset({
@@ -302,6 +323,7 @@ def _compute_top2_margin(probs: dict[str, float] | None) -> float | None:
 def _apply_llm_plan_updates(
     *,
     agent: HarmonyMobileJevAgent,
+    state: LoopState,
     step_num: int,
     plan: PlanState,
     memory: WorkingMemory,
@@ -310,25 +332,17 @@ def _apply_llm_plan_updates(
     screen: NormalizedScreen | None = None,
 ) -> None:
     """Apply structured PlanState updates returned by System Two (step_status / replan / result)."""
-    if not plan.planned_by_llm:
-        return
-    if llm_dec.replan:
-        new_steps = [
-            PlanStep.from_dict(item, default_id=idx + 1)
-            for idx, item in enumerate(llm_dec.replan)
-            if isinstance(item, dict)
-        ]
-        if new_steps:
-            plan.replace_remaining(new_steps)
-            agent._emit("plan_updated", step=step_num, steps=plan.to_compact_list())
-    if llm_dec.step_status == "done":
+    step_done_handled = False
+    if plan.planned_by_llm and llm_dec.step_status == "done":
         cur = plan.current_step()
         if cur is not None:
             finished_id = cur.id
             finished_intent = cur.intent
             result_txt = llm_dec.step_result or llm_dec.reasoning
             plan.advance_current(result_txt)
-            agent._emit(
+            _record_plan_event(
+                agent,
+                state,
                 "plan_step_done",
                 step=step_num,
                 step_id=finished_id,
@@ -366,6 +380,73 @@ def _apply_llm_plan_updates(
                         intent=nxt.intent,
                         result=nxt.result,
                     )
+            step_done_handled = True
+
+    if llm_dec.replan:
+        new_steps = [
+            PlanStep.from_dict(item, default_id=idx + 1)
+            for idx, item in enumerate(llm_dec.replan)
+            if isinstance(item, dict)
+        ]
+        if new_steps:
+            if state.installed_apps:
+                installed_set = set(state.installed_apps)
+                for st in new_steps:
+                    if st.target_app and st.target_app not in installed_set:
+                        resolved_tb = resolve_target_app_bundle(
+                            agent.driver,
+                            str(st.target_app),
+                            state.installed_apps,
+                            allow_device_scan=False,
+                        )
+                        if resolved_tb:
+                            st.target_app = resolved_tb
+                        elif "." not in str(st.target_app):
+                            st.target_app = None
+            was_planned = plan.planned_by_llm
+            plan.replace_remaining(new_steps)
+            plan.planned_by_llm = True
+            state.expected_app_bundles.update(plan.expected_apps())
+            _record_plan_event(
+                agent,
+                state,
+                "plan_created" if not was_planned else "plan_updated",
+                step=step_num,
+                steps=plan.to_compact_list(),
+            )
+    if not plan.planned_by_llm:
+        return
+    if llm_dec.step_status == "done" and not step_done_handled:
+        cur = plan.current_step()
+        if cur is not None:
+            finished_id = cur.id
+            finished_intent = cur.intent
+            result_txt = llm_dec.step_result or llm_dec.reasoning
+            plan.advance_current(result_txt)
+            _record_plan_event(
+                agent,
+                state,
+                "plan_step_done",
+                step=step_num,
+                step_id=finished_id,
+                intent=finished_intent,
+                result=result_txt,
+            )
+        if action is not None and action.action == ActionType.DONE:
+            for rem in plan.steps:
+                if rem.status in {"in_progress", "pending"}:
+                    rem.status = "done"
+                    if not rem.result:
+                        rem.result = (llm_dec.step_result or llm_dec.reasoning or "Satisfied on Manager DONE")[:140]
+                    _record_plan_event(
+                        agent,
+                        state,
+                        "plan_step_done",
+                        step=step_num,
+                        step_id=rem.id,
+                        intent=rem.intent,
+                        result=rem.result,
+                    )
     plan.ground_input_steps(
         goal=plan.goal,
         memory_items=memory.snapshot(),
@@ -392,43 +473,63 @@ def _init_loop_state(
     total_llm_tokens = 0
 
     plan = PlanState(goal=goal, steps=[], planned_by_llm=False)
+    plan_events: list[dict[str, Any]] = []
+    dynamic_manager = False
+    needs_manager_init = False
+    has_custom_stage0_planner = (
+        agent.llm is not None
+        and callable(getattr(agent.llm, "plan", None))
+        and not isinstance(agent.llm, GenerativeLLMClient)
+    )
+    wants_dynamic_manager = (
+        isinstance(agent.llm, GenerativeLLMClient)
+        or bool(getattr(agent.llm, "use_dynamic_manager", False))
+    )
     if (
         agent.brain == "hybrid"
         and agent.llm is not None
-        and callable(getattr(agent.llm, "plan", None))
         and needs_llm_plan(goal, target_app_names)
     ):
-        try:
-            ranked_apps = rank_installed_apps_for_llm(installed_apps, goal, limit=40)
-            raw_steps, p_in, p_out, _ = agent.llm.plan(goal=goal, installed_apps=ranked_apps)
-            total_llm_tokens += p_in + p_out
-            if raw_steps:
-                installed_set = set(installed_apps)
-                if installed_set:
-                    for rs in raw_steps:
-                        tb = rs.get("target_app")
-                        if tb and tb not in installed_set:
-                            resolved_tb = resolve_target_app_bundle(
-                                agent.driver,
-                                str(tb),
-                                installed_apps,
-                                allow_device_scan=False,
-                            )
-                            if resolved_tb:
-                                rs["target_app"] = resolved_tb
-                            elif "." not in str(tb):
-                                rs["target_app"] = None
-                plan = PlanState.from_raw_plan(goal, raw_steps, planned_by_llm=True)
-                agent._emit("plan_created", steps=plan.to_compact_list())
-                expected_app_bundles.update(plan.expected_apps())
-        except Exception as exc:
-            agent._emit("plan_failed", error=str(exc))
-            warnings.warn(
-                f"LLM plan() failed ({exc}); falling back to reactive orchestration.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            plan = PlanState(goal=goal, steps=[], planned_by_llm=False)
+        if has_custom_stage0_planner and not wants_dynamic_manager:
+            try:
+                ranked_apps = rank_installed_apps_for_llm(installed_apps, goal, limit=40)
+                raw_steps, p_in, p_out, _ = agent.llm.plan(goal=goal, installed_apps=ranked_apps)
+                total_llm_tokens += p_in + p_out
+                if raw_steps:
+                    installed_set = set(installed_apps)
+                    if installed_set:
+                        for rs in raw_steps:
+                            tb = rs.get("target_app")
+                            if tb and tb not in installed_set:
+                                resolved_tb = resolve_target_app_bundle(
+                                    agent.driver,
+                                    str(tb),
+                                    installed_apps,
+                                    allow_device_scan=False,
+                                )
+                                if resolved_tb:
+                                    rs["target_app"] = resolved_tb
+                                elif "." not in str(tb):
+                                    rs["target_app"] = None
+                    plan = PlanState.from_raw_plan(goal, raw_steps, planned_by_llm=True)
+                    compact_steps = plan.to_compact_list()
+                    plan_events.append({"type": "plan_created", "steps": compact_steps})
+                    agent._emit("plan_created", steps=compact_steps)
+                    expected_app_bundles.update(plan.expected_apps())
+            except Exception as exc:
+                agent._emit("plan_failed", error=str(exc))
+                warnings.warn(
+                    f"LLM plan() failed ({exc}); falling back to reactive orchestration.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                plan = PlanState(goal=goal, steps=[], planned_by_llm=False)
+                dynamic_manager = True
+                needs_manager_init = True
+        elif wants_dynamic_manager:
+            # Mobilerun-aligned screen-first Manager: skip blind Stage 0 plan() and inspect Step 1 screen
+            dynamic_manager = True
+            needs_manager_init = True
 
     failed_init_bundles: set[str] = set()
     if start_bundle:
@@ -501,10 +602,13 @@ def _init_loop_state(
         expected_app_bundles=expected_app_bundles,
         plan=plan,
         desired_input_text=extract_input_text_from_goal(goal),
-        multi_phase_legacy=(not plan.planned_by_llm) and is_multi_phase_goal(goal),
+        multi_phase_legacy=(not plan.planned_by_llm) and (not dynamic_manager) and is_multi_phase_goal(goal),
         memory=memory,
         lease=SystemTwoLease(),
         nav_guard=NavigationGuard(launcher_bundles=agent.LAUNCHER_BUNDLES),
+        dynamic_manager=dynamic_manager,
+        needs_manager_init=needs_manager_init,
+        plan_events=plan_events,
         failed_bundles=failed_init_bundles,
         session_summary=session_summary,
         total_llm_tokens=total_llm_tokens,
@@ -523,8 +627,38 @@ def _observe_step_screen(
     return screen, shot_path, obs_ms
 
 
-def _update_step_streaks_and_dead_ends(state: LoopState, screen: NormalizedScreen) -> set[int]:
-    """Update scroll/unchanged streaks and backtrack dead-end blacklists from the prior step."""
+def _update_step_streaks_and_dead_ends(
+    state: LoopState,
+    screen: NormalizedScreen,
+    *,
+    agent: HarmonyMobileJevAgent | None = None,
+) -> set[int]:
+    """Update scroll/unchanged streaks, anchor outcomes, and dead-end blacklists."""
+    if state.pending_anchor_tap is not None:
+        prev_scr, prev_intent, tapped_el, prev_src = state.pending_anchor_tap
+        state.pending_anchor_tap = None
+        same_bundle = screen.foreground_bundle == prev_scr.foreground_bundle
+        prev_sig = compute_page_signature(prev_scr)
+        cur_sig = compute_page_signature(screen)
+        minor_el_delta = abs(len(screen.elements) - len(prev_scr.elements)) < 6
+        no_structural_transition = bool(
+            same_bundle and cur_sig == prev_sig and minor_el_delta
+        )
+        if no_structural_transition:
+            if prev_src == "anchor":
+                state.anchor_blocked_sigs.add((prev_sig, tapped_el.index))
+                state.ineffective_by_fp.setdefault(prev_scr.fingerprint, set()).add(tapped_el.index)
+                state.ineffective_by_fp.setdefault(screen.fingerprint, set()).add(tapped_el.index)
+                if agent is not None:
+                    agent.anchor_memory.record_outcome(
+                        screen=prev_scr,
+                        intent=prev_intent,
+                        element=tapped_el,
+                        succeeded=False,
+                    )
+        else:
+            state.commit_anchor_candidate = (prev_scr, prev_intent, tapped_el, prev_src)
+
     if state.steps:
         prev_step = state.steps[-1]
         if prev_step.action.action in {
@@ -551,7 +685,38 @@ def _update_step_streaks_and_dead_ends(state: LoopState, screen: NormalizedScree
                 )
         else:
             state.unchanged_streak = 0
-            if (
+            drifted_after_tap = bool(
+                prev_step.action.action == ActionType.TAP
+                and prev_step.action.target_index is not None
+                and state.expected_app_bundles
+                and prev_step.foreground_bundle in state.expected_app_bundles
+                and (
+                    agent.router.is_unexpected_app_drift(
+                        screen,
+                        expected_app_bundles=state.expected_app_bundles,
+                        confirmed_non_drift_bundles=state.confirmed_non_drift_bundles,
+                        launcher_bundles=agent.LAUNCHER_BUNDLES,
+                    )
+                    if agent is not None
+                    else screen.foreground_bundle not in state.expected_app_bundles
+                )
+            )
+            if drifted_after_tap:
+                assert prev_step.action.target_index is not None
+                state.dead_end_taps_by_fp.setdefault(prev_step.screen_fingerprint, set()).add(
+                    prev_step.action.target_index
+                )
+                if state.last_tapped_key and state.last_tapped_key not in {"(unnamed)", "(icon)"}:
+                    state.dead_end_keys_by_bundle.setdefault(
+                        prev_step.foreground_bundle, set()
+                    ).add(state.last_tapped_key)
+                if state.last_tapped_coords is not None:
+                    dcx, dcy = state.last_tapped_coords
+                    state.drift_coords_by_bundle.setdefault(
+                        prev_step.foreground_bundle, []
+                    ).append((dcx, dcy, len(state.steps) + 8))
+                state.pending_nav_edge = None
+            elif (
                 prev_step.action.action == ActionType.TAP
                 and prev_step.action.target_index is not None
             ):
@@ -560,14 +725,26 @@ def _update_step_streaks_and_dead_ends(state: LoopState, screen: NormalizedScree
                     prev_step.action.target_index,
                     prev_step.foreground_bundle,
                     state.last_tapped_key,
+                    state.last_tapped_coords,
                 )
-            elif prev_step.action.action == ActionType.BACK and state.pending_nav_edge is not None:
-                orig_fp, orig_idx, orig_bundle, orig_key = state.pending_nav_edge
-                if screen.foreground_bundle == orig_bundle:
+            elif (
+                prev_step.action.action in {ActionType.BACK, ActionType.OPEN_APP}
+                and state.pending_nav_edge is not None
+            ):
+                orig_fp, orig_idx, orig_bundle, orig_key, orig_coords = state.pending_nav_edge
+                returned_from_drift = (
+                    prev_step.action.action == ActionType.BACK
+                    or prev_step.foreground_bundle != orig_bundle
+                )
+                if screen.foreground_bundle == orig_bundle and returned_from_drift:
                     state.dead_end_taps_by_fp.setdefault(orig_fp, set()).add(orig_idx)
                     state.dead_end_taps_by_fp.setdefault(screen.fingerprint, set()).add(orig_idx)
-                    if orig_key:
+                    if orig_key and orig_key not in {"(unnamed)", "(icon)"}:
                         state.dead_end_keys_by_bundle.setdefault(orig_bundle, set()).add(orig_key)
+                    if prev_step.foreground_bundle != orig_bundle and orig_coords is not None:
+                        state.drift_coords_by_bundle.setdefault(orig_bundle, []).append(
+                            (orig_coords[0], orig_coords[1], len(state.steps) + 8)
+                        )
                 state.pending_nav_edge = None
             elif prev_step.action.action != ActionType.WAIT:
                 state.pending_nav_edge = None
@@ -578,6 +755,18 @@ def _update_step_streaks_and_dead_ends(state: LoopState, screen: NormalizedScree
         for el in screen.elements:
             ekey = (el.element_id or el.text or el.description or "").strip()
             if ekey and ekey in bundle_dead_keys:
+                cur_dead_ends.add(el.index)
+    active_drift_coords = [
+        (cx, cy, exp)
+        for cx, cy, exp in state.drift_coords_by_bundle.get(screen.foreground_bundle, [])
+        if len(state.steps) < exp
+    ]
+    if screen.foreground_bundle in state.drift_coords_by_bundle:
+        state.drift_coords_by_bundle[screen.foreground_bundle] = active_drift_coords
+    if active_drift_coords:
+        for el in screen.elements:
+            ex, ey = el.bounds.center
+            if any(abs(ex - cx) <= 35 and abs(ey - cy) <= 35 for cx, cy, _ in active_drift_coords):
                 cur_dead_ends.add(el.index)
     return cur_dead_ends
 
@@ -668,8 +857,11 @@ def _apply_llm_post_step(
     ):
         agent.context_manager.learn_from_step(screen.foreground_bundle, llm_dec.step_result)
     state.subgoal_steps = 0
+    state.needs_manager_init = False
+    state.needs_manager_reassess = False
     _apply_llm_plan_updates(
         agent=agent,
+        state=state,
         step_num=step_num,
         plan=state.plan,
         memory=state.memory,
@@ -677,6 +869,25 @@ def _apply_llm_post_step(
         action=action,
         screen=screen,
     )
+    dec_bindings = getattr(llm_dec, "text_bindings", None)
+    if dec_bindings:
+        _record_plan_event(
+            agent, state, "text_bindings", step=step_num, bindings=dict(dec_bindings)
+        )
+    if (
+        action.action == ActionType.TAP
+        and action.target_index is None
+        and action.tap_xy is not None
+    ):
+        _record_plan_event(
+            agent,
+            state,
+            "coord_hint",
+            step=step_num,
+            bundle=screen.foreground_bundle,
+            label=(llm_dec.reasoning or "tap_xy")[:20],
+            xy=list(action.tap_xy),
+        )
     if (
         step_budget_exceeded
         and llm_dec.handoff == "jev"
@@ -684,13 +895,33 @@ def _apply_llm_post_step(
         and cur_plan_step.status == "in_progress"
     ):
         cur_plan_step.grant_budget_extension(extra=3)
+    exec_budget = max(
+        1,
+        min(
+            int(getattr(llm_dec, "executor_steps", None) or (2 if state.plan.planned_by_llm else 3)),
+            6,
+        ),
+    )
     if not state.plan.planned_by_llm:
         if llm_dec.subgoal and not _is_redundant_back_subgoal(action, screen, llm_dec.subgoal):
             state.active_subgoal = llm_dec.subgoal
-            agent._emit("subgoal", step=step_num, subgoal=state.active_subgoal)
+            state.nav_done_when = getattr(llm_dec, "done_when", "")
+            state.nav_subgoal_ttl = exec_budget
+            _record_plan_event(
+                agent,
+                state,
+                "subgoal",
+                step=step_num,
+                subgoal=state.active_subgoal,
+                done_when=state.nav_done_when,
+                budget=exec_budget,
+            )
         elif action.action == ActionType.OPEN_APP or _is_redundant_back_subgoal(action, screen, llm_dec.subgoal):
             state.active_subgoal = ""
+            state.nav_done_when = ""
+            state.nav_subgoal_ttl = 0
     if action.action == ActionType.DONE:
+        eff_handoff = "jev"
         state.lease.on_llm_decision("jev")
     else:
         if not is_lease_step:
@@ -714,6 +945,8 @@ def _apply_llm_post_step(
         ActionType.TAP,
         ActionType.BACK,
         ActionType.OPEN_APP,
+        ActionType.TYPE_TEXT,
+        ActionType.PRESS_ENTER,
     }
     scroll_delegatable_acts = {
         ActionType.SCROLL_UP,
@@ -741,7 +974,15 @@ def _apply_llm_post_step(
     if can_delegate_to_jev and cur_plan_step is not None:
         state.plan_step_jev_delegated_id = cur_plan_step.id
         state.plan_step_jev_turns = 0
-        state.plan_step_jev_max_turns = 2 if action.action in scroll_delegatable_acts else 1
+        explicit_turns = getattr(llm_dec, "executor_steps", None)
+        if explicit_turns is not None:
+            state.plan_step_jev_max_turns = max(1, min(int(explicit_turns), 4))
+        elif action.action in scroll_delegatable_acts:
+            state.plan_step_jev_max_turns = 2
+        elif has_explicit_subgoal:
+            state.plan_step_jev_max_turns = 3
+        else:
+            state.plan_step_jev_max_turns = 1
         subgoal = llm_dec.subgoal if has_explicit_subgoal else ""
         if not subgoal:
             if action.action == ActionType.SCROLL_UP:
@@ -760,21 +1001,42 @@ def _apply_llm_post_step(
         state.plan_step_jev_done_when = ""
 
     active_after_update = state.plan.current_step() if state.plan.planned_by_llm else None
+    subgoal_candidate = (
+        llm_dec.subgoal
+        if (llm_dec.subgoal and not _is_redundant_back_subgoal(action, screen, llm_dec.subgoal))
+        else (
+            active_after_update.intent
+            if (
+                state.dynamic_manager
+                and eff_handoff == "jev"
+                and active_after_update is not None
+                and active_after_update.kind in {StepKind.NAVIGATE, StepKind.INPUT}
+            )
+            else ""
+        )
+    )
     if (
         state.plan.planned_by_llm
         and active_after_update is not None
         and active_after_update.status == "in_progress"
         and active_after_update.kind in {StepKind.NAVIGATE, StepKind.INPUT}
         and action.action != ActionType.DONE
-        and llm_dec.subgoal
-        and not _is_redundant_back_subgoal(action, screen, llm_dec.subgoal)
+        and subgoal_candidate
     ):
         state.nav_subgoal_step_id = active_after_update.id
-        state.nav_subgoal_text = llm_dec.subgoal
+        state.nav_subgoal_text = subgoal_candidate
         state.nav_done_when = getattr(llm_dec, "done_when", "") or active_after_update.done_when
-        state.nav_subgoal_ttl = 2
+        state.nav_subgoal_ttl = exec_budget
         if eff_handoff == "jev":
-            agent._emit("subgoal", step=step_num, subgoal=state.nav_subgoal_text)
+            _record_plan_event(
+                agent,
+                state,
+                "subgoal",
+                step=step_num,
+                subgoal=state.nav_subgoal_text,
+                done_when=state.nav_done_when,
+                budget=exec_budget,
+            )
     elif state.plan.planned_by_llm:
         _clear_nav_subgoal(state)
     return (
@@ -804,6 +1066,8 @@ def _run_direct_llm_step(
         lease=state.lease,
         active_subgoal=state.active_subgoal,
         subgoal_steps=state.subgoal_steps,
+        needs_manager_init=state.needs_manager_init,
+        needs_manager_reassess=state.needs_manager_reassess,
     )
     need_vis = agent.allow_ondemand_screenshots and (
         screen.needs_visual_fallback or state.unchanged_streak >= 2
@@ -838,6 +1102,212 @@ def _run_direct_llm_step(
         is_lease_step=is_lease_step,
     )
     return action, in_tok, out_tok, dec_ms, srv_ms
+
+
+_GENERIC_DONE_CUE_TERMS = frozenset({
+    "出现", "显示", "进入", "完成", "可见", "页面", "界面", "打开", "看到", "到达",
+    "loaded", "visible", "page", "screen", "done", "open",
+})
+
+
+def _screen_matches_completion_cues(
+    screen: NormalizedScreen,
+    *,
+    done_when: str,
+    goal_subject: str,
+    goal: str,
+) -> bool:
+    """Return True when visible non-search-bar elements contain explicit completion evidence."""
+    body_parts: list[str] = []
+    for el in screen.elements:
+        if el.editable or is_top_search_candidate(el, screen):
+            continue
+        txt = f"{el.text} {el.description}".strip()
+        if txt:
+            body_parts.append(txt.lower())
+    if not body_parts:
+        return False
+    blob = " ".join(body_parts)
+    if done_when:
+        cue_terms = sorted(
+            (
+                t for t in extract_goal_terms(done_when)
+                if len(t) >= 2 and t.lower() not in _GENERIC_DONE_CUE_TERMS
+            ),
+            key=lambda t: (-len(t), t),
+        )
+        if cue_terms:
+            return all(t.lower() in blob for t in cue_terms[:4])
+    subj = (goal_subject or "").strip().lower()
+    if subj and len(subj) >= 2 and subj in blob:
+        if any(k in goal.lower() for k in ("价格", "最低", "多少", "price", "cost")):
+            if any(sym in blob for sym in ("¥", "￥", "元", "$")):
+                return True
+    return False
+
+
+def _find_unique_top_search_focus_action(
+    *,
+    state: LoopState,
+    screen: NormalizedScreen,
+    cur_plan_step: PlanStep | None,
+    on_launcher: bool,
+    excluded_idxs: set[int],
+    editable_els: list[Any],
+    already_typed: bool,
+) -> AgentAction | None:
+    """Return a deterministic TAP on a unique top search bar when INPUT/search-WRITE needs focus."""
+    if cur_plan_step is None or on_launcher or editable_els or already_typed:
+        return None
+    if (
+        state.expected_app_bundles
+        and screen.foreground_bundle not in state.expected_app_bundles
+    ):
+        return None
+    is_search_write = bool(
+        cur_plan_step.kind == StepKind.WRITE
+        and not _screen_ready_for_write(screen)
+        and cur_plan_step.id not in state.typed_in_step_ids
+        and any(kw in cur_plan_step.intent.lower() for kw in ("搜索", "检索", "查找", "search"))
+    )
+    if cur_plan_step.kind != StepKind.INPUT and not is_search_write:
+        return None
+    top_search_cands = [
+        el
+        for el in screen.elements
+        if el.clickable
+        and not el.editable
+        and el.index not in excluded_idxs
+        and is_top_search_candidate(el, screen)
+    ]
+    if len(top_search_cands) != 1:
+        return None
+    cand = top_search_cands[0]
+    cand_key = (cand.element_id or cand.text or cand.description or "").strip()
+    already_activated = any(
+        st.action.source == "planner"
+        and st.action.action == ActionType.TAP
+        and st.foreground_bundle == screen.foreground_bundle
+        and (
+            st.action.target_index == cand.index
+            or (
+                cand_key
+                and i < len(state.step_target_keys)
+                and state.step_target_keys[i] == cand_key
+            )
+        )
+        for i, st in enumerate(state.steps[-6:], start=max(0, len(state.steps) - 6))
+    )
+    if already_activated:
+        return None
+    return AgentAction(
+        action=ActionType.TAP,
+        target_index=cand.index,
+        confidence=1.0,
+        source="planner",
+        note=f"Deterministic INPUT focus on unique top search bar [{cand.index}]",
+    )
+
+
+def _fast_exit_no_vision_blind_screen(
+    *,
+    agent: HarmonyMobileJevAgent,
+    state: LoopState,
+    screen: NormalizedScreen,
+    on_launcher: bool,
+    has_coord_hints: bool,
+) -> AgentAction | None:
+    """Wait once on a loading 0-element screen, then exit persistent blind screens via BACK in --no-vision."""
+    if (
+        agent.allow_ondemand_screenshots
+        or on_launcher
+        or has_coord_hints
+        or not screen.needs_visual_fallback
+        or any(e.clickable or e.editable for e in screen.elements)
+        or not state.steps
+    ):
+        return None
+    prev = state.steps[-1]
+    if (
+        prev.element_count > 0
+        and prev.action.action in {ActionType.TAP, ActionType.OPEN_APP}
+    ):
+        agent._active_goal_wait_sec = 0.4
+        return AgentAction(
+            action=ActionType.WAIT,
+            confidence=1.0,
+            source="planner",
+            note="No-vision 0-element page loading; waiting once",
+        )
+    if (
+        prev.element_count == 0
+        and prev.screen_fingerprint == screen.fingerprint
+        and prev.action.action != ActionType.BACK
+    ):
+        back_act = AgentAction(
+            action=ActionType.BACK,
+            confidence=1.0,
+            source="planner",
+            note="No-vision persistent 0-element blind spot; exiting via BACK",
+        )
+        if not state.nav_guard.would_exit_expected_app(
+            back_act, screen, expected_app_bundles=state.expected_app_bundles
+        ):
+            return back_act
+    return None
+
+
+def _try_anchor_shortcut(
+    *,
+    agent: HarmonyMobileJevAgent,
+    state: LoopState,
+    screen: NormalizedScreen,
+    cur_plan_step: PlanStep | None,
+    cur_dead_ends: set[int],
+    step_num: int,
+) -> AgentAction | None:
+    """Execute a verified multi-run AnchorMemory shortcut without LLM or Jev latency."""
+    on_launcher = screen.foreground_bundle in agent.LAUNCHER_BUNDLES
+    if (
+        on_launcher
+        or agent.brain not in {"hybrid", "jev", "ocr_hybrid"}
+        or state.lease.is_active()
+        or state.needs_manager_reassess
+        or state.plan_step_jev_delegated_id is not None
+    ):
+        return None
+    if state.needs_manager_init and step_num > 1:
+        return None
+    if cur_plan_step is not None and cur_plan_step.kind != StepKind.NAVIGATE:
+        return None
+    if state.steps and state.steps[-1].action.source == "anchor" and state.steps[-1].foreground_bundle == screen.foreground_bundle:
+        return None
+
+    intent_query = (
+        state.nav_subgoal_text
+        if (cur_plan_step is not None and state.nav_subgoal_step_id == cur_plan_step.id and state.nav_subgoal_ttl > 0 and state.nav_subgoal_text)
+        else (cur_plan_step.intent if cur_plan_step is not None else (state.active_subgoal or state.goal))
+    )
+    excl = state.ineffective_by_fp.get(screen.fingerprint, set()) | cur_dead_ends
+    cur_sig = compute_page_signature(screen)
+    matches = agent.anchor_memory.match_screen(
+        screen,
+        intent=intent_query,
+        excluded_indices=excl,
+    )
+    for m in matches:
+        if not m.direct_shortcut or m.element.editable:
+            continue
+        if (cur_sig, m.element.index) in state.anchor_blocked_sigs:
+            continue
+        return AgentAction(
+            action=ActionType.TAP,
+            target_index=m.element.index,
+            confidence=1.0,
+            source="anchor",
+            note=f"AnchorMemory shortcut ({m.entry.success_count}x): {m.entry.text_hint or m.entry.element_id}",
+        )
+    return None
 
 
 def _run_jev_path(
@@ -975,46 +1445,32 @@ def _run_jev_path(
         and cur_plan_step is not None
         and any(kw in cur_plan_step.intent.lower() for kw in ("搜索", "检索", "查找", "search"))
     )
+    in_unexpected_app_drift = agent.router.is_unexpected_app_drift(
+        screen,
+        expected_app_bundles=state.expected_app_bundles,
+        confirmed_non_drift_bundles=state.confirmed_non_drift_bundles,
+        launcher_bundles=agent.LAUNCHER_BUNDLES,
+    )
 
-    if (
-        cur_plan_step is not None
-        and (cur_plan_step.kind == StepKind.INPUT or is_search_write_intent)
-        and not on_launcher
-        and not editable_els
-        and not already_typed
-    ):
-        top_search_cands = [
-            el
-            for el in screen.elements
-            if el.clickable
-            and not el.editable
-            and el.index not in excluded_idxs
-            and is_top_search_candidate(el, screen)
-        ]
-        if len(top_search_cands) == 1:
-            cand = top_search_cands[0]
-            already_activated = bool(
-                state.steps
-                and state.steps[-1].action.source == "planner"
-                and state.steps[-1].action.action == ActionType.TAP
-                and state.steps[-1].action.target_index == cand.index
-                and state.steps[-1].foreground_bundle == screen.foreground_bundle
-            )
-            if not already_activated:
-                return (
-                    AgentAction(
-                        action=ActionType.TAP,
-                        target_index=cand.index,
-                        confidence=1.0,
-                        source="planner",
-                        note=f"Deterministic INPUT focus on unique top search bar [{cand.index}]",
-                    ),
-                    0,
-                    0,
-                    0,
-                    0.0,
-                    None,
-                )
+    det_focus_action = (
+        None
+        if (
+            in_unexpected_app_drift
+            and agent.brain in {"hybrid", "ocr_hybrid"}
+            and agent.llm is not None
+        )
+        else _find_unique_top_search_focus_action(
+            state=state,
+            screen=screen,
+            cur_plan_step=cur_plan_step,
+            on_launcher=on_launcher,
+            excluded_idxs=excluded_idxs,
+            editable_els=editable_els,
+            already_typed=already_typed,
+        )
+    )
+    if det_focus_action is not None:
+        return det_focus_action, 0, 0, 0, 0.0, None
 
     plan_subject = (
         step_input_text
@@ -1065,7 +1521,22 @@ def _run_jev_path(
         )
     )
 
-    target_budget = 18 if warning else 16
+    anchor_matches = agent.anchor_memory.match_screen(
+        screen,
+        intent=effective_goal,
+        excluded_indices=excluded_idxs,
+    )
+    anchor_idxs = {m.element.index for m in anchor_matches}
+    target_budget = select_focused_max_items(
+        screen,
+        criteria_goal,
+        base_max=18 if warning else 16,
+        anchor_indices=anchor_idxs,
+        excluded_indices=excluded_idxs,
+        need_input=need_input,
+        boost_search_ui=need_search_bar or is_search_write_intent,
+        warning=bool(warning),
+    )
     interactive_criteria = build_interactive_criteria(
         screen,
         max_items=target_budget,
@@ -1076,6 +1547,7 @@ def _run_jev_path(
         submit_pending=submit_pending,
         compact=True,
         query_subject=plan_subject,
+        anchor_indices=anchor_idxs,
     )
     coord_choice_map: dict[str, tuple[str, int, int]] = {}
     coord_hints = state.memory.get_coord_hints(screen.foreground_bundle)
@@ -1092,8 +1564,15 @@ def _run_jev_path(
         not on_launcher
         and (not state.expected_app_bundles or screen.foreground_bundle in state.expected_app_bundles)
     )
+    tap_desc = "Tap"
+    if submit_pending:
+        tap_desc = "Tap search/submit"
+    elif pre_write_nav:
+        tap_desc = "Tap search/input bar"
+    elif anchor_idxs:
+        tap_desc = "Tap target/anchor"
     action_criteria: dict[str, str] = {
-        ActionType.TAP.value: "Tap",
+        ActionType.TAP.value: tap_desc,
         ActionType.SCROLL_DOWN.value: "Scroll down",
     }
     if not (in_loop_step and state.unchanged_streak == 0):
@@ -1105,21 +1584,53 @@ def _run_jev_path(
         and cur_plan_step is not None
         and any(s.id > cur_plan_step.id and s.status == "pending" for s in state.plan.steps)
     )
+    done_cue_matched = bool(
+        not on_launcher
+        and not need_input
+        and not pre_write_nav
+        and not in_loop_step
+        and _screen_matches_completion_cues(
+            screen,
+            done_when=step_done_when,
+            goal_subject=plan_subject,
+            goal=effective_goal,
+        )
+    )
     allow_delegated_return = bool(is_delegated_jev)
+    is_dynamic_subgoal = bool(
+        state.dynamic_manager and not state.plan.planned_by_llm and state.active_subgoal
+    )
+    is_empty_transition_screen = (
+        len(screen.elements) <= 2
+        and not any(e.clickable or e.editable for e in screen.elements)
+    )
+    has_real_jev_progress = any(
+        s.action.source == "jev" and s.action.action != ActionType.WAIT
+        for s in state.steps[-max(1, state.subgoal_steps) :]
+    )
+    allow_dynamic_done = bool(
+        is_dynamic_subgoal
+        and (
+            done_cue_matched
+            or (state.subgoal_steps >= 2 and has_real_jev_progress and not is_empty_transition_screen)
+        )
+    )
     allow_subgoal_done = bool(
         has_later_plan_steps
         and cur_plan_step is not None
         and cur_plan_step.kind == StepKind.NAVIGATE
-        and cur_plan_step.attempts >= 2
+        and (cur_plan_step.attempts >= 2 or done_cue_matched)
     )
     if (
         not (step_num == 1 and on_launcher)
         and not (state.multi_phase_legacy and state.active_subgoal)
+        and not (is_empty_transition_screen and not done_cue_matched)
+        and not (is_dynamic_subgoal and not allow_dynamic_done)
         and not in_loop_step
         and not pre_write_nav
         and (not has_later_plan_steps or allow_subgoal_done or allow_delegated_return)
     ):
-        if allow_delegated_return:
+        if allow_delegated_return or is_dynamic_subgoal:
             action_criteria[ActionType.DONE.value] = (
                 f"Arrived ({step_done_when[:22]}); ask LLM"
                 if step_done_when
@@ -1131,6 +1642,8 @@ def _run_jev_path(
                 if step_done_when
                 else "Subgoal done; arrived"
             )
+        elif done_cue_matched:
+            action_criteria[ActionType.DONE.value] = "Done (goal cues visible on screen)"
         elif step_done_when:
             action_criteria[ActionType.DONE.value] = f"Done ({step_done_when[:24]})"
         else:
@@ -1141,7 +1654,27 @@ def _run_jev_path(
             and state.nav_guard.is_at_app_root(screen)
         )
         if not at_expected_root and not (in_loop_step and state.unchanged_streak == 0):
-            action_criteria[ActionType.BACK.value] = "Back"
+            looks_like_overlay = bool(
+                not need_input
+                and (
+                    screen.ime_window_visible
+                    or screen.overlay_window_visible
+                    or (
+                        len(screen.elements) <= 22
+                        and any(
+                            kw in (el.text or el.description or "")
+                            for el in screen.elements
+                            for kw in ("粘贴", "历史", "建议", "猜你想搜", "清空", "取消")
+                        )
+                    )
+                )
+            )
+            if screen.ime_window_visible and not need_input:
+                action_criteria[ActionType.BACK.value] = "Back (close keyboard/IME)"
+            elif looks_like_overlay:
+                action_criteria[ActionType.BACK.value] = "Back (close popup/keyboard)"
+            else:
+                action_criteria[ActionType.BACK.value] = "Back"
         if (not in_expected_app or state.unchanged_streak >= 1) and not in_loop_step:
             action_criteria[ActionType.HOME.value] = "Home"
         if step_wait_sec is not None:
@@ -1200,7 +1733,19 @@ def _run_jev_path(
         "action": make_choice(f"Goal: {action_goal_prompt}{repeat_hint}", action_criteria),
     }
     if len(interactive_criteria) >= 2:
-        questions["target"] = make_choice(f"Pick element index{repeat_hint}", interactive_criteria)
+        cue_terms = sorted(extract_goal_terms(criteria_goal), key=len, reverse=True)[:2]
+        cue_tag = f" (cue: {'/'.join(cue_terms)})" if cue_terms and "/".join(cue_terms) != action_goal_prompt else ""
+        mode_tag = ""
+        if anchor_idxs:
+            mode_tag = " [prefer anchor]"
+        elif submit_pending:
+            mode_tag = " [submit]"
+        elif need_input or need_search_bar or is_search_write_intent:
+            mode_tag = " [input/search]"
+        questions["target"] = make_choice(
+            f"Pick target element{mode_tag}{cue_tag}{repeat_hint}",
+            interactive_criteria,
+        )
     if len(app_criteria) >= 2:
         questions["app"] = make_choice("Pick app bundle", app_criteria)
     prio_indices = {int(k) for k in interactive_criteria if k.isdigit()}
@@ -1228,6 +1773,9 @@ def _run_jev_path(
     mem_for_jev = state.memory.summary_for_jev()
     if mem_for_jev:
         state_payload["working_memory"] = mem_for_jev
+    if done_cue_matched and ActionType.DONE.value in action_criteria:
+        cue_txt = step_done_when or plan_subject or "target"
+        state_payload["completion_cue"] = f"Visible on screen: {cue_txt[:24]}; choose DONE if satisfied"
     if warning:
         state_payload["last_action_warning"] = warning
 
@@ -1238,7 +1786,10 @@ def _run_jev_path(
     server_decide_ms: float | None = None
     chosen_act = ActionType.WAIT
     conf = 0.0
+    act_conf = 0.0
     prob_margin: float | None = None
+    target_conf: float | None = None
+    target_margin: float | None = None
     target_idx: int | None = None
     tap_xy: tuple[int, int] | None = None
     bundle_name: str | None = None
@@ -1271,6 +1822,16 @@ def _run_jev_path(
         ):
             oscillating_loop = True
 
+    blind_retreat = _fast_exit_no_vision_blind_screen(
+        agent=agent,
+        state=state,
+        screen=screen,
+        on_launcher=on_launcher,
+        has_coord_hints=bool(coord_choice_map),
+    )
+    if blind_retreat is not None:
+        return blind_retreat, 0, 0, 0, 0.0, None
+
     pre_escalate_reasons: list[str] = []
     if agent.brain in {"hybrid", "ocr_hybrid"} and agent.llm is not None:
         if (
@@ -1290,6 +1851,15 @@ def _run_jev_path(
             pre_escalate_reasons.append("need_text_input")
         if step_budget_exceeded:
             pre_escalate_reasons.append("step_budget_exceeded")
+        if in_unexpected_app_drift:
+            expected_label = (
+                next(iter(state.expected_app_bundles))
+                if len(state.expected_app_bundles) == 1
+                else "|".join(sorted(state.expected_app_bundles))
+            )
+            pre_escalate_reasons.append(
+                f"app_drift({screen.foreground_bundle}!={expected_label})"
+            )
         if (
             has_nav_subgoal
             and state.unchanged_streak >= 1
@@ -1353,19 +1923,22 @@ def _run_jev_path(
                 if act_res and act_res.choice in ActionType._value2member_map_
                 else ActionType.WAIT
             )
-            conf = act_res.confidence if act_res else 0.0
+            act_conf = act_res.confidence if act_res else 0.0
+            conf = act_conf
             prob_margin = _compute_top2_margin(act_res.probabilities if act_res else None)
 
             if chosen_act in {ActionType.TAP, ActionType.TYPE_TEXT}:
                 if "target" in jev_resp.choices:
                     t_res = jev_resp.choices["target"]
+                    target_conf = t_res.confidence
+                    target_margin = _compute_top2_margin(t_res.probabilities)
                     if t_res.choice.isdigit():
                         target_idx = int(t_res.choice)
-                        conf = min(conf, t_res.confidence)
+                        conf = min(act_conf, t_res.confidence)
                     elif t_res.choice in coord_choice_map and chosen_act == ActionType.TAP:
                         _, cx, cy = coord_choice_map[t_res.choice]
                         tap_xy = (cx, cy)
-                        conf = min(conf, t_res.confidence)
+                        conf = min(act_conf, t_res.confidence)
                 elif len(interactive_criteria) == 1:
                     only_key = next(iter(interactive_criteria))
                     if only_key.isdigit():
@@ -1409,7 +1982,7 @@ def _run_jev_path(
             mode="goal",
             screen=screen,
             chosen_act=chosen_act,
-            conf=conf,
+            conf=act_conf if target_conf is not None else conf,
             hybrid_conf_threshold=agent.hybrid_conf_threshold,
             unchanged_streak=state.unchanged_streak,
             scroll_streak=state.scroll_streak,
@@ -1433,6 +2006,10 @@ def _run_jev_path(
             ),
             step_budget_exceeded=step_budget_exceeded,
             prob_margin=prob_margin,
+            target_conf=target_conf,
+            target_margin=target_margin,
+            target_count=len(interactive_criteria),
+            target_is_anchor=(target_idx in anchor_idxs if target_idx is not None else False),
         )
         escalate_reasons = list(esc.reasons)
         if coord_choice_map or (
@@ -1491,6 +2068,29 @@ def _run_jev_path(
         )
         pre_escalated = True
 
+    # Dynamic subgoal without PlanState: Jev DONE signals subgoal arrival -> return to Manager
+    if (
+        not escalate_reasons
+        and chosen_act == ActionType.DONE
+        and state.dynamic_manager
+        and not state.plan.planned_by_llm
+        and agent.llm is not None
+    ):
+        arrived_subgoal = state.active_subgoal
+        state.active_subgoal = ""
+        state.nav_done_when = ""
+        state.nav_subgoal_ttl = 0
+        state.subgoal_steps = 0
+        agent._emit(
+            "manager_plan",
+            step=step_num,
+            reason=f"Jev 反馈子目标已到达（{arrived_subgoal[:24]}），交回 Manager 检查下一步",
+        )
+        escalate_reasons.append(
+            f"subgoal_arrived({arrived_subgoal[:40]}; inspect updated screen, update memory, and issue next subgoal or DONE)"
+        )
+        pre_escalated = True
+
     is_complex_plan = bool(
         (
             state.plan.planned_by_llm
@@ -1500,6 +2100,7 @@ def _run_jev_path(
             )
         )
         or state.multi_phase_legacy
+        or state.dynamic_manager
     )
     if (
         not escalate_reasons
@@ -1572,13 +2173,41 @@ def _run_jev_path(
             )
             pre_escalated = True
         else:
-            agent._active_goal_wait_sec = 0.0
-            subgoal_advanced_action = AgentAction(
-                action=ActionType.WAIT,
-                confidence=conf,
-                source="jev",
-                note="Subgoal arrived; advancing to next plan step",
+            adv_input_text = (
+                (
+                    cur_plan_step.input_text
+                    or (
+                        state.memory.resolve_text_binding(cur_plan_step.intent)
+                        if cur_plan_step.kind in {StepKind.INPUT, StepKind.WRITE}
+                        else None
+                    )
+                )
+                if cur_plan_step is not None
+                else None
             )
+            adv_already_typed = bool(
+                adv_input_text
+                and any(adv_input_text in (el.text or "") for el in screen.elements if el.editable)
+            )
+            next_focus = _find_unique_top_search_focus_action(
+                state=state,
+                screen=screen,
+                cur_plan_step=cur_plan_step,
+                on_launcher=on_launcher,
+                excluded_idxs=excluded_idxs,
+                editable_els=editable_els,
+                already_typed=adv_already_typed,
+            )
+            if next_focus is not None:
+                subgoal_advanced_action = next_focus
+            else:
+                agent._active_goal_wait_sec = 0.0
+                subgoal_advanced_action = AgentAction(
+                    action=ActionType.WAIT,
+                    confidence=conf,
+                    source="jev",
+                    note="Subgoal arrived; advancing to next plan step",
+                )
 
     if subgoal_advanced_action is not None:
         state.lease.on_jev_step()
@@ -1628,7 +2257,9 @@ def _run_jev_path(
                     and cur_plan_step.kind in {StepKind.EXTRACT, StepKind.WRITE}
                 )
                 esc_role = (
-                    "manager" if (step_budget_exceeded or is_cognitive_step) else "executor"
+                    "manager"
+                    if (step_budget_exceeded or is_cognitive_step or state.dynamic_manager)
+                    else "executor"
                 )
                 action, llm_dec = agent._decide_with_llm(
                     mode="goal",
@@ -1787,6 +2418,13 @@ def _advance_post_execution_plan(
         or state.nav_subgoal_ttl <= 0
     ):
         _clear_nav_subgoal(state)
+        if (
+            state.dynamic_manager
+            and action.action != ActionType.DONE
+            and next_step is not None
+            and next_step.kind != StepKind.LOOP
+        ):
+            state.needs_manager_reassess = True
     return action.action == ActionType.DONE
 
 
@@ -1819,7 +2457,7 @@ def run_goal_loop(
         state.visited_fps.add(screen.fingerprint)
         state.nav_guard.observe(screen)
 
-        cur_dead_ends = _update_step_streaks_and_dead_ends(state, screen)
+        cur_dead_ends = _update_step_streaks_and_dead_ends(state, screen, agent=agent)
         agent._emit("step_start", step=step_num, max_steps=agent.max_steps, screen=screen)
         if screen.sanitizer_alerts:
             agent._emit("sanitizer_alert", step=step_num, alerts=screen.sanitizer_alerts)
@@ -1860,6 +2498,20 @@ def run_goal_loop(
                 intent=cur_plan_step.intent,
                 result=cur_plan_step.result,
             )
+        # Path A2: Verified AnchorMemory Entry Shortcut (0 LLM, 0 Jev)
+        elif (
+            anchor_act := _try_anchor_shortcut(
+                agent=agent,
+                state=state,
+                screen=screen,
+                cur_plan_step=cur_plan_step,
+                cur_dead_ends=cur_dead_ends,
+                step_num=step_num,
+            )
+        ) is not None:
+            action = anchor_act
+            if cur_plan_step is not None:
+                cur_plan_step.attempts += 1
         # Path B: Pure Grid VLM / Pure LLM Brains
         elif agent.brain == "grid_vlm":
             assert shot_path is not None
@@ -1901,6 +2553,10 @@ def run_goal_loop(
             steps=state.steps,
             screen=screen,
             plan_step_jev_delegated_id=state.plan_step_jev_delegated_id,
+            needs_manager_init=state.needs_manager_init,
+            needs_manager_reassess=state.needs_manager_reassess,
+            dynamic_manager=state.dynamic_manager,
+            nav_subgoal_ttl=state.nav_subgoal_ttl,
         ):
             action, llm_in_tok, llm_out_tok, decide_ms, server_decide_ms = _run_direct_llm_step(
                 agent=agent,
@@ -1942,6 +2598,19 @@ def run_goal_loop(
 
         _sanitize_open_app_action(agent, state, action, current_bundle=screen.foreground_bundle)
 
+        if state.commit_anchor_candidate is not None:
+            c_scr, c_intent, c_el, c_src = state.commit_anchor_candidate
+            state.commit_anchor_candidate = None
+            if action.action in {ActionType.BACK, ActionType.HOME}:
+                if c_src == "anchor":
+                    agent.anchor_memory.record_outcome(
+                        screen=c_scr, intent=c_intent, element=c_el, succeeded=False
+                    )
+            else:
+                agent.anchor_memory.record_outcome(
+                    screen=c_scr, intent=c_intent, element=c_el, succeeded=True
+                )
+
         if action.action == ActionType.TAP and action.target_index is not None:
             el = screen.find_by_index(action.target_index)
             is_tab_el = False
@@ -1950,11 +2619,25 @@ def run_goal_loop(
                 state.last_tapped_key = (el.element_id or el.text or el.description or "").strip()
                 state.last_tapped_coords = el.bounds.center
                 is_tab_el = screen.is_horizontal_tab_like(el)
+                if (
+                    not el.editable
+                    and screen.foreground_bundle not in agent.LAUNCHER_BUNDLES
+                    and (cur_plan_step is None or cur_plan_step.kind != StepKind.LOOP)
+                    and (action.source in {"llm", "anchor"} or (action.source == "jev" and action.confidence >= 0.45))
+                ):
+                    learn_intent = (
+                        (state.nav_subgoal_text or cur_plan_step.intent)
+                        if cur_plan_step is not None
+                        else (state.active_subgoal or state.goal)
+                    )
+                    state.pending_anchor_tap = (screen, learn_intent, el, action.source)
             else:
                 state.last_tapped_key = ""
                 state.last_tapped_coords = None
             state.step_target_keys.append(state.last_tapped_key)
-            if action.source == "jev" and (cur_plan_step is None or cur_plan_step.kind != StepKind.LOOP):
+            if action.source in {"jev", "planner"} and (
+                cur_plan_step is None or cur_plan_step.kind != StepKind.LOOP
+            ):
                 state.recent_jev_taps.append(
                     (
                         cur_plan_step.id if cur_plan_step is not None else None,
@@ -2061,6 +2744,9 @@ def run_goal_loop(
         total_llm_tokens=state.total_llm_tokens,
         avg_decide_ms=avg_d,
         avg_server_decide_ms=avg_srv,
+        plan_events=list(state.plan_events),
+        final_plan=state.plan.to_compact_list() if state.plan.planned_by_llm else [],
+        memory_snapshot=state.memory.snapshot(),
     )
     if agent.trace_dir is not None:
         write_run_artifacts(result, agent.trace_dir)
@@ -2079,9 +2765,17 @@ def _should_route_direct_to_llm(
     steps: list[StepTrace],
     screen: NormalizedScreen,
     plan_step_jev_delegated_id: int | None = None,
+    needs_manager_init: bool = False,
+    needs_manager_reassess: bool = False,
+    dynamic_manager: bool = False,
+    nav_subgoal_ttl: int = 0,
 ) -> bool:
     """Capability-boundary routing decision for System Two (LLM)."""
     if lease.is_active():
+        return True
+    if needs_manager_init or needs_manager_reassess:
+        if cur_plan_step is not None and cur_plan_step.kind == StepKind.LOOP:
+            return False
         return True
     if plan.planned_by_llm and cur_plan_step is not None:
         if cur_plan_step.kind == StepKind.EXTRACT:
@@ -2099,6 +2793,19 @@ def _should_route_direct_to_llm(
             and steps[-1].action.action != ActionType.DONE
             and steps[-1].action.source == "llm"
         ):
+            return True
+
+    if dynamic_manager and not plan.planned_by_llm:
+        if (
+            bool(active_subgoal)
+            and bool(steps)
+            and steps[-1].action.source == "jev"
+            and steps[-1].action.action in {ActionType.TAP, ActionType.OPEN_APP, ActionType.TYPE_TEXT}
+            and steps[-1].screen_fingerprint != screen.fingerprint
+        ):
+            return True
+        budget_cap = nav_subgoal_ttl if nav_subgoal_ttl > 0 else 3
+        if bool(active_subgoal) and subgoal_steps >= budget_cap:
             return True
 
     if multi_phase_legacy and step_num == 1:
@@ -2126,6 +2833,8 @@ def _emit_direct_llm_reason(
     lease: SystemTwoLease,
     active_subgoal: str,
     subgoal_steps: int,
+    needs_manager_init: bool = False,
+    needs_manager_reassess: bool = False,
 ) -> tuple[str, bool]:
     if lease.is_active():
         mgr_reason = lease.consume()
@@ -2137,6 +2846,21 @@ def _emit_direct_llm_reason(
             remaining=lease.remaining_steps,
         )
         return f"llm_lease({mgr_reason})", True
+
+    if needs_manager_init:
+        agent._emit("manager_plan", step=step_num, reason="查看实时首屏，规划动态 Plan 与首步 current_subgoal")
+        return (
+            "manager_plan(init: inspect the live screen, emit grounded `replan` milestones, "
+            "extract visible facts into `memory`/`text_bindings`, and set `subgoal` + `done_when` + `executor_steps` for Jev)"
+        ), False
+
+    if needs_manager_reassess:
+        agent._emit("manager_plan", step=step_num, reason="子目标阶段完成/预算到期，Manager 重审画面并更新计划")
+        return (
+            "manager_plan(reassess: first check if Goal is already satisfied on CurrentScreen (if so return DONE); "
+            "otherwise check if the current screen already reached the active step's page (mark `step_status='done'` without re-executing), "
+            "update `memory`/`text_bindings`, `replan` ONLY genuinely remaining steps, and issue next `subgoal` + `done_when` for Jev)"
+        ), False
 
     if plan.planned_by_llm and cur_plan_step is not None:
         if cur_plan_step.kind in {StepKind.EXTRACT, StepKind.WRITE} or _requires_system_two_capability(cur_plan_step):
@@ -2176,10 +2900,12 @@ def _emit_direct_llm_reason(
         agent._emit("manager_plan", step=step_num, reason=f"子目标执行{subgoal_steps}步未切换，Manager 重新规划")
         return (
             f"manager_plan(replan: Jev spent {subgoal_steps} steps on subgoal={active_subgoal!r}; "
-            "update memory and issue a clearer atomic `subgoal`)"
+            "first check if CurrentScreen already satisfies this subgoal or the entire Goal (emit DONE if complete), "
+            "else update memory and issue a clearer atomic `subgoal` without repeating already-reached pages)"
         ), False
     agent._emit("manager_plan", step=step_num, reason="已进入新页面，Manager 提取信息并下发下一子目标")
     return (
         f"manager_plan(checkpoint: Jev completed action toward subgoal={active_subgoal!r}; "
-        "extract visible facts into memory, advance phase, and set next atomic `subgoal`)"
+        "first check if Goal is now satisfied on CurrentScreen (emit DONE if complete), "
+        "else extract visible facts into memory, mark completed step/subgoal done without re-entering already-reached pages, and set next atomic `subgoal`)"
     ), False

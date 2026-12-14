@@ -251,6 +251,45 @@ class TestJevPruningAndDrivers(unittest.TestCase):
             os.environ.clear()
             os.environ.update(old_env)
 
+    def test_hmdriver2_does_not_call_unsafe_capture_layout_rpc(self) -> None:
+        class _ClientGuard:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def invoke_captures(self, api: str, args=None):
+                self.calls.append(api)
+                raise AssertionError("invoke_captures('captureLayout') corrupts HmClient socket")
+
+        class _DriverWithRpc:
+            def __init__(self, client) -> None:
+                self._client = client
+                self.shell_calls: list[str] = []
+
+            def shell(self, cmd: str) -> str:
+                self.shell_calls.append(cmd)
+                return (
+                    "Mission ID #1\n  bundle name [com.demo.rpc]\n  main name [MainAbility]\n  state #FOREGROUND\n"
+                    "__HMJEV_SPLIT__\nDumpLayout saved\n"
+                )
+
+            def dump_hierarchy(self):
+                return {"attributes": {"type": "RootNode", "id": "fallback"}, "children": []}
+
+        class _StubHdc:
+            REMOTE_LAYOUT_PATH = "/data/local/tmp/hmjev_layout.json"
+
+            def _recv_remote_layout(self):
+                return {"attributes": {"type": "RootNode", "id": "hdc_safe"}, "children": []}
+
+        guard_client = _ClientGuard()
+        drv = _DriverWithRpc(guard_client)
+        adapter = HmDriver2Adapter(driver_instance=drv, hdc_helper=_StubHdc())
+        fg_b, fg_a, layout = adapter.observe_snapshot()
+        self.assertEqual((fg_b, fg_a), ("com.demo.rpc", "MainAbility"))
+        self.assertEqual(layout["attributes"]["id"], "hdc_safe")
+        self.assertEqual(guard_client.calls, [])
+        self.assertEqual(len(drv.shell_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

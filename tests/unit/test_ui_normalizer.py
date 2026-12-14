@@ -365,6 +365,52 @@ class TestUiNormalizer(unittest.TestCase):
         self.assertEqual(texts, ["综合", "AI搜索", "实时"])
         self.assertNotIn("综合 | AI搜索 | 实时", texts)
 
+    def test_suppresses_foreign_top_notification_banner_and_secondary_window_strip(self) -> None:
+        tree = {
+            "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2844]"},
+            "children": [
+                {
+                    "attributes": {
+                        "type": "Row",
+                        "bundleName": "com.tencent.wechat",
+                        "hostWindowId": "9001",
+                        "text": "微信: 张三发来一条消息",
+                        "clickable": True,
+                        "bounds": "[40,140][1220,340]",
+                    },
+                    "children": [],
+                },
+                {
+                    "attributes": {
+                        "type": "Row",
+                        "bundleName": "com.sankuai.hmeituan",
+                        "hostWindowId": "2309",
+                        "id": "search_bar",
+                        "text": "搜索酒店",
+                        "clickable": True,
+                        "bounds": "[120,260][980,350]",
+                    },
+                    "children": [],
+                },
+                {
+                    "attributes": {
+                        "type": "Button",
+                        "bundleName": "com.sankuai.hmeituan",
+                        "hostWindowId": "2309",
+                        "text": "酒店民宿",
+                        "clickable": True,
+                        "bounds": "[100,600][350,720]",
+                    },
+                    "children": [],
+                },
+            ],
+        }
+        scr = normalize_harmony_layout(tree)
+        self.assertEqual(scr.foreground_bundle, "com.sankuai.hmeituan")
+        texts = [e.text for e in scr.elements]
+        self.assertEqual(texts, ["搜索酒店", "酒店民宿"])
+        self.assertTrue(scr.overlay_window_visible)
+
 
 if __name__ == "__main__":
     unittest.main()

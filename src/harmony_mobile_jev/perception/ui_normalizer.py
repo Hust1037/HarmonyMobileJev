@@ -300,6 +300,15 @@ def normalize_harmony_layout(
     inferred_ability = ""
     bundle_counts: dict[str, int] = {}
     ability_by_bundle: dict[str, str] = {}
+    window_ids_seen: set[str] = set()
+    window_node_counts: dict[str, int] = {}
+    window_min_top: dict[str, int] = {}
+    window_ime_hits: set[str] = set()
+    window_overlay_bundles: set[str] = set()
+
+    def _is_ime_bundle(b_name: str) -> bool:
+        low_b = (b_name or "").lower()
+        return any(tok in low_b for tok in ("inputmethod", "keyboard", ".ime"))
 
     def _walk(node: dict[str, Any], inside_clickable_parent: bool = False) -> None:
         nonlocal raw_nodes_count, inferred_bundle, inferred_ability
@@ -311,6 +320,14 @@ def normalize_harmony_layout(
         node_type = str(attrs.get("type") or "Unknown")
         raw_node_bundle = str(attrs.get("bundleName") or "")
         raw_node_ability = str(attrs.get("abilityName") or "")
+        host_window_id = str(attrs.get("hostWindowId") or "").strip()
+        if host_window_id:
+            window_ids_seen.add(host_window_id)
+            window_node_counts[host_window_id] = window_node_counts.get(host_window_id, 0) + 1
+        if _is_ime_bundle(raw_node_bundle):
+            window_ime_hits.add(host_window_id or raw_node_bundle)
+        elif raw_node_bundle and any(tok in raw_node_bundle.lower() for tok in ("permissionmanager", "shell_assistant")):
+            window_overlay_bundles.add(raw_node_bundle)
 
         visible = _as_bool(attrs.get("visible"), default=True)
         if not visible:
@@ -328,6 +345,7 @@ def normalize_harmony_layout(
         if (
             raw_node_bundle
             and raw_node_bundle not in {"com.ohos.systemui", "com.huawei.shell_assistant"}
+            and not _is_ime_bundle(raw_node_bundle)
         ):
             bundle_counts[raw_node_bundle] = bundle_counts.get(raw_node_bundle, 0) + 1
             if raw_node_ability and raw_node_bundle not in ability_by_bundle:
@@ -337,6 +355,10 @@ def normalize_harmony_layout(
         if not foreground_ability and not inferred_ability and raw_node_ability:
             inferred_ability = raw_node_ability
         bounds = parse_bounds(attrs.get("bounds"))
+        if host_window_id and bounds is not None:
+            prev_top = window_min_top.get(host_window_id)
+            if prev_top is None or bounds.top < prev_top:
+                window_min_top[host_window_id] = bounds.top
 
         # Track Web / XComponent / Canvas blind spots
         if node_type in VISUAL_FALLBACK_TYPES and bounds:
@@ -489,6 +511,7 @@ def normalize_harmony_layout(
                 "enabled": enabled,
                 "checked": checked,
                 "bundle_name": node_bundle or prev["bundle_name"],
+                "window_id": host_window_id or prev.get("window_id", ""),
             }
         elif should_emit and bounds is not None:
             candidates.append(
@@ -504,6 +527,7 @@ def normalize_harmony_layout(
                     "enabled": enabled,
                     "checked": checked,
                     "bundle_name": node_bundle,
+                    "window_id": host_window_id,
                 }
             )
 
@@ -527,6 +551,7 @@ def normalize_harmony_layout(
         b: cnt
         for b, cnt in bundle_counts.items()
         if b not in {"com.ohos.sceneboard", "com.ohos.launcher", "com.huawei.hmos.launcher"}
+        and not _is_ime_bundle(b)
     }
     preferred_counts = non_launcher_counts or bundle_counts
     dominant_tree_bundle = (
@@ -537,6 +562,7 @@ def normalize_harmony_layout(
     if dominant_tree_bundle and (
         not foreground_bundle
         or foreground_bundle in {"com.huawei.shell_assistant", "com.ohos.systemui", "com.ohos.sceneboard"}
+        or _is_ime_bundle(foreground_bundle)
         or (fg_tree_count == 0 and dominant_count >= 1)
     ):
         resolved_fg_bundle = dominant_tree_bundle
@@ -544,6 +570,66 @@ def normalize_harmony_layout(
     else:
         resolved_fg_bundle = foreground_bundle or inferred_bundle
         resolved_fg_ability = foreground_ability or inferred_ability
+
+    # Suppress top heads-up notification banners / foreign-app overlays (e.g. instant messaging
+    # toast banners) so they never masquerade as [0] or top search bars inside the active app.
+    primary_wid = (
+        max(window_node_counts, key=lambda wid: window_node_counts[wid])
+        if window_node_counts
+        else ""
+    )
+    suppressed_top_banner = False
+    if (
+        resolved_fg_bundle
+        and resolved_fg_bundle
+        not in {
+            "com.ohos.systemui",
+            "com.ohos.sceneboard",
+            "com.ohos.launcher",
+            "com.huawei.hmos.launcher",
+        }
+        and screen_h > 0
+    ):
+        top_zone_limit = int(screen_h * 0.22)
+        banner_bottom_limit = int(screen_h * 0.24)
+        banner_max_h = int(screen_h * 0.16)
+        kept_candidates: list[dict[str, Any]] = []
+        for cand in candidates:
+            b = cand["bounds"]
+            cb = str(cand.get("bundle_name") or "").strip()
+            c_wid = str(cand.get("window_id") or "").strip()
+            is_perm_or_ime = bool(
+                cb
+                and any(
+                    tok in cb.lower()
+                    for tok in ("permissionmanager", "inputmethod", "keyboard", ".ime")
+                )
+            )
+            is_foreign_top = bool(
+                b.top <= top_zone_limit
+                and not cand.get("editable")
+                and cb
+                and cb != resolved_fg_bundle
+                and not is_perm_or_ime
+            )
+            is_secondary_top_strip = bool(
+                len(window_ids_seen) >= 2
+                and primary_wid
+                and c_wid
+                and c_wid != primary_wid
+                and c_wid not in window_ime_hits
+                and not is_perm_or_ime
+                and not cand.get("editable")
+                and b.top <= top_zone_limit
+                and b.bottom <= banner_bottom_limit
+                and b.height <= banner_max_h
+            )
+            if is_foreign_top or is_secondary_top_strip:
+                suppressed_top_banner = True
+                continue
+            kept_candidates.append(cand)
+        if kept_candidates:
+            candidates = kept_candidates
 
     # Sort deterministically top-to-bottom, left-to-right (reading order)
     candidates.sort(key=lambda c: (c["bounds"].top // 24, c["bounds"].left))
@@ -583,9 +669,26 @@ def normalize_harmony_layout(
                 enabled=cand["enabled"],
                 checked=cand["checked"],
                 bundle_name=cand["bundle_name"],
+                window_id=cand.get("window_id", ""),
                 raw_text_sanitized=(san1 or san2),
             )
         )
+
+    ime_window_visible = bool(window_ime_hits)
+    overlay_window_visible = bool(window_overlay_bundles or suppressed_top_banner)
+    if len(window_ids_seen) >= 2:
+        primary_wid = max(window_node_counts, key=lambda wid: window_node_counts[wid])
+        for wid in window_ids_seen:
+            if wid == primary_wid or wid in window_ime_hits:
+                continue
+            w_top = window_min_top.get(wid, 0)
+            if screen_h > 0 and w_top >= int(screen_h * 0.45):
+                # Secondary bottom-half window alongside primary window typically indicates IME/sheet
+                ime_window_visible = ime_window_visible or any(
+                    el.window_id == wid and any(k in (el.text + el.description).lower() for k in ("粘贴", "空格", "换行", "输入", "完成", "键盘"))
+                    for el in elements
+                )
+            overlay_window_visible = True
 
     # Flag visual fallback only if interactive elements are sparse (e.g. unadapted Flutter/Game)
     interactive_count = sum(1 for e in elements if e.clickable or e.editable)
@@ -613,4 +716,7 @@ def normalize_harmony_layout(
         visual_fallback_reasons=visual_fallback_reasons,
         sanitizer_alerts=all_alerts,
         total_raw_nodes=raw_nodes_count,
+        window_count=max(1, len(window_ids_seen)),
+        ime_window_visible=ime_window_visible,
+        overlay_window_visible=overlay_window_visible,
     )

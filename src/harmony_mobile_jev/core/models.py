@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from typing import Any
@@ -109,6 +110,7 @@ class UIElement:
     enabled: bool = True
     checked: bool = False
     bundle_name: str = ""
+    window_id: str = ""
     raw_text_sanitized: bool = False
 
     def to_compact_str(
@@ -158,9 +160,29 @@ class UIElement:
                 hint = " [search]"
         return f'{type_tag}: "{label}"{hint}'
 
+    @staticmethod
+    def _semantic_id_hint(element_id: str) -> str:
+        low_id = (element_id or "").strip().lower()
+        if not low_id:
+            return ""
+        tail = low_id.split("/")[-1].split(":")[-1]
+        tokens = [t for t in re.split(r"[^a-z0-9]+", tail) if t and not t.isdigit() and t not in {"iv", "tv", "btn", "img", "icon", "rl", "ll", "fl", "cl", "view", "container", "layout"}]
+        for kw in (
+            "calendar", "date", "search", "query", "back", "close", "dismiss",
+            "city", "location", "filter", "sort", "create", "add", "new",
+            "more", "share", "setting", "profile", "mine", "submit", "confirm",
+            "clear", "delete", "edit", "hotel", "cart", "home",
+        ):
+            if kw in low_id:
+                return kw
+        return tokens[-1][:12] if tokens else ""
+
     def to_jev_label(self, max_text_len: int = 16) -> str:
         """Minimal-token criterion label for Jev (dedups segments, drops container noise)."""
-        raw_label = self.text or self.description or self.element_id or "(icon)"
+        raw_label = self.text or self.description or ""
+        if not raw_label.strip():
+            hint_tok = self._semantic_id_hint(self.element_id)
+            raw_label = f"icon({hint_tok})" if hint_tok else (self.element_id or "(icon)")
         label = compact_pipe_text(raw_label, max_len=max_text_len)
         prefix = ""
         if self.editable:
@@ -213,6 +235,9 @@ class NormalizedScreen:
     visual_fallback_reasons: list[str] = field(default_factory=list)
     sanitizer_alerts: list[SanitizerAlert] = field(default_factory=list)
     total_raw_nodes: int = 0
+    window_count: int = 1
+    ime_window_visible: bool = False
+    overlay_window_visible: bool = False
 
     def find_by_index(self, idx: int) -> UIElement | None:
         for el in self.elements:
@@ -345,11 +370,28 @@ class NormalizedScreen:
         - Editable inputs & actionable context not already listed in `questions["target"]`
         """
         header = f"App: {self.foreground_bundle or 'unknown'}"
+        if self.ime_window_visible:
+            header += " [IME]"
+        elif self.overlay_window_visible:
+            header += " [Overlay]"
         if self.needs_visual_fallback:
             header += " [VisualFallbackHint]"
 
         prio = set(priority_indices or ())
         excl = set(exclude_indices or ())
+        if excl and self.screen_height > 0:
+            # Preserve compact top-bar status snippets (e.g. city/date/title) even when excluded from screen list
+            top_cut = int(self.screen_height * 0.16)
+            status_bits: list[str] = []
+            for el in self.elements:
+                if el.index in excl and el.bounds.top <= top_cut:
+                    txt = compact_pipe_text(el.text or el.description or "", max_len=16)
+                    if txt and txt not in status_bits and txt != "(icon)":
+                        status_bits.append(txt)
+                        if len(status_bits) >= 2:
+                            break
+            if status_bits:
+                header += f" | Status: {' / '.join(status_bits)}"
         chosen: list[UIElement] = []
         chosen_ids: set[int] = set()
 
@@ -560,9 +602,12 @@ class RunResult:
     avg_server_decide_ms: float | None = None
     trace_jsonl_path: str | None = None
     report_html_path: str | None = None
+    plan_events: list[dict[str, Any]] = field(default_factory=list)
+    final_plan: list[dict[str, Any]] = field(default_factory=list)
+    memory_snapshot: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "mode": self.mode,
             "brain": self.brain,
             "goal": self.goal,
@@ -579,3 +624,10 @@ class RunResult:
             "trace_jsonl_path": self.trace_jsonl_path,
             "report_html_path": self.report_html_path,
         }
+        if self.final_plan:
+            out["final_plan"] = self.final_plan
+        if self.memory_snapshot:
+            out["memory"] = self.memory_snapshot
+        if self.plan_events:
+            out["plan_events"] = self.plan_events
+        return out

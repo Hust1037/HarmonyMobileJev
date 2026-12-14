@@ -107,26 +107,50 @@ _NON_APP_SYNONYM_KEYS = frozenset({
 })
 
 
+_SEARCH_UI_COMPOUNDS_RE = re.compile(
+    r"(?:搜索框|搜索栏|搜索页|搜索结果|搜索建议|搜索浮层|搜索入口|搜索历史|搜索按钮|"
+    r"输入框|输入栏|输入法|输入面板|检索框|检索栏|查询框|查询栏)"
+)
+_QUOTED_UI_SUFFIX_RE = re.compile(r"^\s*(?:栏|框|按钮|图标|入口|建议|选项|标签|页|卡片|结果|浮层)")
+_QUOTED_NON_INPUT_PREFIX_RE = re.compile(
+    r"(?:点击|点开|点选|选择|进入|打开|关闭|查看|切换|选中|勾选|按|点)(?:[^\s\"“「『]{0,8}的)?\s*$"
+)
+_QUOTED_DIRECT_INPUT_PREFIX_RE = re.compile(
+    r"(?:输入|键入|填写|填入|写入|写进|搜索|搜一下|搜一搜|搜|查找|查询|type|enter|input|search(?:\s+for)?)\s*[:：]?\s*$",
+    re.IGNORECASE,
+)
+
+
 def extract_input_text_from_goal(goal: str) -> str | None:
     """Extract primary search query or input text from natural-language goal for pure-Jev TYPE_TEXT."""
     if not goal:
         return None
+    verb_probe = _SEARCH_UI_COMPOUNDS_RE.sub(" ", goal)
     has_input_verb = bool(
         re.search(
             r"(?:搜索|搜一下|搜一搜|搜|查找|查询|输入|填写|填入|发送|写进|写入|search|type|enter|input)",
-            goal,
+            verb_probe,
             re.IGNORECASE,
         )
     )
     if has_input_verb:
-        q_m = re.search(r'["“「『]([^"”」』]{1,40})["”」』]', goal)
-        if q_m:
+        for q_m in re.finditer(r'["“「『]([^"”」』]{1,40})["”」』]', goal):
             val = q_m.group(1).strip()
-            if val:
-                return val
+            if not val:
+                continue
+            prefix = goal[max(0, q_m.start() - 14) : q_m.start()]
+            suffix = goal[q_m.end() : q_m.end() + 6]
+            if _QUOTED_UI_SUFFIX_RE.match(suffix):
+                continue
+            if _QUOTED_NON_INPUT_PREFIX_RE.search(prefix) and not _QUOTED_DIRECT_INPUT_PREFIX_RE.search(prefix):
+                continue
+            return val
+    # Remove quoted UI spans before regex verb+token fallback so quotes like “继续在 南京 搜”
+    # never match trailing "搜”" as input text.
+    unquoted_probe = re.sub(r'["“「『][^"”」』]{1,40}["”」』]', " ", verb_probe)
     zh_m = re.search(
-        r"(?:搜索|搜一下|搜一搜|搜(?!索)|查找|查询|输入|填写|填入|发送)(?!框|栏|页|结果)(?:关键词|商品|内容|文字)?[:：\s]*([^\s，,。；;、\"“「]+)",
-        goal,
+        r"(?:搜索|搜一下|搜一搜|搜(?!索)|查找|查询|输入|填写|填入|发送)(?!框|栏|页|结果)(?:关键词|商品|内容|文字)?[:：\s]*([^\s，,。；;、\"“「”」』]+)",
+        unquoted_probe,
     )
     if zh_m:
         val = zh_m.group(1).strip()
@@ -341,20 +365,60 @@ def probe_missing_system_bundles(
     return out
 
 
+# Generic GUI verbs, UI nouns, connectives and ordinals that carry no target identity.
+# They are stripped from goal terms so page text like "\u70b9\u51fb\u67e5\u770b\u8be6\u60c5" cannot out-rank the
+# real target element during candidate scoring.
+_GENERIC_GOAL_STOP_TERMS: frozenset[str] = frozenset({
+    # pure wrapper / navigation verbs (actionable button labels like 确认/新建/发送/分享/复制/粘贴 are preserved)
+    "\u6253\u5f00", "\u542f\u52a8", "\u8fdb\u5165", "\u70b9\u51fb", "\u70b9\u5f00", "\u67e5\u770b", "\u9009\u62e9", "\u9009\u4e2d", "\u8fd4\u56de", "\u56de\u5230",
+    "\u627e\u5230", "\u770b\u5230", "\u8bb0\u5f55", "\u8bfb\u53d6", "\u63d0\u53d6", "\u8f93\u5165", "\u586b\u5199", "\u586b\u5165", "\u5199\u5165", "\u5199\u8fdb",
+    "\u5b8c\u6210", "\u6c47\u603b", "\u5bf9\u6bd4", "\u8bb0\u4f4f", "\u5207\u6362", "\u8df3\u8f6c", "\u957f\u6309",
+    # generic UI nouns
+    "\u9875\u9762", "\u754c\u9762", "\u5c4f\u5e55", "\u5185\u5bb9", "\u6309\u94ae", "\u9009\u9879", "\u56fe\u6807", "\u5217\u8868", "\u6587\u5b57", "\u6587\u672c",
+    "\u4fe1\u606f", "\u6570\u636e", "\u65f6\u5019", "\u5f53\u524d", "\u73b0\u5728",
+    # connectives / filler
+    "\u7136\u540e", "\u63a5\u7740", "\u968f\u540e", "\u6700\u540e", "\u5206\u522b", "\u4f9d\u6b21", "\u5e76\u4e14", "\u4ee5\u53ca", "\u6216\u8005", "\u9700\u8981",
+    "\u53ef\u4ee5", "\u8fd9\u4e2a", "\u90a3\u4e2a", "\u4ec0\u4e48", "\u600e\u4e48", "\u5982\u4f55", "\u662f\u5426", "\u4e00\u4e0b", "\u4e00\u4e2a", "\u4e00\u4e9b",
+    # ordinals (resolved structurally by criteria ordinal tags, not by keyword matching)
+    "\u7b2c\u4e00", "\u7b2c\u4e8c", "\u7b2c\u4e09", "\u9996\u4e2a", "\u9996\u6761", "\u9996\u9879",
+    # ascii equivalents
+    "open", "launch", "start", "click", "tap", "view", "check", "select", "enter",
+    "input", "type", "write", "record", "extract", "read", "page",
+    "screen", "button", "icon", "list", "item", "items", "the", "and", "then",
+    "with", "from", "into", "this", "that", "first", "second", "third", "app",
+    "apps", "application",
+})
+
+
 def extract_goal_terms(goal: str) -> set[str]:
-    """Extract ASCII tokens and CJK 2-grams (+ full bilingual aliases) for candidate ranking."""
+    """Extract ASCII tokens and CJK 2-grams (+ full bilingual aliases) for candidate ranking.
+
+    Generic GUI verbs / UI nouns are dropped before synonym expansion so that only
+    object-bearing terms drive candidate scoring.
+    """
     terms: set[str] = set()
     low = goal.lower()
     for key, syns in BILINGUAL_SYNONYMS.items():
+        if key in _GENERIC_GOAL_STOP_TERMS:
+            continue
         if key in low:
             terms.update(syns)
     for w in re.findall(r"[a-z0-9]{2,}", low):
-        if w != "done":
-            terms.add(w)
-            terms.update(BILINGUAL_SYNONYMS.get(w, ()))
+        if w == "done" or w in _GENERIC_GOAL_STOP_TERMS:
+            continue
+        terms.add(w)
+        terms.update(BILINGUAL_SYNONYMS.get(w, ()))
     for seg in re.findall(r"[\u4e00-\u9fff]{2,}", goal):
-        for i in range(len(seg) - 1):
-            bg = seg[i : i + 2]
+        bigrams = [seg[i : i + 2] for i in range(len(seg) - 1)]
+        for i, bg in enumerate(bigrams):
+            if bg in _GENERIC_GOAL_STOP_TERMS:
+                continue
+            # Drop cross-boundary artifacts such as "\u5f00\u8bbe" in "\u6253\u5f00\u8bbe\u7f6e": a bigram sharing one
+            # character with an adjacent generic-verb bigram carries no target identity.
+            prev_is_stop = i > 0 and bigrams[i - 1] in _GENERIC_GOAL_STOP_TERMS
+            next_is_stop = i + 1 < len(bigrams) and bigrams[i + 1] in _GENERIC_GOAL_STOP_TERMS
+            if prev_is_stop or next_is_stop:
+                continue
             terms.add(bg)
             terms.update(BILINGUAL_SYNONYMS.get(bg, ()))
     return terms
@@ -405,6 +469,14 @@ _NEEDS_PLAN_CUE_RE = re.compile(
 )
 
 
+_CONSTRAINT_GROUPS = (
+    re.compile(r"(?:今天|明天|后天|下周[一二三四五六日天]|周[一二三四五六日天]|\d+月\d+日|日期|入住|离店|时间)", re.IGNORECASE),
+    re.compile(r"(?:附近|周边|距离|市政府|地铁站|火车站|机场|商圈|定位)", re.IGNORECASE),
+    re.compile(r"(?:最低|最高|最便宜|最贵|排序|筛选|评分|元以内|性价比|评价|销量)", re.IGNORECASE),
+    re.compile(r"(?:预订|订酒店|订房|买票|订票|点餐|外卖|挂号|下单)", re.IGNORECASE),
+)
+
+
 def needs_llm_plan(goal: str, target_app_names: list[str] | None = None) -> bool:
     """Return True only when the goal requires multi-phase, cross-app, loop, or cognitive planning.
 
@@ -417,4 +489,6 @@ def needs_llm_plan(goal: str, target_app_names: list[str] | None = None) -> bool
         return True
     if target_app_names and len(target_app_names) >= 2:
         return True
-    return bool(_NEEDS_PLAN_CUE_RE.search(goal))
+    if _NEEDS_PLAN_CUE_RE.search(goal):
+        return True
+    return sum(1 for pat in _CONSTRAINT_GROUPS if pat.search(goal)) >= 2

@@ -193,17 +193,42 @@ class MobilerunConsole:
 
         elif etype == "subgoal":
             sg = str(event.get("subgoal") or "").strip()
+            dw = str(event.get("done_when") or "").strip()
+            budget = event.get("budget")
+            meta_parts: list[str] = []
+            if dw:
+                meta_parts.append(f"done_when={dw}")
+            if budget:
+                meta_parts.append(f"budget={budget}")
+            suffix = f" ({', '.join(meta_parts)})" if meta_parts else ""
             if sg:
-                self._write(f"   🎯 {self._c('32', f'Subgoal -> Jev: {sg}')}")
+                self._write(f"   🎯 {self._c('32', f'Subgoal -> Jev: {sg}{suffix}')}")
 
-        elif etype == "plan_created":
+        elif etype in {"plan_created", "plan_updated"}:
             plan_steps = event.get("steps") or []
-            self._write(f"🗺️  {self._c('1;36', f'Plan ({len(plan_steps)} steps):')}")
+            title = "Plan" if etype == "plan_created" else "Plan updated"
+            self._write(f"🗺️  {self._c('1;36', f'{title} ({len(plan_steps)} steps):')}")
             for ps in plan_steps:
                 extra = f" ({ps['target_app']})" if ps.get("target_app") else ""
                 if ps.get("progress"):
                     extra += f" [{ps['progress']}]"
-                self._write(f"   {ps['id']}. [{ps['kind']}] {ps['intent']}{extra}")
+                if ps.get("done_when"):
+                    extra += f" [done:{ps['done_when']}]"
+                status = str(ps.get("status") or "")
+                mark = "✓ " if status == "done" else ("→ " if status == "in_progress" else "")
+                self._write(f"   {mark}{ps['id']}. [{ps['kind']}] {ps['intent']}{extra}")
+
+        elif etype == "text_bindings":
+            bindings = event.get("bindings") or {}
+            if bindings:
+                pairs = ", ".join(f"{k}={v}" for k, v in bindings.items())
+                self._write(f"   🔗 {self._c('36', f'Text bindings: {pairs}')}")
+
+        elif etype == "coord_hint":
+            lbl = str(event.get("label") or "")
+            xy = event.get("xy") or []
+            if xy:
+                self._write(f"   📍 {self._c('36', f'Coord cached: {lbl} @{tuple(xy)}')}")
 
         elif etype == "plan_step_done":
             sid = event.get("step_id")
