@@ -1,161 +1,282 @@
 # HarmonyMobileJev
 
-**面向鸿蒙（HarmonyOS NEXT）的双系统 GUI 自动化代理与动态安全合规审计引擎** —— 由 **TypeSafe Jev（System One 极速直觉执行器）** 与 **生成式 LLM/VLM（System Two 规划推理层）** 协同驱动，底层支持 **`hmdriver2` 常驻守护进程** 与零依赖 **`hdc + uitest`** 驱动。
+面向 HarmonyOS NEXT 的 GUI 自动化代理与动态安全合规审计工具。系统由两层决策引擎协同驱动：
+
+- **System One（TypeSafe Jev）**：无状态的离散选择题模型，负责高频、低延迟的点击 / 滚动 / 输入决策。
+- **System Two（LLM / VLM）**：生成式模型，负责任务规划、信息提取、内容合成与异常接管。
+
+设备侧支持 `hmdriver2` 常驻守护进程与零依赖的 `hdc + uitest` 两种驱动。
 
 ---
 
-## 核心特性
+## 1. 环境要求
 
-- **Plan-and-Execute 双系统协同（默认 `hybrid`）**：
-  - **System Two（LLM）规划与认知接管**：首阶段结合真机已安装应用列表自动拆解任务（`LAUNCH / NAVIGATE / INPUT / EXTRACT / LOOP / WRITE`），专责信息提取、多字段表单、内容合成与动态 `replan`。
-  - **System One（Jev）高频直行**：负责常规点击、滚动、单框输入与确定性计次循环；通过 `EscalationRouter`、`SystemTwoLease` 租约、`WorkingMemory` 共享记忆与双向故障降级实现稳定衔接。
-- **单阶段 Jev 极简剪枝引擎（~6K Tokens 低延迟）**：
-  - 消除两阶段分桶的二次串行 HTTP 往返：单次推理内通过 ArkUI 重复文本去重（`compact_pipe_text`）、无用容器标签剥离、`to_jev_state` 精简状态以及**导航同义概念加权 + 列表重复模板折价 + 顶/底栏空间保底**选取最优候选，同时裁剪 `action_criteria` 与冗余历史字段，实测大幅压低 Token 膨胀与单步耗时。
-- **守护进程优先驱动（默认 `auto`：`hmdriver2` 优先，自动降级 `hdc`）**：
-  - 优先复用 `hmdriver2` 常驻 RPC 守护进程以消除高频拉起 `hdc` 子进程与文件传输开销，并打通 `get_app_info` 与缓存 `bm dump -n` 中文应用名反查及主 Ability 解析；未安装或守护未连接时自动无缝降级至单次合包 `HdcUitestDriver`。
-- **鸿蒙原生 UI 感知、导航不变量与 L1 安全防护**：
-  - 自动解析 `uitest dumpLayout`（兼容布尔/字符串属性、子文本提升、系统状态栏与实况窗 `metaballNode` 过滤、`TabBar` 展开、`Web / XComponent / Canvas` 视觉盲区检测）。
-  - `NavigationGuard` 追踪应用首页指纹与页面深度，防止在目标应用根页面误触 `BACK` 退回无关后台应用。
-  - L1 确定性反劫持规则实时扫描可见与隐藏节点中的伪造策略与提示词注入指令。
-- **Mobilerun 风格 CLI 与新手配置中心（`hmjev` / `hmrun`）**：
-  - 支持流式终端步骤输出、离线 `--mock` 演示、`hmjev ui` 本地可视化浏览器配置面板（严格监听 `127.0.0.1`）、`hmjev setup` 终端向导，以及全量 `trace.jsonl` / `summary.json` / `report.html` 报告产物。
-- **动态隐私与安全合规审计（`hmjev audit`）**：
-  - 自动检测隐私弹窗“弱化拒绝/缺失拒绝”界面不对称、“拒绝即强退 / 循环弹窗”行为探针，结合 Jev 并行 `Noul` 风险研判与 LLM 深度合规审计。
+| 项目 | 要求 |
+| :--- | :--- |
+| Python | ≥ 3.10（CI 覆盖 3.10–3.13） |
+| 运行时依赖 | `pillow` |
+| 可选依赖 | `hmdriver2`（启用常驻守护进程驱动） |
+| 设备 | HarmonyOS NEXT 真机，已开启开发者模式与 USB 调试，`hdc` 可识别 |
+| 决策引擎 | Jev 端点（云端或本地）与 / 或任意 Anthropic / OpenAI 兼容的 LLM 端点 |
 
 ---
 
-## 仓库目录结构
-
-```text
-harmony-mobile-jev/
-├── .github/workflows/ci.yml       # Python 3.10–3.13 CI 矩阵（ruff, mypy, 单元测试与集成测试）
-├── docs/
-│   ├── ARCHITECTURE.md            # 分层架构依赖图、双系统时序图与通用不变量说明
-│   └── CONTRIBUTING.md            # 开发环境配置、架构规范与 PR 检查清单
-├── src/harmony_mobile_jev/
-│   ├── py.typed                   # PEP 561 类型注解包标记
-│   ├── core/                      # 核心数据模型、配置优先级加载、双语意图与包名解析
-│   ├── perception/                # ArkUI 控件树归一化、L1 防注入、网格叠加与本地 OCR
-│   ├── cognition/                 # TypeSafe Jev / LLM 客户端、路由租约记忆、Planner 与剪枝策略
-│   ├── execution/                 # ActionExecutor、NavigationGuard 与驱动层（auto/hmdriver2/hdc/mock）
-│   ├── runtime/                   # HarmonyMobileJevAgent 门面、goal_runner 与 audit_runner
-│   ├── reporting/                 # Mobilerun 风格流式控制台与 JSONL/JSON/HTML 报告生成器
-│   └── cli/                       # `hmjev` / `hmrun` 命令行入口、TUI 向导与本地 Web 配置服务
-├── tests/
-│   ├── unit/                      # 隔离单元测试（归一化、剪枝与驱动、路由、延迟统计、Jev 客户端）
-│   ├── integration/               # 端到端代理、Hybrid、OCR 混合、CLI 与配置界面集成测试
-│   └── benchmark/                 # 跨应用通用能力原型离线基准测试（5 大核心场景原型）
-├── colab/colab_vlm_server.ipynb   # 可选：远程 Colab VLM/Jev 推理服务 Notebook
-├── Makefile                       # make test / benchmark / lint / typecheck / check / clean
-├── SECURITY.md                    # L1 防劫持安全设计说明与漏洞反馈规范
-└── pyproject.toml                 # 打包配置、依赖项、ruff 与 mypy 规则
-```
-
-详细分层设计与时序图请参见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
-
----
-
-## 快速开始
-
-### 1. 安装依赖
+## 2. 安装
 
 ```bash
-# 基础开发安装（含 pytest / ruff / mypy）
+# 基础安装
+pip install -e .
+
+# 开发环境（pytest / ruff / mypy）
 pip install -e ".[dev]"
 
-# 推荐：安装 hmdriver2 启用常驻守护进程极速观察（auto 模式下自动优先使用）
+# 启用 hmdriver2 守护进程驱动（推荐，auto 模式下自动优先使用）
 pip install -e ".[hmdriver]"
 
-# 若通过 uv 全局安装 CLI：
+# 使用 uv 安装为全局 CLI
 uv tool install --force -e . --with hmdriver2
 ```
 
-### 2. 零真机离线体验（`--mock`）
-
-无需连接鸿蒙手机即可完整体验 CLI 执行流、双系统切换与隐私合规审计：
-
-```bash
-# 自然语言模拟执行（实时流式输出）
-hmjev run "打开设置并进入 WLAN 页面" --mock
-
-# 开启双系统 Hybrid 调试模式
-hmjev run "打开设置并进入 WLAN 页面" --mock --reasoning --steps 10 --debug
-
-# 动态隐私合规审计（弱化拒绝按钮 + 拒签强退场景）
-hmjev audit com.demo.harmonyshop --mock --mock-scenario weakened_reject_crash
-
-# 伪造安全策略提示词注入对抗测试
-hmjev audit com.demo.harmonyshop --mock --mock-scenario forged_policy_trap
-```
-
-### 3. 新手可视化配置界面（推荐首次使用）
-
-配置持久化保存至 `~/.hmjev/config.json`（优先级：`命令行参数 > 环境变量 > .env.local/.env > ~/.hmjev/config.json`）：
-
-```bash
-# 方式 A：启动本地浏览器配置中心（仅监听 127.0.0.1）
-# 支持可视化选择 Hybrid / 纯 Jev / 纯 LLM 模式、配置 Jev / LLM 接口并一键测试连通性
-hmjev ui
-# 等效命令：hmjev setup --web
-
-# 方式 B：交互式终端配置向导（TUI）
-hmjev setup
-```
-
-### 4. 连接鸿蒙 NEXT 真机运行
-
-请先开启手机**开发者模式**与 **USB 调试**，并确保 `hdc` 可识别设备：
-
-```bash
-# 1) 查看已连接鸿蒙设备与当前配置状态
-hmjev devices
-hmjev ping
-hmjev status
-
-# 2) 通过参数快速写入默认配置（driver 默认推荐 auto：守护优先，自动回退 hdc）
-hmjev configure --brain hybrid --driver auto --steps 15
-
-# 3) 多阶段跨应用自然语言任务实战
-hmjev run "打开同花顺，先搜索贵州茅台记录最新股价和涨跌幅，再搜索宁德时代记录最新股价和涨跌幅，最后汇总返回两只股票的行情对比" --steps 20
-hmjev run "打开设置，依次查看当前连接的WLAN名称、电池剩余电量和关于本机里的系统版本，然后打开备忘录新建一条笔记并把这三项信息写进去" --steps 20
-
-# 4) 真机应用动态隐私与安全合规审计
-hmjev audit com.example.targetapp --reasoning --steps 20
-```
+安装后提供两个等价入口：`hmjev` 与 `hmrun`（也可 `python -m harmony_mobile_jev`）。
 
 ---
 
-## 运行模式与驱动选项
+## 3. 配置
 
-### 决策大脑模式（`--brain` / `--reasoning`）
+### 3.1 配置优先级
 
-| 模式 / 参数 | 原理说明 | 适用场景 |
-| :--- | :--- | :--- |
-| `--brain hybrid` / `--reasoning` | **System One (Jev) + System Two (LLM)** 协同：Plan-and-Execute 规划、Jev 单阶段高速直行、低置信/卡死租约接管、按需视觉兜底与双向容灾 | 复杂多阶段、跨应用生产任务（同时配置 Jev 与 LLM 凭据时的默认模式） |
-| `--brain jev` / `--no-reasoning` | 纯 TypeSafe Jev 决策 | 低成本、高确定性的轻量 UI 导航任务 |
-| `--brain llm`（或 `-p anthropic` / `openai`） | 纯生成式 LLM/VLM（自动发现 `~/.claude/settings.json`） | 无 Jev 接口或强语义推理任务 |
-| `--brain grid_vlm` / `ocr_hybrid` | 纯视觉坐标网格 / 本地 OCR + Jev | 自绘 Flutter / XComponent / Canvas 等无障碍树盲区界面 |
+从高到低：
 
-### 设备驱动模式（`--driver` / `HARMONY_DRIVER`）
+1. 命令行参数
+2. Shell 环境变量
+3. 当前工作目录下的 `.env.local`、`.env`（**按运行目录解析**，不覆盖已有环境变量）
+4. `~/.hmjev/config.json`
 
-| 驱动参数 | 行为说明 |
+### 3.2 三种配置方式
+
+**方式一：配置向导（推荐首次使用）**
+
+```bash
+hmjev setup        # 终端交互向导
+hmjev ui           # 浏览器可视化配置面板，等价于 hmjev setup --web
+```
+
+Web 面板仅监听 `127.0.0.1`（默认端口 8765，可用 `--port` 修改），支持选择决策模式、填写 Jev / LLM 端点并测试连通性。
+
+**方式二：命令行写入持久配置**
+
+```bash
+hmjev configure --brain hybrid --driver auto --steps 20
+hmjev configure --jev-url https://api.typesafe.ai/v1/systemone --typesafe-key <KEY>
+hmjev configure --provider anthropic --llm-base-url https://api.minimaxi.com/anthropic --llm-model MiniMax-M4
+hmjev configure --show      # 查看已保存配置（密钥以掩码显示）
+```
+
+**方式三：环境变量或 `.env.local`**
+
+```bash
+# .env.local（位于运行 hmjev 的目录）
+TYPESAFE_API_KEY=your_typesafe_api_key
+JEV_BASE_URL=https://api.typesafe.ai/v1/systemone
+JEV_MODEL=jev-1.14.0
+
+LLM_PROVIDER=anthropic
+LLM_BASE_URL=https://api.minimaxi.com/anthropic
+LLM_MODEL=MiniMax-M4
+LLM_API_KEY=your_llm_api_key
+```
+
+### 3.3 配置项对照表
+
+| `config.json` 键 | 环境变量 | 命令行参数 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `brain` | `HMJEV_BRAIN` | `--brain` | `jev` / `llm` / `hybrid` / `grid_vlm` / `ocr_hybrid` |
+| `driver` | `HARMONY_DRIVER` | `--driver` | `auto`（默认）/ `hmdriver2` / `hdc` |
+| `serial` | `HARMONY_DEVICE_SERIAL` | `-d` / `--device` | 设备 SN（`hdc list targets`） |
+| `typesafe_api_key` | `TYPESAFE_API_KEY` | `--typesafe-key`（configure） | Jev API Key；本地端点可不填 |
+| `jev_base_url` | `JEV_BASE_URL` | `--jev-url` | Jev `/v1/systemone` 地址 |
+| `jev_model` | `JEV_MODEL` | `--jev-model` / `-m` | 云端默认 `jev-1.14.0`，本地服务默认 `.` |
+| `llm_provider` | `LLM_PROVIDER` | `-p` / `--provider` | `anthropic` / `openai` |
+| `llm_base_url` | `LLM_BASE_URL` | `--llm-base-url` | LLM 接口地址 |
+| `llm_model` | `LLM_MODEL` | `--llm-model` | LLM 模型名 |
+| `llm_api_key` | `LLM_API_KEY` | `--llm-key`（configure） | 未设置时回退读取 `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `~/.claude/settings.json` |
+| `vision` | `HMJEV_VISION` | `--vision` / `--no-vision` | 是否采集并使用截图（**默认关闭**） |
+| `max_steps` | `HMJEV_MAX_STEPS` | `--steps` | 最大步数，默认 15 |
+| `hybrid_conf` | `HMJEV_HYBRID_CONF` | `--hybrid-conf` | hybrid 模式下 Jev 置信度低于该值时升级 LLM，默认 0.35 |
+| `context_window` | `HMJEV_CONTEXT_WINDOW` | `--context-window` | LLM 上下文窗口 token 上限，默认 8192 |
+
+其他环境变量：
+
+| 变量 | 作用 |
 | :--- | :--- |
-| `--driver auto`（**默认**） | **守护进程优先**：优先连接 `hmdriver2` 常驻 RPC 守护进程；若未安装或守护未连接则自动回退 `HdcUitestDriver` |
-| `--driver hmdriver2` | 强制使用 `hmdriver2` 常驻守护进程（未安装时直接报错提示安装） |
-| `--driver hdc` | 使用零依赖 `hdc + uitest`（单次 shell 合包获取前台与触发控件树导出） |
+| `HMJEV_CONFIG_PATH` | 覆盖 `~/.hmjev/config.json` 路径 |
+| `HMJEV_SESSION_PATH` | 覆盖跨次会话文件路径（默认 `~/.hmjev/session.json`） |
+| `HMJEV_APP_CARDS_DIR` | 应用提示卡目录（默认 `~/.hmjev/app_cards`） |
+| `HMJEV_APP_MEMORY_PATH` | 跨运行应用记忆文件（默认 `~/.hmjev/app_memory.json`） |
+| `HMJEV_LLM_TOOLS` | 设为 `0` 关闭 LLM 原生工具调用（回退到 JSON 文本解析） |
+| `LLM_ENABLE_VISION` | 设为 `0` 强制关闭 LLM 视觉 |
+
+### 3.4 凭据与数据存储
+
+- 配置与会话数据位于 `~/.hmjev/`：`config.json`（含明文 API Key）、`session.json`、`app_memory.json`、`app_cards/`。
+- 建议通过环境变量或 `.env.local` 提供密钥；`--typesafe-key` / `--llm-key` 会进入 shell 历史。
+- `.env`、`.env.local`、`traces/` 均已在 `.gitignore` 中。
 
 ---
 
-## 开发与验证
+## 4. 使用
+
+### 4.1 离线体验（无需真机）
 
 ```bash
-make test              # 运行全量单测、集成测试与通用性基准测试
-make test-unit         # 仅运行单元测试
-make test-integration  # 仅运行集成测试
-make benchmark         # 运行 5 大通用场景原型基准测试
-make lint              # 使用 ruff 检查代码规范
-make typecheck         # 使用 mypy 进行静态类型检查
-make check             # 一键执行 lint + typecheck + test
+hmjev run "打开设置并进入 WLAN 页面" --mock
+hmjev audit com.demo.harmonyshop --mock --mock-scenario weakened_reject_crash
 ```
 
-更多工程规范与安全策略请参考 [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) 与 [SECURITY.md](SECURITY.md)。
+`--mock` 使用内置模拟器与 Mock 模型；`--mock-scenario` 可选 `compliant` / `weakened_reject_crash` / `nagging_loop` / `forged_policy_trap`。
+
+### 4.2 真机运行
+
+```bash
+hmjev devices     # 列出已连接设备
+hmjev ping        # 检查 hdc 连通性与 dumpLayout 响应
+hmjev status      # 查看当前配置、凭据状态与在线设备
+hmjev dump        # 打印当前屏幕归一化后的控件树索引
+```
+
+执行自然语言任务：
+
+```bash
+hmjev run "打开设置，依次查看当前连接的 WLAN 名称、电池剩余电量和系统版本，然后打开备忘录新建一条笔记并写入这三项信息" --steps 20
+```
+
+执行应用隐私与安全合规审计：
+
+```bash
+hmjev audit com.example.targetapp --steps 20 --reasoning
+```
+
+### 4.3 决策模式（`--brain`）
+
+| 模式 | 说明 | 适用场景 |
+| :--- | :--- | :--- |
+| `hybrid` | Jev 主导执行，LLM 负责规划、认知步骤与异常接管 | 多阶段、跨应用的复杂任务 |
+| `jev` | 全程由 Jev 决策 | 确定性高、成本敏感的常规导航 |
+| `llm` | 全程由 LLM 决策（不进行 Stage 0 规划，每步独立决策） | 无 Jev 端点，或强语义推理任务 |
+| `grid_vlm` | 纯视觉：截图叠加坐标网格，由 VLM 选格子 | 无障碍树缺失的自绘界面 |
+| `ocr_hybrid` | 本地 OCR + Jev，升级时走网格 VLM | 同上，且具备本地 OCR 环境 |
+
+未显式指定 `--brain` 时按以下顺序自动判定：`--provider` / `--reasoning` → `HMJEV_BRAIN` → `--mock` 时为 `jev` → 依据已配置的凭据（同时具备 Jev 与 LLM 则为 `hybrid`，仅其一时为对应单引擎，都没有则为 `jev`）。
+
+`--reasoning` 等价于 `hybrid`，`--no-reasoning` 等价于 `jev`。
+
+### 4.4 驱动模式（`--driver`）
+
+| 参数 | 行为 |
+| :--- | :--- |
+| `auto`（默认） | 优先连接 `hmdriver2` 常驻守护进程；未安装或未连接时自动回退 `hdc` |
+| `hmdriver2` | 强制使用守护进程驱动，未安装时报错 |
+| `hdc` | 使用 `hdc + uitest`，单条 shell 命令合并获取前台应用与控件树 |
+
+### 4.5 常用运行参数
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--steps N` | 最大步数 |
+| `--delay S` | 每步操作后的等待秒数 |
+| `--bundle NAME` | 执行前先启动指定应用 |
+| `--vision` / `--no-vision` | 开启 / 关闭截图理解（默认关闭，不采集截图） |
+| `--jev-images` | 将缩放后的截图一并发送给多模态 Jev |
+| `--hybrid-conf X` | Jev 升级阈值 |
+| `--context-window N` | 显式限制 LLM 上下文窗口 |
+| `--fresh` | 清空跨次会话上下文，以全新状态开始 |
+| `--trace-dir PATH` | 指定产物目录（默认 `traces/<mode>_<时间戳>/`） |
+| `--debug` / `-q` | 输出每步调试信息 / 仅输出结果摘要 |
+| `--mock-jev` / `--live-llm` | 真机 + Mock Jev 联调 / 模拟器下调用真实 LLM |
+
+### 4.6 跨次会话与记忆
+
+- 连续多次 `hmjev run` 会继承上一轮的会话记忆与滚动摘要；使用 `--fresh` 清空。
+- 认知步骤的结论会按应用写入 `~/.hmjev/app_memory.json`，下次进入同一应用时作为提示注入。
+- 可在 `~/.hmjev/app_cards/<bundle>.txt|md|json` 中为特定应用添加固定操作提示。
+
+### 4.7 运行产物
+
+每次运行在 `traces/<mode>_<YYYYMMDD_HHMMSS>/` 下生成：
+
+| 文件 | 内容 |
+| :--- | :--- |
+| `trace.jsonl` | 每步的屏幕指纹、动作、耗时、token 与错误 |
+| `summary.json` | 任务结果、步数、token 汇总与平均决策耗时 |
+| `report.html` | 可视化报告（含合规审计发现） |
+| `screenshots/` | 开启视觉或 `--jev-images` 时的每步截图 |
+
+---
+
+## 5. 工作原理概要
+
+**控制权在两个引擎之间的四条通道**
+
+1. **能力边界直通**：EXTRACT / WRITE 步骤、以及需要长按、复制粘贴、序数选择等 Jev 能力集之外的操作，直接交由 LLM。
+2. **Jev 主导 + 升级**：Jev 先决策；出现低置信度、屏幕停滞、动作循环、应用漂移、根页面返回、步骤预算耗尽或 Jev 故障时升级 LLM。
+3. **租约**：LLM 可声明继续持有下一步（最多 1 步），Jev 一旦执行即收回控制权。
+4. **反向委派**：LLM 在认知步骤中若只需滚动 / 点击等机械动作，可将子目标委派给 Jev 执行 1–2 轮，完成后交还。
+
+**上下文管理**：每步请求独立构造，不累积多轮对话；历史动作压缩为定长结构化窗口；计划步骤按角色折叠；超出预算时按"应用列表 → 计划 → 历史 → 屏幕 → 记忆"逐层压缩。
+
+**安全防护**：`NavigationGuard` 阻止在目标应用根页面误触返回；L1 规则实时扫描控件树中的伪造系统弹窗与提示词注入指令。
+
+详细分层设计与时序说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+---
+
+## 6. 已知限制
+
+- `hybrid` 模式下 LLM 调用占比取决于任务复杂度，升级阈值需按实际置信度分布校准。
+- 纯 `llm` 模式不进行 Stage 0 任务规划，每步为独立决策。
+- 视觉默认关闭；无障碍树缺失的界面需显式开启 `--vision` 或使用 `grid_vlm` / `ocr_hybrid`。
+- `hmjev audit` 无论是否发现风险均以退出码 0 结束，风险等级需从 `summary.json` / `report.html` 读取。
+- LLM 请求失败会终止当前运行（已完成的步骤仍写入 `trace.jsonl`，但不生成 `summary.json`）。
+
+---
+
+## 7. 开发与验证
+
+```bash
+make test              # 全量单元测试、集成测试与基准测试
+make test-unit         # 仅单元测试
+make test-integration  # 仅集成测试
+make benchmark         # 跨应用通用性基准测试
+make lint              # ruff
+make typecheck         # mypy
+make check             # lint + typecheck + test
+```
+
+测试默认使用内置模拟器与 Mock 模型，不访问网络与真机。
+
+---
+
+## 8. 仓库结构
+
+```text
+src/harmony_mobile_jev/
+├── core/          # 数据模型、配置加载与持久化、双语意图与包名解析
+├── perception/    # ArkUI 控件树归一化、L1 防注入、网格叠加、本地 OCR
+├── cognition/     # Jev / LLM 客户端、输出 schema、路由与租约、Planner、上下文管理、候选剪枝
+├── execution/     # ActionExecutor、NavigationGuard、驱动层（auto / hmdriver2 / hdc / mock）
+├── runtime/       # Agent 门面、goal_runner、audit_runner、跨次会话
+├── reporting/     # 流式控制台与 JSONL / JSON / HTML 报告
+└── cli/           # 命令行入口、TUI 向导、本地 Web 配置服务
+tests/
+├── unit/          # 隔离单元测试
+├── integration/   # 端到端代理、Hybrid、OCR、CLI 与配置界面集成测试
+└── benchmark/     # 跨应用通用性基准测试
+```
+
+更多工程规范见 [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)，安全设计见 [SECURITY.md](SECURITY.md)。
+
+---
+
+## 9. License
+
+MIT，见 [LICENSE](LICENSE)。
