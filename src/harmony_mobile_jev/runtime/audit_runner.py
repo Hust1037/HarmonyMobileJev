@@ -390,7 +390,11 @@ def run_security_audit_loop(
                     priority_indices=prio_indices,
                 ),
             }
-            recent_compact = agent._compact_recent_actions_for_jev(steps, limit=2)
+            recent_compact = agent._compact_recent_actions_for_jev(
+                steps,
+                limit=2,
+                current_fingerprint=screen.fingerprint,
+            )
             if recent_compact:
                 state_payload["recent_actions"] = recent_compact
             mem_for_jev = memory.summary_for_jev()

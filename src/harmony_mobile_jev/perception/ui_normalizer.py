@@ -28,6 +28,9 @@ EDITABLE_TYPES = frozenset({
     "Search",
     "SearchField",
     "RichEditor",
+    "EditText",
+    "TextField",
+    "android.widget.EditText",
 })
 CLICKABLE_HINT_TYPES = frozenset({
     "Button",
@@ -183,7 +186,8 @@ SYSTEM_OVERLAY_TEXTS = frozenset({
 })
 
 
-def _has_interactive_descendant(node: dict[str, Any]) -> bool:
+def _count_interactive_descendants(node: dict[str, Any], *, max_count: int = 2) -> int:
+    count = 0
     for ch in node.get("children") or []:
         if not isinstance(ch, dict):
             continue
@@ -192,10 +196,17 @@ def _has_interactive_descendant(node: dict[str, Any]) -> bool:
             continue
         ntype = str(attrs.get("type") or "")
         if _as_bool(attrs.get("clickable"), default=False) or ntype in EDITABLE_TYPES or ntype in CLICKABLE_HINT_TYPES:
-            return True
-        if _has_interactive_descendant(ch):
-            return True
-    return False
+            count += 1
+            if count >= max_count:
+                return count
+        count += _count_interactive_descendants(ch, max_count=max_count - count)
+        if count >= max_count:
+            return count
+    return count
+
+
+def _has_interactive_descendant(node: dict[str, Any]) -> bool:
+    return _count_interactive_descendants(node, max_count=1) >= 1
 
 
 def _collect_descendant_text(node: dict[str, Any], limit: int = 7) -> list[str]:
@@ -230,6 +241,45 @@ def _infer_screen_size(tree: dict[str, Any]) -> tuple[int, int]:
     return 1260, 2720
 
 
+def _dedup_nested_same_label_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse outer clickable wrappers when an inner clickable node shares the exact label."""
+    if len(candidates) <= 1:
+        return candidates
+
+    def _norm_lbl(c: dict[str, Any]) -> str:
+        raw = c.get("raw_text") or c.get("raw_desc") or ""
+        return re.sub(r"[\s|]+", "", raw).lower()
+
+    dropped: set[int] = set()
+    for i, outer in enumerate(candidates):
+        if outer["editable"] or not outer["clickable"]:
+            continue
+        lbl_o = _norm_lbl(outer)
+        if not lbl_o:
+            continue
+        ob = outer["bounds"]
+        o_area = ob.area
+        for j, inner in enumerate(candidates):
+            if i == j or j in dropped:
+                continue
+            if inner["editable"] or not inner["clickable"]:
+                continue
+            if _norm_lbl(inner) != lbl_o:
+                continue
+            ib = inner["bounds"]
+            i_area = ib.area
+            if i_area <= 0 or i_area >= o_area:
+                continue
+            ix = max(0, min(ob.right, ib.right) - max(ob.left, ib.left))
+            iy = max(0, min(ob.bottom, ib.bottom) - max(ob.top, ib.top))
+            if ix * iy >= 0.85 * i_area:
+                if not inner["element_id"] and outer["element_id"]:
+                    inner["element_id"] = outer["element_id"]
+                dropped.add(i)
+                break
+    return [c for idx, c in enumerate(candidates) if idx not in dropped]
+
+
 def normalize_harmony_layout(
     layout_tree: dict[str, Any],
     foreground_bundle: str = "",
@@ -245,19 +295,22 @@ def normalize_harmony_layout(
     visual_fallback_reasons: list[str] = []
     all_alerts: list[SanitizerAlert] = []
     candidates: list[dict[str, Any]] = []
-    seen_clickable_bounds: set[tuple[int, int, int, int]] = set()
+    seen_clickable_bounds: dict[tuple[int, int, int, int], int] = {}
+    inferred_bundle = ""
+    inferred_ability = ""
+    bundle_counts: dict[str, int] = {}
+    ability_by_bundle: dict[str, str] = {}
 
     def _walk(node: dict[str, Any], inside_clickable_parent: bool = False) -> None:
-        nonlocal raw_nodes_count, foreground_bundle, foreground_ability
+        nonlocal raw_nodes_count, inferred_bundle, inferred_ability
         if not isinstance(node, dict):
             return
         raw_nodes_count += 1
         attrs = node.get("attributes") or {}
 
-        if not foreground_bundle and attrs.get("bundleName"):
-            foreground_bundle = str(attrs["bundleName"])
-        if not foreground_ability and attrs.get("abilityName"):
-            foreground_ability = str(attrs["abilityName"])
+        node_type = str(attrs.get("type") or "Unknown")
+        raw_node_bundle = str(attrs.get("bundleName") or "")
+        raw_node_ability = str(attrs.get("abilityName") or "")
 
         visible = _as_bool(attrs.get("visible"), default=True)
         if not visible:
@@ -270,9 +323,19 @@ def normalize_harmony_layout(
                 all_alerts.extend(hidden_alerts)
             return
 
-        node_type = str(attrs.get("type") or "Unknown")
         if node_type in SYSTEM_OVERLAY_TYPES:
             return
+        if (
+            raw_node_bundle
+            and raw_node_bundle not in {"com.ohos.systemui", "com.huawei.shell_assistant"}
+        ):
+            bundle_counts[raw_node_bundle] = bundle_counts.get(raw_node_bundle, 0) + 1
+            if raw_node_ability and raw_node_bundle not in ability_by_bundle:
+                ability_by_bundle[raw_node_bundle] = raw_node_ability
+            if not inferred_bundle:
+                inferred_bundle = raw_node_bundle
+        if not foreground_ability and not inferred_ability and raw_node_ability:
+            inferred_ability = raw_node_ability
         bounds = parse_bounds(attrs.get("bounds"))
 
         # Track Web / XComponent / Canvas blind spots
@@ -298,7 +361,7 @@ def normalize_harmony_layout(
         scrollable = _as_bool(attrs.get("scrollable"), default=False)
         enabled = _as_bool(attrs.get("enabled"), default=True)
         checked = _as_bool(attrs.get("checked"), default=False)
-        editable = node_type in EDITABLE_TYPES
+        editable = _as_bool(attrs.get("editable"), default=False) or (node_type in EDITABLE_TYPES)
         if node_type in CLICKABLE_HINT_TYPES and enabled:
             clickable = True
 
@@ -342,17 +405,27 @@ def normalize_harmony_layout(
                 or effective_text.lower() in SYSTEM_OVERLAY_TEXTS
             )
         )
-        # Do not emit a container TabBar/Tabs row when it wraps individual clickable tab items
+        # Do not emit a container TabBar/Tabs row or hoisted multi-button layout wrapper
+        # when it wraps individual clickable leaf items (tapping center hits a random child).
         is_multi_tab_container = (
             node_type in {"TabBar", "Tabs"}
             and has_children
             and _has_interactive_descendant(node)
         )
+        is_multi_action_container = (
+            has_children
+            and not editable
+            and hoisted_from_children
+            and node_type in LAYOUT_CONTAINER_TYPES
+            and _count_interactive_descendants(node, max_count=2) >= 2
+        )
+        replace_idx: int | None = None
         if (
             bounds is not None
             and (editable or (bounds.width >= 12 and bounds.height >= 12))
             and not in_status_bar
             and not is_multi_tab_container
+            and not is_multi_action_container
         ):
             # Skip root / full-viewport container wrappers (e.g. SCBDesktop_Flex_Desktop)
             is_fullscreen_wrapper = (
@@ -386,9 +459,13 @@ def normalize_harmony_layout(
                 and not is_unnamed_container_wrapper
             ):
                 bkey = (bounds.left, bounds.top, bounds.right, bounds.bottom)
-                if bkey not in seen_clickable_bounds:
-                    seen_clickable_bounds.add(bkey)
+                existing_idx = seen_clickable_bounds.get(bkey)
+                if existing_idx is None:
+                    seen_clickable_bounds[bkey] = len(candidates)
                     should_emit = True
+                elif editable and not candidates[existing_idx]["editable"]:
+                    # Inner editable node (e.g. TextInput/Search) overrides non-editable outer wrapper
+                    replace_idx = existing_idx
             elif (
                 include_non_interactive_text
                 and not inside_clickable_parent
@@ -398,7 +475,22 @@ def normalize_harmony_layout(
             ):
                 should_emit = True
 
-        if should_emit and bounds is not None:
+        if replace_idx is not None and bounds is not None:
+            prev = candidates[replace_idx]
+            candidates[replace_idx] = {
+                "node_type": node_type,
+                "raw_text": effective_text or prev["raw_text"],
+                "raw_desc": desc or prev["raw_desc"],
+                "element_id": el_id or prev["element_id"],
+                "bounds": bounds,
+                "clickable": clickable or long_clickable or prev["clickable"],
+                "scrollable": scrollable or prev["scrollable"],
+                "editable": True,
+                "enabled": enabled,
+                "checked": checked,
+                "bundle_name": node_bundle or prev["bundle_name"],
+            }
+        elif should_emit and bounds is not None:
             candidates.append(
                 {
                     "node_type": node_type,
@@ -430,6 +522,28 @@ def normalize_harmony_layout(
             _walk(child, inside_clickable_parent=child_inside_clickable)
 
     _walk(layout_tree, inside_clickable_parent=False)
+    candidates = _dedup_nested_same_label_candidates(candidates)
+    non_launcher_counts = {
+        b: cnt
+        for b, cnt in bundle_counts.items()
+        if b not in {"com.ohos.sceneboard", "com.ohos.launcher", "com.huawei.hmos.launcher"}
+    }
+    preferred_counts = non_launcher_counts or bundle_counts
+    dominant_tree_bundle = (
+        max(preferred_counts, key=lambda b: preferred_counts[b]) if preferred_counts else ""
+    )
+    fg_tree_count = bundle_counts.get(foreground_bundle, 0) if foreground_bundle else 0
+    dominant_count = preferred_counts.get(dominant_tree_bundle, 0) if dominant_tree_bundle else 0
+    if dominant_tree_bundle and (
+        not foreground_bundle
+        or foreground_bundle in {"com.huawei.shell_assistant", "com.ohos.systemui", "com.ohos.sceneboard"}
+        or (fg_tree_count == 0 and dominant_count >= 1)
+    ):
+        resolved_fg_bundle = dominant_tree_bundle
+        resolved_fg_ability = ability_by_bundle.get(dominant_tree_bundle) or foreground_ability or inferred_ability
+    else:
+        resolved_fg_bundle = foreground_bundle or inferred_bundle
+        resolved_fg_ability = foreground_ability or inferred_ability
 
     # Sort deterministically top-to-bottom, left-to-right (reading order)
     candidates.sort(key=lambda c: (c["bounds"].top // 24, c["bounds"].left))
@@ -477,21 +591,22 @@ def normalize_harmony_layout(
     interactive_count = sum(1 for e in elements if e.clickable or e.editable)
     if raw_nodes_count > 0 and interactive_count == 0 and not visual_fallback_reasons:
         visual_fallback_reasons.append("No interactive ArkUI elements found in dumpLayout")
-    elif interactive_count > 3 and visual_fallback_reasons:
-        # App already exposes rich Semantics / child controls despite XComponent/Web container
+    elif interactive_count >= 2 and visual_fallback_reasons:
+        # App already exposes usable Semantics / child controls despite XComponent/Web container
         visual_fallback_reasons = []
 
-    # Compute deterministic screen fingerprint (for loop/crash/coverage tracking)
-    fp_parts = [foreground_bundle, foreground_ability] + [
-        f"{e.node_type}:{e.text}:{e.element_id}:{e.clickable}" for e in elements[:30]
+    # Compute deterministic screen fingerprint (includes total count + coarse y-bucket to distinguish scrolled/shifted views)
+    fp_parts = [resolved_fg_bundle, resolved_fg_ability, str(len(elements))] + [
+        f"{e.node_type}:{e.text}:{e.element_id}:{e.clickable}:{e.bounds.top // 48}"
+        for e in elements[:30]
     ]
     fingerprint = hashlib.sha256("|".join(fp_parts).encode("utf-8")).hexdigest()[:16]
 
     return NormalizedScreen(
         elements=elements,
         fingerprint=fingerprint,
-        foreground_bundle=foreground_bundle,
-        foreground_ability=foreground_ability,
+        foreground_bundle=resolved_fg_bundle,
+        foreground_ability=resolved_fg_ability,
         screen_width=screen_w,
         screen_height=screen_h,
         needs_visual_fallback=bool(visual_fallback_reasons),

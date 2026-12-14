@@ -84,10 +84,33 @@ def compact_plan_steps_for_llm(
     return kept_done + rest
 
 
-def format_action_history_for_llm(steps: list[StepTrace], *, limit: int = 5) -> list[dict[str, Any]]:
-    """Build Mobilerun-style compact outcome-aware action history without null/boilerplate bloat."""
+def format_action_history_for_llm(
+    steps: list[StepTrace],
+    *,
+    limit: int = 5,
+    current_screen: NormalizedScreen | None = None,
+) -> list[dict[str, Any]]:
+    """Build deterministic outcome-aware action history with observation IDs and screen deltas."""
+    if not steps or limit <= 0:
+        return []
+    obs_ids: dict[str, str] = {}
+
+    def _obs_tag(fp: str) -> str:
+        if not fp:
+            return ""
+        if fp not in obs_ids:
+            obs_ids[fp] = f"o{len(obs_ids) + 1}"
+        return obs_ids[fp]
+
+    for s_all in steps:
+        _obs_tag(s_all.screen_fingerprint)
+    if current_screen is not None:
+        _obs_tag(current_screen.fingerprint)
+
     out: list[dict[str, Any]] = []
-    for s in steps[-limit:]:
+    start_idx = max(0, len(steps) - limit)
+    for i in range(start_idx, len(steps)):
+        s = steps[i]
         entry: dict[str, Any] = {
             "step": s.step,
             "src": s.action.source,
@@ -96,10 +119,41 @@ def format_action_history_for_llm(steps: list[StepTrace], *, limit: int = 5) -> 
         }
         if s.action.target_index is not None:
             entry["idx"] = s.action.target_index
+        if s.target_label:
+            entry["target"] = s.target_label[:18]
         if s.action.text:
             entry["text"] = s.action.text[:32]
         if s.action.bundle_name:
             entry["bundle"] = s.action.bundle_name
+
+        has_next = i + 1 < len(steps)
+        next_fp = (
+            steps[i + 1].screen_fingerprint
+            if has_next
+            else (current_screen.fingerprint if current_screen is not None else "")
+        )
+        next_cnt = (
+            steps[i + 1].element_count
+            if has_next
+            else (len(current_screen.elements) if current_screen is not None else None)
+        )
+        next_bnd = (
+            steps[i + 1].foreground_bundle
+            if has_next
+            else (current_screen.foreground_bundle if current_screen is not None else "")
+        )
+        o_prev = _obs_tag(s.screen_fingerprint)
+        o_next = _obs_tag(next_fp)
+        if o_prev and o_next:
+            entry["obs"] = f"{o_prev}->{o_next}"
+        if next_fp and s.action.action.value != "WAIT":
+            if next_bnd and s.foreground_bundle and next_bnd != s.foreground_bundle:
+                entry["delta"] = f"app:{next_bnd.split('.')[-1]}"
+            elif next_fp == s.screen_fingerprint:
+                entry["delta"] = "same"
+            elif next_cnt is not None:
+                entry["delta"] = f"el:{s.element_count}->{next_cnt}"
+
         if s.error:
             entry["err"] = str(s.error)[:60]
         elif s.action.source == "llm" and s.action.note:
@@ -377,18 +431,19 @@ class MobileContextManager:
                 or "launch" in hybrid_hint.lower()
             )
         )
-        gated_apps = list(installed_apps[:10]) if needs_apps and installed_apps else None
+        gated_apps = list(installed_apps[:20]) if needs_apps and installed_apps else None
 
         include_bounds = bool(screen.needs_visual_fallback or mode == "audit")
         screen_state = screen.to_prompt_state(
-            max_elements=40,
+            max_elements=45,
             include_bounds=include_bounds,
             include_id=True,
-            max_text_len=56,
+            max_text_len=96,
             deduplicate_pipe=True,
+            include_zone=not include_bounds,
         )
         hist_limit = 5 if role == "manager" else 3
-        compact_hist = format_action_history_for_llm(steps, limit=hist_limit)
+        compact_hist = format_action_history_for_llm(steps, limit=hist_limit, current_screen=screen)
         compact_plan = compact_plan_steps_for_llm(plan_steps, role=role, max_done_keep=1)
         app_hints = self.get_bundle_hints(fg)
 

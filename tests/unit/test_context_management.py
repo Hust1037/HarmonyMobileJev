@@ -202,6 +202,19 @@ class TestMobilerunContextManagement(unittest.TestCase):
                 assert snap2 is not None
                 self.assertEqual(snap2["turns_executed"], 2)
 
+                # Re-running the exact same standalone goal does NOT inherit stale memory
+                out_retry = io.StringIO()
+                with contextlib.redirect_stdout(out_retry):
+                    rc_retry = cli_main([
+                        "run",
+                        "继续打开设置并进入 WLAN 页面",
+                        "--mock",
+                        "--trace-dir",
+                        str(trace_dir_2),
+                    ])
+                self.assertEqual(rc_retry, 0)
+                self.assertNotIn("继承跨次会话上下文", out_retry.getvalue())
+
                 # `--fresh` clears old session before starting a clean turn
                 out3 = io.StringIO()
                 with contextlib.redirect_stdout(out3):

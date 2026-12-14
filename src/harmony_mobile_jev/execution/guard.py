@@ -27,6 +27,7 @@ class NavigationGuard:
     })
     app_root_fps: dict[str, str] = field(default_factory=dict)
     in_app_depth: dict[str, int] = field(default_factory=dict)
+    app_fp_stack: dict[str, list[str]] = field(default_factory=dict)
     _last_bundle: str = ""
     _last_fp: str = ""
     _last_action: ActionType | None = None
@@ -43,21 +44,35 @@ class NavigationGuard:
             # First observed screen inside this app is treated as its root anchor
             self.app_root_fps[fg] = screen.fingerprint
             self.in_app_depth[fg] = 0
+            self.app_fp_stack[fg] = [screen.fingerprint]
         elif fg != self._last_bundle:
             # Switched into a previously-seen app: if on its root fp, depth=0
             if screen.fingerprint == self.app_root_fps[fg]:
                 self.in_app_depth[fg] = 0
+                self.app_fp_stack[fg] = [screen.fingerprint]
         else:
-            # Stayed inside the same app — update depth based on previous action & screen change
+            # Stayed inside the same app — update stack & depth based on previous action & screen change
+            stack = self.app_fp_stack.setdefault(fg, [self.app_root_fps[fg]])
             changed = bool(self._last_fp and screen.fingerprint != self._last_fp)
             if changed:
                 if self._last_action == ActionType.BACK:
-                    self.in_app_depth[fg] = max(0, self.in_app_depth.get(fg, 0) - 1)
-                elif self._last_action in {ActionType.TAP, ActionType.TYPE_TEXT, ActionType.PRESS_ENTER}:
-                    if screen.fingerprint == self.app_root_fps[fg]:
-                        self.in_app_depth[fg] = 0
+                    if screen.fingerprint in stack:
+                        idx = stack.index(screen.fingerprint)
+                        del stack[idx + 1 :]
+                        self.in_app_depth[fg] = idx
                     else:
-                        self.in_app_depth[fg] = self.in_app_depth.get(fg, 0) + 1
+                        if len(stack) > 1:
+                            stack.pop()
+                        self.in_app_depth[fg] = max(0, self.in_app_depth.get(fg, 0) - 1)
+                elif self._last_action in {ActionType.TAP, ActionType.TYPE_TEXT, ActionType.PRESS_ENTER}:
+                    if screen.fingerprint in stack:
+                        # Returned to an earlier screen via modal dismiss / tab switch -> unwind stack instead of drifting
+                        idx = stack.index(screen.fingerprint)
+                        del stack[idx + 1 :]
+                        self.in_app_depth[fg] = idx
+                    else:
+                        stack.append(screen.fingerprint)
+                        self.in_app_depth[fg] = len(stack) - 1
 
         self._last_bundle = fg
         self._last_fp = screen.fingerprint

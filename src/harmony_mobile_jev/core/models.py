@@ -118,6 +118,7 @@ class UIElement:
         include_id: bool = False,
         max_text_len: int = 42,
         deduplicate_pipe: bool = False,
+        zone_hint: str = "",
     ) -> str:
         """Compact single-line representation fed into Jev/LLM state."""
         flags = []
@@ -142,7 +143,8 @@ class UIElement:
             short_id = self.element_id if len(self.element_id) <= 28 else self.element_id[:26] + ".."
             id_part = f" id={short_id}"
         bounds_part = f" bounds={self.bounds.to_str()}" if include_bounds else ""
-        return f'[{self.index}] {self.node_type}({flag_str}) "{label}"{id_part}{bounds_part}'
+        zone_part = f" {zone_hint}" if zone_hint else ""
+        return f'[{self.index}] {self.node_type}({flag_str}){zone_part} "{label}"{id_part}{bounds_part}'
 
     def to_brief_label(self, max_text_len: int = 28) -> str:
         """Ultra-short label for Jev Choice criteria (avoids duplicating full state)."""
@@ -218,6 +220,55 @@ class NormalizedScreen:
                 return el
         return None
 
+    def is_horizontal_tab_like(self, el: UIElement) -> bool:
+        """Detect top-header horizontal tab/filter chips shared across search/feed pages."""
+        if (
+            not el.clickable
+            or el.editable
+            or self.screen_height <= 0
+            or self.screen_width <= 0
+            or el.bounds.top > int(self.screen_height * 0.24)
+            or el.bounds.height > int(self.screen_height * 0.065)
+            or el.bounds.width >= int(self.screen_width * 0.35)
+        ):
+            return False
+        el_cy = el.bounds.center[1]
+        row_tol = max(45, el.bounds.height)
+        peers = sum(
+            1
+            for other in self.elements
+            if other.index != el.index
+            and other.clickable
+            and not other.editable
+            and other.bounds.width < int(self.screen_width * 0.35)
+            and abs(other.bounds.center[1] - el_cy) <= row_tol
+        )
+        return peers >= 2
+
+    def element_zone_tag(self, el: UIElement, *, compact_for_jev: bool = False) -> str:
+        """Concise vertical position + role cue for spatial disambiguation."""
+        if self.screen_height <= 0:
+            return ""
+        if compact_for_jev:
+            if self.is_horizontal_tab_like(el):
+                return "[tab]"
+            if el.clickable and not el.editable and el.bounds.bottom >= int(self.screen_height * 0.86):
+                return "[nav]"
+            return ""
+        y_pct = max(0, min(99, int(round(el.bounds.center[1] * 100 / self.screen_height))))
+        if self.is_horizontal_tab_like(el):
+            return f"@{y_pct}%,tab"
+        if el.clickable and not el.editable and el.bounds.bottom >= int(self.screen_height * 0.86):
+            return f"@{y_pct}%,nav"
+        if (
+            self.screen_width > 0
+            and el.bounds.width >= int(self.screen_width * 0.50)
+            and el.bounds.height >= int(self.screen_height * 0.055)
+            and el.bounds.top >= int(self.screen_height * 0.16)
+        ):
+            return f"@{y_pct}%,card"
+        return f"@{y_pct}%"
+
     def to_prompt_state(
         self,
         max_elements: int = 40,
@@ -227,6 +278,7 @@ class NormalizedScreen:
         max_text_len: int = 42,
         prioritize_interactive: bool = True,
         deduplicate_pipe: bool = False,
+        include_zone: bool = True,
     ) -> str:
         if len(self.elements) <= max_elements or not prioritize_interactive:
             selected = self.elements[:max_elements]
@@ -265,6 +317,7 @@ class NormalizedScreen:
             )
         lines.append("Elements:")
         for el in selected:
+            zone_hint = self.element_zone_tag(el) if (include_zone and not include_bounds) else ""
             lines.append(
                 "  "
                 + el.to_compact_str(
@@ -272,6 +325,7 @@ class NormalizedScreen:
                     include_id=include_id,
                     max_text_len=max_text_len,
                     deduplicate_pipe=deduplicate_pipe,
+                    zone_hint=zone_hint,
                 )
             )
         return "\n".join(lines)
@@ -279,21 +333,23 @@ class NormalizedScreen:
     def to_jev_state(
         self,
         *,
-        max_elements: int = 14,
+        max_elements: int = 11,
         max_text_len: int = 16,
         priority_indices: set[int] | list[int] | None = None,
+        exclude_indices: set[int] | list[int] | None = None,
     ) -> str:
         """Ultra-compact single-pass screen summary for Jev `/v1/systemone`.
 
         Designed to keep expanded_input_tokens well under 6K-8K while retaining both:
-        - Actionable controls (`priority_indices` / editable inputs)
         - Key non-interactive page headers & status text (needed for DONE detection)
+        - Editable inputs & actionable context not already listed in `questions["target"]`
         """
         header = f"App: {self.foreground_bundle or 'unknown'}"
         if self.needs_visual_fallback:
             header += " [VisualFallbackHint]"
 
         prio = set(priority_indices or ())
+        excl = set(exclude_indices or ())
         chosen: list[UIElement] = []
         chosen_ids: set[int] = set()
 
@@ -312,23 +368,27 @@ class NormalizedScreen:
                 _add(el)
                 static_added += 1
 
-        # 2. All editable boxes + prioritized interactive targets
+        # 2. All editable boxes + prioritized interactive targets (excluding items already in questions["target"])
         for el in self.elements:
             if el.editable:
                 _add(el)
         for el in self.elements:
-            if el.index in prio:
+            if el.index in prio and el.index not in excl:
                 _add(el)
 
-        # 3. Fill any remaining budget with labeled non-unnamed interactive then static elements
+        # 3. Fill remaining budget with non-duplicated labeled interactive then static elements
         for el in self.elements:
             if len(chosen) >= max_elements:
                 break
+            if el.index in excl:
+                continue
             if (el.clickable or el.editable) and (el.text or el.description or el.element_id):
                 _add(el)
         for el in self.elements:
             if len(chosen) >= max_elements:
                 break
+            if el.index in excl:
+                continue
             if el.text or el.description or el.element_id:
                 _add(el)
 
@@ -337,7 +397,9 @@ class NormalizedScreen:
         for el in chosen:
             lbl = el.to_jev_label(max_text_len=max_text_len)
             tag = "|in" if el.editable else ""
-            lines.append(f"[{el.index}{tag}] {lbl}")
+            zone_tag = self.element_zone_tag(el)
+            zone_suffix = f" {zone_tag}" if zone_tag else ""
+            lines.append(f"[{el.index}{tag}] {lbl}{zone_suffix}")
         return "\n".join(lines)
 
 
@@ -455,6 +517,7 @@ class StepTrace:
     sanitizer_alerts: list[SanitizerAlert] = field(default_factory=list)
     screenshot_path: str | None = None
     error: str | None = None
+    target_label: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {

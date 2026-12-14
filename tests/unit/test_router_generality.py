@@ -7,13 +7,13 @@ import unittest
 from pathlib import Path
 from PIL import Image
 
-from harmony_mobile_jev.agent import HarmonyMobileJevAgent
-from harmony_mobile_jev.console import describe_action, format_tool_output
-from harmony_mobile_jev.drivers import MockHarmonyDriver
-from harmony_mobile_jev.jev_client import JevClientError, MockJevClient
-from harmony_mobile_jev.llm_client import LLMClientError, LLMDecision, MockLLMClient
-from harmony_mobile_jev.models import ActionType, AgentAction, JevChoiceResult, JevResponse
-from harmony_mobile_jev.router import SystemTwoLease, WorkingMemory
+from harmony_mobile_jev.runtime.agent import HarmonyMobileJevAgent
+from harmony_mobile_jev.reporting.console import describe_action, format_tool_output
+from harmony_mobile_jev.execution.drivers import MockHarmonyDriver
+from harmony_mobile_jev.cognition.jev_client import JevClientError, MockJevClient
+from harmony_mobile_jev.cognition.llm_client import LLMClientError, LLMDecision, MockLLMClient
+from harmony_mobile_jev.core.models import ActionType, AgentAction, JevChoiceResult, JevResponse
+from harmony_mobile_jev.cognition.router import SystemTwoLease, WorkingMemory
 
 
 class TestRouterAndGenerality(unittest.TestCase):
@@ -336,7 +336,7 @@ class TestRouterAndGenerality(unittest.TestCase):
 
         # Feed browsing: 1 scroll with screen change & conf>=0.35 must NOT escalate as scroll_loop
         from harmony_mobile_jev.cognition.router import EscalationRouter
-        from harmony_mobile_jev.models import NormalizedScreen
+        from harmony_mobile_jev.core.models import NormalizedScreen
 
         router = EscalationRouter()
         scr = NormalizedScreen(elements=[], fingerprint="fp_video_2", foreground_bundle="com.ss.hm.ugc.aweme")
@@ -388,6 +388,31 @@ class TestRouterAndGenerality(unittest.TestCase):
             action_history=history_checked,
         )
         self.assertFalse(esc_checked.should_escalate)
+
+        # Target-aware single-action repeat: 3 consecutive Jev TAPs on same target_key trigger escalation
+        history_same_target = [("TAP", "jev", "瑞幸瑞幸咖啡")] * 3
+        esc_same_target = router.evaluate(
+            mode="goal",
+            screen=scr,
+            chosen_act=ActionType.TAP,
+            conf=0.70,
+            hybrid_conf_threshold=0.35,
+            action_history=history_same_target,
+        )
+        self.assertTrue(esc_same_target.should_escalate)
+        self.assertTrue(any("repeat_cycle_check(3x[TAP:瑞幸瑞幸咖啡])" in r for r in esc_same_target.reasons))
+
+        # Different targets in trailing 3 TAPs without an A<->B cycle do NOT trigger false cycle
+        history_diff_targets = [("TAP", "jev", "btn1"), ("TAP", "jev", "btn2"), ("TAP", "jev", "btn3")]
+        esc_diff_targets = router.evaluate(
+            mode="goal",
+            screen=scr,
+            chosen_act=ActionType.TAP,
+            conf=0.70,
+            hybrid_conf_threshold=0.35,
+            action_history=history_diff_targets,
+        )
+        self.assertFalse(esc_diff_targets.should_escalate)
 
     def test_multi_phase_manager_delegates_atomic_subgoal_to_jev_and_checkpoints(self) -> None:
         from harmony_mobile_jev.core.intent import is_multi_phase_goal
@@ -449,7 +474,7 @@ class TestRouterAndGenerality(unittest.TestCase):
 
     def test_quoted_button_name_not_treated_as_input_and_redundant_back_subgoal_blocked(self) -> None:
         from harmony_mobile_jev.core.intent import extract_input_text_from_goal
-        from harmony_mobile_jev.models import Bounds, NormalizedScreen, UIElement
+        from harmony_mobile_jev.core.models import Bounds, NormalizedScreen, UIElement
         from harmony_mobile_jev.runtime.goal_runner import _is_redundant_back_subgoal
 
         # Clicking a quoted button name must NOT trigger false text-input extraction

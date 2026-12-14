@@ -4,11 +4,11 @@ import json
 import unittest
 from pathlib import Path
 
-from harmony_mobile_jev.agent import HarmonyMobileJevAgent
-from harmony_mobile_jev.drivers import MockHarmonyDriver
-from harmony_mobile_jev.jev_client import parse_jev_response
-from harmony_mobile_jev.llm_client import LLMDecision, MockLLMClient, _extract_server_latency
-from harmony_mobile_jev.ui_normalizer import normalize_harmony_layout
+from harmony_mobile_jev.runtime.agent import HarmonyMobileJevAgent
+from harmony_mobile_jev.execution.drivers import MockHarmonyDriver
+from harmony_mobile_jev.cognition.jev_client import parse_jev_response
+from harmony_mobile_jev.cognition.llm_client import LLMDecision, MockLLMClient, _extract_server_latency
+from harmony_mobile_jev.perception.ui_normalizer import normalize_harmony_layout
 
 
 class ServerTimedMockLLM(MockLLMClient):

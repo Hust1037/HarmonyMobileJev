@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from harmony_mobile_jev.grid_overlay import draw_grid_overlay, grid_cell_to_xy
+from harmony_mobile_jev.perception.grid_overlay import draw_grid_overlay, grid_cell_to_xy
 
 
 class TestGridOverlay(unittest.TestCase):

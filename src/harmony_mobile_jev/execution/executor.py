@@ -96,11 +96,17 @@ class ActionExecutor:
 
             if action.action == ActionType.PRESS_ENTER:
                 enter_fn = getattr(self.driver, "press_enter", None)
-                if callable(enter_fn):
-                    enter_fn()
+                if not callable(enter_fn):
+                    return (
+                        False,
+                        (time.perf_counter() - t0) * 1000.0,
+                        "Driver does not implement press_enter",
+                    )
+                enter_fn()
                 return True, (time.perf_counter() - t0) * 1000.0, None
 
             if action.action in {ActionType.TAP, ActionType.LONG_PRESS, ActionType.TYPE_TEXT}:
+                el = None
                 if action.target_index is not None:
                     el = screen.find_by_index(action.target_index)
                     if el is None:
@@ -109,9 +115,26 @@ class ActionExecutor:
                             (time.perf_counter() - t0) * 1000.0,
                             f"Stale/invalid target_index={action.target_index}",
                         )
+                    if not el.enabled:
+                        return (
+                            False,
+                            (time.perf_counter() - t0) * 1000.0,
+                            f"Disabled target_index={action.target_index}",
+                        )
                     cx, cy = el.bounds.center
                 elif action.tap_xy is not None:
                     cx, cy = action.tap_xy
+                    if (
+                        cx < 0
+                        or cy < 0
+                        or cx > screen.screen_width
+                        or cy > screen.screen_height
+                    ):
+                        return (
+                            False,
+                            (time.perf_counter() - t0) * 1000.0,
+                            f"Out-of-bounds tap_xy=({cx}, {cy}) for {screen.screen_width}x{screen.screen_height}",
+                        )
                 else:
                     return False, 0.0, f"{action.action.value} missing target_index/tap_xy"
 
@@ -119,19 +142,33 @@ class ActionExecutor:
                     self.driver.tap(cx, cy)
                 elif action.action == ActionType.LONG_PRESS:
                     lp_fn = getattr(self.driver, "long_press", None)
-                    if callable(lp_fn):
-                        lp_fn(cx, cy)
-                    else:
-                        self.driver.tap(cx, cy)
+                    if not callable(lp_fn):
+                        return (
+                            False,
+                            (time.perf_counter() - t0) * 1000.0,
+                            "Driver does not implement long_press",
+                        )
+                    lp_fn(cx, cy)
                 else:
+                    # Clear pre-existing non-empty field text to prevent search-query concatenation
+                    should_clear = bool(el is not None and (el.text or "").strip())
                     try:
-                        self.driver.input_text(cx, cy, action.text or "", submit=action.submit)
+                        self.driver.input_text(
+                            cx,
+                            cy,
+                            action.text or "",
+                            clear=should_clear,
+                            submit=action.submit,
+                        )
                     except TypeError:
-                        self.driver.input_text(cx, cy, action.text or "")
-                        if action.submit:
-                            enter_fn = getattr(self.driver, "press_enter", None)
-                            if callable(enter_fn):
-                                enter_fn()
+                        try:
+                            self.driver.input_text(cx, cy, action.text or "", submit=action.submit)
+                        except TypeError:
+                            self.driver.input_text(cx, cy, action.text or "")
+                            if action.submit:
+                                enter_fn = getattr(self.driver, "press_enter", None)
+                                if callable(enter_fn):
+                                    enter_fn()
                 return True, (time.perf_counter() - t0) * 1000.0, None
 
             return False, 0.0, f"Unsupported action: {action.action}"

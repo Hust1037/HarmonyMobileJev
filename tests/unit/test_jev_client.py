@@ -2,7 +2,7 @@
 
 import unittest
 
-from harmony_mobile_jev.jev_client import (
+from harmony_mobile_jev.cognition.jev_client import (
     MockJevClient,
     make_choice,
     make_noul,

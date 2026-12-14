@@ -7,12 +7,18 @@ from typing import Any
 
 SYSTEM_APP_HINTS: tuple[str, ...] = (
     "settings",
+    "notepad",
     "browser",
     "gallery",
     "photos",
     "camera",
     "contacts",
+    "calculator",
+    "calendar",
+    "clock",
+    "filemanager",
     "appgallery",
+    "mms",
 )
 
 BILINGUAL_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -40,6 +46,8 @@ BILINGUAL_SYNONYMS: dict[str, tuple[str, ...]] = {
     "图库": ("gallery", "photos"),
     "相册": ("gallery", "photos"),
     "相机": ("camera",),
+    "短信": ("mms", "sms"),
+    "信息": ("mms",),
     "通讯录": ("contacts",),
     "微信": ("wechat", "tencent.mm"),
     "支付宝": ("alipay",),
@@ -81,13 +89,21 @@ BILINGUAL_SYNONYMS: dict[str, tuple[str, ...]] = {
 
 GENERIC_NON_APP_TARGETS = frozenset({
     "首页", "主页", "桌面", "页面", "弹窗", "权限", "个人中心", "详情", "详情页",
+    "应用", "软件", "应用列表", "桌面图标",
+    "搜索框", "输入框", "文本框", "编辑框", "框", "框中", "列表", "列表中", "页面中",
+    "当前页", "第一页", "结果页", "主页中", "顶部", "底部",
     "home", "page", "menu", "tab", "dialog", "popup", "button", "link", "search",
+    "app", "apps", "application", "searchbox", "input", "textbox", "list",
 })
+
+_NON_APP_FRAGMENT_RE = re.compile(
+    r"^(?:第[一二三四五六七八九十\d]+[页条个项位]|.{0,4}(?:框|页|栏|区|列表)(?:中|里|内|上)?|.*(?:桌面|应用列表|图标).*)$"
+)
 
 _NON_APP_SYNONYM_KEYS = frozenset({
     "search", "搜索", "wlan", "wifi", "蓝牙", "bluetooth", "隐私", "privacy",
     "安全", "security", "权限", "应用", "显示", "电池", "存储", "网络",
-    "账号", "通知", "关于", "通用",
+    "账号", "通知", "关于", "通用", "信息", "短信",
 })
 
 
@@ -109,7 +125,7 @@ def extract_input_text_from_goal(goal: str) -> str | None:
             if val:
                 return val
     zh_m = re.search(
-        r"(?:搜索|搜一下|搜一搜|搜|查找|查询|输入|填写|填入|发送)(?:关键词|商品|内容|文字)?[:：\s]*([^\s，,。；;、\"“「]+)",
+        r"(?:搜索|搜一下|搜一搜|搜(?!索)|查找|查询|输入|填写|填入|发送)(?!框|栏|页|结果)(?:关键词|商品|内容|文字)?[:：\s]*([^\s，,。；;、\"“「]+)",
         goal,
     )
     if zh_m:
@@ -120,16 +136,20 @@ def extract_input_text_from_goal(goal: str) -> str | None:
             val,
         )
         val = re.sub(r"(?:并点击|然后.*|商品|内容)$", "", val).strip()
-        if val:
+        if (
+            val
+            and not val.startswith(("框", "栏", "该内容", "剪切板", "剪贴板"))
+            and val not in {"索", "寻", "查", "关键词", "关键字", "信息", "数据", "文本", "内容"}
+        ):
             return val
     en_m = re.search(
-        r"(?:search(?:\s+for)?|type|enter|input)\s+([^\n,;.]{1,40})",
+        r"\b(?:search(?:\s+for)?|type|enter|input)\s+([^\n,;.!?]{1,40}?)(?=\s+(?:and|then|into|in|on)\b|[,.;!?]|$)",
         goal,
         re.IGNORECASE,
     )
     if en_m:
         val = en_m.group(1).strip().strip("'\"")
-        if val:
+        if val and val.lower() not in {"the app", "app", "text", "query", "keyword", "it", "that"}:
             return val
     return None
 
@@ -144,17 +164,17 @@ def extract_target_app_names(goal: str) -> list[str]:
         clean = raw_name.strip().strip("\"'“”‘’()[]")
         if not clean or len(clean) > 24:
             return
-        if clean.lower() in GENERIC_NON_APP_TARGETS:
+        if clean.lower() in GENERIC_NON_APP_TARGETS or _NON_APP_FRAGMENT_RE.match(clean):
             return
         if clean not in found:
             found.append(clean)
 
     for m in re.finditer(
-        r"(?:打开|启动|进入|切换到|回到|分享到|跳转到|在)\s*([^\s，,。；;、\"“「]+)",
+        r"(?:打开|启动|进入|切换到|回到|分享到|跳转到|在)\s*(?:[\"“「『']\s*)?([^\s，,。；;、\"”」』']+)",
         goal,
     ):
         raw = re.split(
-            r"(?:并|然后|再|去|在|里|中|上|的|搜索|搜|查找|查看|进入|分享|发送|点击|打开)",
+            r"(?:并|然后|再|去|在|里|中|上|的|搜索框|输入框|文本框|编辑框|搜索|搜|查找|查看|进入|分享|发送|点击|打开|输入|填写|写入|新建|创建|记录|读取|选择|找到|看到|首页|主页|页面|列表)",
             m.group(1).strip(),
             maxsplit=1,
         )[0]
@@ -177,16 +197,66 @@ def extract_target_app_names(goal: str) -> list[str]:
     return found
 
 
+def extract_explicit_launch_app_names(goal: str, *, first_clause_only: bool = False) -> list[str]:
+    """Extract only apps paired directly with explicit launch/switch verbs (not topic nouns)."""
+    if not goal:
+        return []
+    text = re.split(r"(?:然后|接着|之后|随后|;|；)", goal, maxsplit=1)[0] if first_clause_only else goal
+    found: list[str] = []
+
+    def _add(raw_name: str) -> None:
+        clean = raw_name.strip().strip("\"'“”‘’()[]")
+        if not clean or len(clean) > 24:
+            return
+        if clean.lower() in GENERIC_NON_APP_TARGETS or _NON_APP_FRAGMENT_RE.match(clean):
+            return
+        if clean.endswith(("笔记", "会话", "权限", "记录", "菜单", "弹窗", "按钮", "开关")):
+            return
+        if clean not in found:
+            found.append(clean)
+
+    for m in re.finditer(
+        r"(?:打开|启动|切换到|回到)\s*(?:[\"“「『']\s*)?([^\s，,。；;、\"”」』']+)",
+        text,
+    ):
+        raw = re.split(
+            r"(?:并|然后|再|去|在|里|中|上|的|搜索框|输入框|文本框|编辑框|搜索|搜|查找|查看|进入|分享|发送|点击|打开|输入|填写|写入|新建|创建|记录|读取|选择|找到|看到|首页|主页|页面|列表)",
+            m.group(1).strip(),
+            maxsplit=1,
+        )[0]
+        _add(raw)
+
+    for m in re.finditer(
+        r"\b(?:open|launch|start|switch\s+to|go\s+to)\s+([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff\s._-]{0,22}?)(?=\s+(?:and|then|to|in|on|for|app)\b|[,.;!?]|$)",
+        text,
+        re.IGNORECASE,
+    ):
+        _add(m.group(1))
+
+    return found
+
+
 def extract_target_app_name(goal: str) -> str | None:
     """Extract primary target app name from Chinese or English goal phrases."""
     names = extract_target_app_names(goal)
     return names[0] if names else None
 
 
+_HEADLESS_SYSTEM_BUNDLE_SUFFIXES: tuple[str, ...] = (
+    "settingsdata",
+    "mediadata",
+    "contactsdata",
+    "telephonydata",
+    "calendarprovider",
+)
+
+
 def resolve_target_app_bundle(
     driver: Any,
     app_query: str,
     installed_apps: list[str],
+    *,
+    allow_device_scan: bool = True,
 ) -> str | None:
     """Deterministically resolve an app name to an installed HarmonyOS bundle via aliases or driver."""
     if not app_query:
@@ -201,14 +271,22 @@ def resolve_target_app_bundle(
     best_score = 0
     for b in installed_apps:
         b_low = b.lower()
-        if b_low.startswith("com.atomicservice."):
+        if b_low.startswith("com.atomicservice.") or b_low.endswith(_HEADLESS_SYSTEM_BUNDLE_SUFFIXES):
             continue
-        score = sum(2 if tok == b_low else 1 for tok in set(alias_tokens) if tok and tok in b_low)
+        segs = set(b_low.split("."))
+        score = sum(
+            6 if (tok == b_low or tok in segs) else 1
+            for tok in set(alias_tokens)
+            if tok and tok in b_low
+        )
         if score > best_score:
             best_score = score
             best_bundle = b
     if best_bundle:
         return best_bundle
+
+    if not allow_device_scan:
+        return None
 
     finder = getattr(driver, "find_app_bundle", None)
     if callable(finder):
@@ -217,6 +295,50 @@ def resolve_target_app_bundle(
         except TypeError:
             return finder(app_query)
     return None
+
+
+def probe_missing_system_bundles(
+    driver: Any,
+    target_app_names: list[str],
+    installed_apps: list[str],
+) -> list[str]:
+    """Targeted 1-shot lookup for standard HarmonyOS system bundles omitted by `list_apps()`."""
+    if not target_app_names or not installed_apps:
+        return installed_apps
+    probe_fn = getattr(driver, "_get_bundle_meta", None)
+    if not callable(probe_fn):
+        return installed_apps
+
+    out = list(installed_apps)
+    existing = set(out)
+    low_existing = [b.lower() for b in out if not b.startswith("com.atomicservice.")]
+    for app_name in target_app_names:
+        q_low = app_name.strip().lower()
+        syns = [
+            s.lower()
+            for k, vals in BILINGUAL_SYNONYMS.items()
+            if k == q_low or k in q_low or q_low in k
+            for s in vals
+            if s.isascii() and "." not in s
+        ]
+        if not syns or any(any(s in b.split(".") for b in low_existing) for s in syns):
+            continue
+        for syn in syns[:2]:
+            for prefix in ("com.huawei.hmos.", "com.ohos."):
+                cand = f"{prefix}{syn}"
+                if cand in existing:
+                    continue
+                try:
+                    meta = str(probe_fn(cand) or "")
+                except Exception:
+                    meta = ""
+                low_meta = meta.lower()
+                if meta and "failed to get information" not in low_meta and "error:" not in low_meta:
+                    out.append(cand)
+                    existing.add(cand)
+                    low_existing.append(cand.lower())
+                    break
+    return out
 
 
 def extract_goal_terms(goal: str) -> set[str]:
@@ -271,3 +393,28 @@ def is_multi_phase_goal(goal: str) -> bool:
         re.search(r"\b(?:first\b.+\bthen|and\s+then|after\s+that|finally)\b", goal, re.IGNORECASE)
     )
     return zh_multi or en_multi
+
+
+_NEEDS_PLAN_CUE_RE = re.compile(
+    r"(?:提取|记录|读取|对比|汇总|统计|计算|复制|粘贴|剪切板|剪贴板|长按|全选|写进|写入|新建|创建|"
+    r"查看.{0,12}(?:名称|电量|版本|股价|价格|余额|状态|详情|内容|信息)|"
+    r"\d+\s*(?:条|个|次|篇|分钟|秒)|"
+    r"\b(?:extract|record|compare|summarize|calculate|copy|paste|clipboard|long[_\s-]*press|write|compose)\b|"
+    r"\b\d+\s*(?:videos?|items?|posts?|times?)\b)",
+    re.IGNORECASE,
+)
+
+
+def needs_llm_plan(goal: str, target_app_names: list[str] | None = None) -> bool:
+    """Return True only when the goal requires multi-phase, cross-app, loop, or cognitive planning.
+
+    Simple single-app navigation/search goals skip upfront `llm.plan()` to save a full LLM
+    round-trip and let deterministic `start_app` + System One (Jev) drive directly.
+    """
+    if not goal:
+        return False
+    if is_multi_phase_goal(goal):
+        return True
+    if target_app_names and len(target_app_names) >= 2:
+        return True
+    return bool(_NEEDS_PLAN_CUE_RE.search(goal))

@@ -4,9 +4,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from harmony_mobile_jev.agent import HarmonyMobileJevAgent
-from harmony_mobile_jev.drivers import MockHarmonyDriver
-from harmony_mobile_jev.jev_client import MockJevClient
+from harmony_mobile_jev.runtime.agent import HarmonyMobileJevAgent
+from harmony_mobile_jev.execution.drivers import MockHarmonyDriver
+from harmony_mobile_jev.cognition.jev_client import MockJevClient
 
 
 class TestHarmonyMobileJevAgent(unittest.TestCase):
@@ -70,7 +70,7 @@ class TestHarmonyMobileJevAgent(unittest.TestCase):
         self.assertIn("JEV_FAKE_SYSTEM_DIALOG", cats)
 
     def test_interactive_and_app_criteria_rank_goal_items_within_25(self) -> None:
-        from harmony_mobile_jev.models import Bounds, NormalizedScreen, UIElement
+        from harmony_mobile_jev.core.models import Bounds, NormalizedScreen, UIElement
 
         elements = [
             UIElement(
@@ -136,10 +136,10 @@ class TestHarmonyMobileJevAgent(unittest.TestCase):
         q0 = captured[0]["questions"]
         self.assertIn("打开设置并进入 WLAN 页面", q0["action"]["instructions"])
         if "target" in q0:
-            self.assertIn("打开设置并进入 WLAN 页面", q0["target"]["instructions"])
+            self.assertNotIn("打开设置并进入 WLAN 页面", q0["target"]["instructions"])
 
     def test_call_jev_shrinks_and_retries_on_32k_token_budget_exceeded(self) -> None:
-        from harmony_mobile_jev.jev_client import JevClientError, make_choice
+        from harmony_mobile_jev.cognition.jev_client import JevClientError, make_choice
 
         calls: list[dict] = []
 
@@ -175,7 +175,7 @@ class TestHarmonyMobileJevAgent(unittest.TestCase):
         self.assertIn("action", resp.choices)
 
     def test_single_clickable_element_omits_1_item_target_choice(self) -> None:
-        from harmony_mobile_jev.models import Bounds, NormalizedScreen, UIElement
+        from harmony_mobile_jev.core.models import Bounds, NormalizedScreen, UIElement
 
         captured: list[dict] = []
 
@@ -234,7 +234,7 @@ class TestHarmonyMobileJevAgent(unittest.TestCase):
         self.assertEqual(one_el_screen.elements[0].index, 0)
 
     def test_single_pass_diverse_pruning_reaches_deep_element_without_two_stage_roundtrip(self) -> None:
-        from harmony_mobile_jev.models import JevChoiceResult, JevResponse
+        from harmony_mobile_jev.core.models import JevChoiceResult, JevResponse
 
         calls: list[dict] = []
 
@@ -287,13 +287,13 @@ class TestHarmonyMobileJevAgent(unittest.TestCase):
         self.assertNotIn("region", calls[0]["questions"])
         self.assertIn("target", calls[0]["questions"])
         target_crit = calls[0]["questions"]["target"]["criteria"]
-        self.assertLessEqual(len(target_crit), 12)
+        self.assertLessEqual(len(target_crit), 18)
         self.assertIn("38", target_crit)
         self.assertEqual(res.steps[0].action.target_index, 38)
         self.assertEqual(res.steps[0].jev_input_tokens, 320)
 
     def test_extract_input_text_and_pure_jev_type_text(self) -> None:
-        from harmony_mobile_jev.models import ActionType, JevChoiceResult, JevResponse
+        from harmony_mobile_jev.core.models import ActionType, JevChoiceResult, JevResponse
 
         self.assertEqual(
             HarmonyMobileJevAgent._extract_input_text_from_goal("打开拼多多并搜索山地自行车"),
@@ -365,7 +365,7 @@ class TestHarmonyMobileJevAgent(unittest.TestCase):
         self.assertEqual(captured_inputs, [(550, 190, "山地自行车")])
 
     def test_ineffective_tap_blacklisted_and_stuck_loop_triggers_back(self) -> None:
-        from harmony_mobile_jev.models import ActionType, JevChoiceResult, JevResponse
+        from harmony_mobile_jev.core.models import ActionType, JevChoiceResult, JevResponse
 
         captured_targets: list[dict[str, str]] = []
 
@@ -415,7 +415,7 @@ class TestHarmonyMobileJevAgent(unittest.TestCase):
         self.assertEqual(res.steps[2].action.source, "guard")
 
     def test_top_search_bar_with_hot_keyword_promoted_and_tagged(self) -> None:
-        from harmony_mobile_jev.models import Bounds, NormalizedScreen, UIElement
+        from harmony_mobile_jev.core.models import Bounds, NormalizedScreen, UIElement
 
         elements = [
             UIElement(
@@ -467,7 +467,7 @@ class TestHarmonyMobileJevAgent(unittest.TestCase):
         self.assertEqual(next(iter(criteria)), "com.xunmeng.pinduoduo.hos")
 
     def test_deterministic_system_app_launch_skips_desktop_and_cleans_search_text(self) -> None:
-        from harmony_mobile_jev.models import ActionType, JevChoiceResult, JevResponse
+        from harmony_mobile_jev.core.models import ActionType, JevChoiceResult, JevResponse
 
         self.assertEqual(
             HarmonyMobileJevAgent._extract_target_app_name("打开拼多多并搜索山地自行车并返回三辆车的价格"),

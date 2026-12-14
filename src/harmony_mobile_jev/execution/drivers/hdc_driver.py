@@ -12,13 +12,25 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .base import resolve_app_bundle_with_lookup
+
 
 class HdcError(RuntimeError):
     """Raised when an `hdc` command fails."""
 
 
+_AUXILIARY_FG_BUNDLES = frozenset({
+    "com.huawei.shell_assistant",
+    "com.ohos.systemui",
+    "com.ohos.sceneboard",
+    "com.ohos.launcher",
+    "com.huawei.hmos.launcher",
+})
+
+
 def parse_foreground_from_aa_dump(out: str) -> tuple[str, str]:
-    """Parse active `#FOREGROUND` mission (bundle, ability) from `aa dump -l` output."""
+    """Parse active `#FOREGROUND` mission (bundle, ability), preferring real app missions over shell hosts."""
+    candidates: list[tuple[str, str]] = []
     for block in re.split(r"(?=Mission ID #|AbilityRecord ID #)", out):
         if not re.search(r"state\s+#FOREGROUND", block, re.IGNORECASE):
             continue
@@ -27,8 +39,12 @@ def parse_foreground_from_aa_dump(out: str) -> tuple[str, str]:
         if m_bundle:
             bundle = m_bundle.group(1).strip()
             ability = m_ability.group(1).strip() if m_ability else ""
+            if bundle:
+                candidates.append((bundle, ability))
+    for bundle, ability in candidates:
+        if bundle not in _AUXILIARY_FG_BUNDLES:
             return bundle, ability
-    return "com.ohos.sceneboard", "MainAbility"
+    return candidates[0] if candidates else ("", "")
 
 
 def resolve_main_ability_from_meta(raw: str) -> str | None:
@@ -154,10 +170,16 @@ class HdcUitestDriver:
             local_file = Path(tmpdir) / "layout.json"
             self._run(["file", "recv", self.REMOTE_LAYOUT_PATH, str(local_file)])
             raw = local_file.read_text(encoding="utf-8", errors="replace")
-        return json.loads(raw)
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise HdcError(f"Corrupted or truncated dumpLayout JSON: {exc}") from exc
+        if not isinstance(parsed, dict) or not parsed:
+            raise HdcError("Empty layout JSON returned by uitest dumpLayout")
+        return parsed
 
     def dump_layout(self) -> dict[str, Any]:
-        self._shell(f"uitest dumpLayout -p {self.REMOTE_LAYOUT_PATH}")
+        self._shell(f"rm -f {self.REMOTE_LAYOUT_PATH} && uitest dumpLayout -p {self.REMOTE_LAYOUT_PATH}")
         return self._recv_remote_layout()
 
     def observe_snapshot(self) -> tuple[str, str, dict[str, Any]]:
@@ -168,16 +190,18 @@ class HdcUitestDriver:
         ):
             marker = "__HMJEV_SPLIT__"
             combined = self._shell(
-                f"aa dump -l; echo {marker}; uitest dumpLayout -p {self.REMOTE_LAYOUT_PATH}",
+                f"aa dump -l; echo {marker}; rm -f {self.REMOTE_LAYOUT_PATH} && uitest dumpLayout -p {self.REMOTE_LAYOUT_PATH}",
                 check=False,
             )
             if marker in combined:
                 aa_out, _, dump_out = combined.partition(marker)
                 fg_bundle, fg_ability = parse_foreground_from_aa_dump(aa_out)
                 if "error" in dump_out.lower() and "saved" not in dump_out.lower():
-                    # Retry clean dumpLayout once if uitest printed a transient error
                     return fg_bundle, fg_ability, self.dump_layout()
-                return fg_bundle, fg_ability, self._recv_remote_layout()
+                try:
+                    return fg_bundle, fg_ability, self._recv_remote_layout()
+                except HdcError:
+                    return fg_bundle, fg_ability, self.dump_layout()
         fg_bundle, fg_ability = self.get_foreground_app()
         return fg_bundle, fg_ability, self.dump_layout()
 
@@ -195,22 +219,12 @@ class HdcUitestDriver:
     def find_app_bundle(self, app_query: str, installed_apps: list[str] | None = None) -> str | None:
         """Query HarmonyOS `bm dump -n` labels for third-party bundles when alias match misses."""
         q = app_query.strip().lower()
-        if not q:
-            return None
         bundles = installed_apps if installed_apps is not None else self.list_installed_apps()
-        third_party = [
-            b for b in bundles
-            if not b.startswith(("com.atomicservice.", "com.ohos.", "com.huawei.ohos."))
-        ]
-        # Fast path: substring match against bundle names first (zero shell calls)
-        for b in third_party:
-            if q in b.lower():
-                return b
-        # Slow path: cached `bm dump -n` metadata label match
-        for b in third_party:
-            if match_bundle_label_in_meta(self._get_bundle_meta(b), q):
-                return b
-        return None
+        return resolve_app_bundle_with_lookup(
+            q,
+            bundles,
+            label_lookup=lambda b: match_bundle_label_in_meta(self._get_bundle_meta(b), q),
+        )
 
     def start_app(self, bundle_name: str, ability_name: str = "EntryAbility") -> None:
         b = shlex.quote(bundle_name)
@@ -219,7 +233,11 @@ class HdcUitestDriver:
         if "error:" in out.lower() or "failed" in out.lower():
             resolved = self._resolve_main_ability(bundle_name)
             if resolved and resolved != ability_name:
-                self._shell(f"aa start -b {b} -a {shlex.quote(resolved)}", check=False)
+                out2 = self._shell(f"aa start -b {b} -a {shlex.quote(resolved)}", check=False)
+                if "error:" not in out2.lower() and "failed" not in out2.lower():
+                    return
+                out = out2
+            raise HdcError(f"Failed to start {bundle_name}: {out.strip()}")
 
     def force_stop_app(self, bundle_name: str) -> None:
         b = shlex.quote(bundle_name)
@@ -275,9 +293,16 @@ class HdcUitestDriver:
 
     def screenshot(self, save_path: Path) -> Path | None:
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        self._shell(f"uitest screenCap -p {self.REMOTE_SCREENSHOT_PATH}", check=False)
+        if save_path.exists():
+            save_path.unlink()
+        cap_out = self._shell(
+            f"rm -f {self.REMOTE_SCREENSHOT_PATH} && uitest screenCap -p {self.REMOTE_SCREENSHOT_PATH}",
+            check=False,
+        )
+        if "error" in cap_out.lower() and "saved" not in cap_out.lower():
+            return None
         try:
             self._run(["file", "recv", self.REMOTE_SCREENSHOT_PATH, str(save_path)])
-            return save_path if save_path.exists() else None
+            return save_path if (save_path.is_file() and save_path.stat().st_size > 0) else None
         except HdcError:
             return None

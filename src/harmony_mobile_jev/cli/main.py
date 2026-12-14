@@ -485,6 +485,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         step_delay_sec=0.0 if is_mock else args.delay,
         capture_screenshots=capture_screenshots,
         jev_images=jev_images,
+        allow_ondemand_screenshots=(_resolve_vision(args) is not False),
         trace_dir=trace_dir,
         on_event=console.handle_event,
         auto_launch_app=not is_mock,
@@ -495,7 +496,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         session.clear()
         if not bool(getattr(args, "quiet", False)):
             print("🧹 已清空历史会话，以全新上下文开始执行")
-    elif (session.turns_executed > 0 or session.session_memory.items) and not bool(getattr(args, "quiet", False)):
+    elif (
+        session.should_inherit_context(goal)
+        and (session.turns_executed > 0 or session.session_memory.items)
+        and not bool(getattr(args, "quiet", False))
+    ):
         print(
             f"🧠 继承跨次会话上下文: turns={session.turns_executed} | "
             f"summary={len(session.rolling_summary)} chars | "
@@ -543,6 +548,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         step_delay_sec=0.0 if is_mock else args.delay,
         capture_screenshots=capture_screenshots,
         jev_images=jev_images,
+        allow_ondemand_screenshots=(_resolve_vision(args) is not False),
         trace_dir=trace_dir,
         on_event=console.handle_event,
         auto_launch_app=not is_mock,

@@ -9,6 +9,7 @@ import io
 import json
 import tempfile
 import time
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -16,11 +17,9 @@ from typing import Any, Callable
 from ..cognition.context_manager import MobileContextManager
 from ..cognition.criteria import (
     build_app_criteria,
-    build_interactive_buckets,
     build_interactive_criteria,
     is_top_search_candidate,
     rank_installed_apps_for_llm,
-    should_use_hierarchical_target,
     shrink_for_token_budget,
 )
 from ..cognition.jev_client import JevClient, JevClientError
@@ -83,6 +82,7 @@ class HarmonyMobileJevAgent:
         step_delay_sec: float = 0.25,
         capture_screenshots: bool = False,
         jev_images: bool = False,
+        allow_ondemand_screenshots: bool = True,
         trace_dir: Path | None = None,
         noul_threshold: float = 0.75,
         on_event: Callable[[dict[str, Any]], None] | None = None,
@@ -115,6 +115,7 @@ class HarmonyMobileJevAgent:
         self.capture_screenshots = (
             capture_screenshots or jev_images or (brain in {"grid_vlm", "ocr_hybrid"})
         )
+        self.allow_ondemand_screenshots = bool(allow_ondemand_screenshots)
         self.trace_dir = trace_dir
         self.noul_threshold = noul_threshold
         self.on_event = on_event
@@ -135,6 +136,20 @@ class HarmonyMobileJevAgent:
         self.router = EscalationRouter()
         self.executor = ActionExecutor(driver, default_step_delay_sec=step_delay_sec)
         self._ondemand_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._llm_accepts_var_kw, self._llm_decide_param_names = self._inspect_llm_decide_params(
+            llm_client
+        )
+
+    @staticmethod
+    def _inspect_llm_decide_params(llm_client: LLMClient | None) -> tuple[bool, frozenset[str]]:
+        if llm_client is None:
+            return False, frozenset()
+        try:
+            params = inspect.signature(llm_client.decide).parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            return accepts_var_kw, frozenset(params.keys())
+        except (TypeError, ValueError):
+            return False, frozenset()
 
     # ------------------------------------------------------------------
     # Public Execution Entrypoints
@@ -249,6 +264,8 @@ class HarmonyMobileJevAgent:
             self._ondemand_tmp_dir = None
 
     def _capture_ondemand_screenshot(self, step: int) -> str | None:
+        if not self.allow_ondemand_screenshots and not self.capture_screenshots:
+            return None
         if self.trace_dir is not None:
             path = self.trace_dir / "screenshots" / f"step_{step:02d}_fallback.png"
         else:
@@ -302,6 +319,7 @@ class HarmonyMobileJevAgent:
             llm_tokens=llm_in_tok + llm_out_tok,
         )
         executed, exec_ms, err = self._execute_action(action, screen)
+        target_label = target_el.to_jev_label(max_text_len=14) if target_el is not None else ""
         trace = StepTrace(
             step=step_num,
             timestamp=datetime.now(timezone.utc).isoformat(),
@@ -321,6 +339,7 @@ class HarmonyMobileJevAgent:
             sanitizer_alerts=list(screen.sanitizer_alerts),
             screenshot_path=shot_path,
             error=err,
+            target_label=target_label,
         )
         steps.append(trace)
         if self.trace_dir is not None:
@@ -328,8 +347,8 @@ class HarmonyMobileJevAgent:
                 self.trace_dir.mkdir(parents=True, exist_ok=True)
                 with (self.trace_dir / "trace.jsonl").open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(trace.to_dict(), ensure_ascii=False) + "\n")
-            except Exception:
-                pass
+            except Exception as exc:
+                warnings.warn(f"Failed to append trace.jsonl step {step_num}: {exc}", RuntimeWarning, stacklevel=2)
         self._emit(
             "tool_result",
             step=step_num,
@@ -358,7 +377,8 @@ class HarmonyMobileJevAgent:
                 rgb.save(buf, format="JPEG", quality=80)
                 b64 = base64.b64encode(buf.getvalue()).decode("ascii")
                 return [f"data:image/jpeg;base64,{b64}"]
-        except Exception:
+        except Exception as exc:
+            warnings.warn(f"Failed to encode screenshot {shot_path} for Jev: {exc}", RuntimeWarning, stacklevel=2)
             return None
 
     def _call_jev(
@@ -400,10 +420,15 @@ class HarmonyMobileJevAgent:
     ) -> tuple[AgentAction, LLMDecision]:
         assert self.llm is not None
         ranked_apps = (
-            rank_installed_apps_for_llm(installed_apps, goal, limit=12)
+            rank_installed_apps_for_llm(installed_apps, goal, limit=25)
             if installed_apps
             else None
         )
+        mem_snap = working_memory.snapshot() if working_memory is not None else None
+        if working_memory is not None and working_memory.text_bindings:
+            mem_snap = list(mem_snap or []) + [
+                f"[bind]{k}={v}" for k, v in working_memory.text_bindings.items()
+            ]
         mob_state = self.context_manager.prepare_llm_state(
             mode=mode,
             goal=goal,
@@ -413,7 +438,7 @@ class HarmonyMobileJevAgent:
             launcher_bundles=self.LAUNCHER_BUNDLES,
             expected_app_bundles=expected_app_bundles,
             hybrid_hint=hybrid_hint,
-            working_memory=working_memory.snapshot() if working_memory is not None else None,
+            working_memory=mem_snap,
             plan_steps=plan_steps,
             role=role,
             session_summary=session_summary or self._active_session_summary,
@@ -427,30 +452,41 @@ class HarmonyMobileJevAgent:
             "screenshot_path": Path(shot_path) if shot_path else None,
             "hybrid_hint": mob_state.hybrid_hint,
         }
-        try:
-            sig = inspect.signature(self.llm.decide)
-            params = sig.parameters
-            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            if working_memory is not None and (accepts_var_kw or "working_memory" in params):
-                kwargs["working_memory"] = mob_state.working_memory
-            if mob_state.plan_steps is not None and (accepts_var_kw or "plan_steps" in params):
-                kwargs["plan_steps"] = mob_state.plan_steps
-            if accepts_var_kw or "force_vision" in params:
-                kwargs["force_vision"] = force_vision
-            if accepts_var_kw or "role" in params:
-                kwargs["role"] = mob_state.role
-            if mob_state.app_hints and (accepts_var_kw or "app_hints" in params):
-                kwargs["app_hints"] = mob_state.app_hints
-            if mob_state.session_summary and (accepts_var_kw or "session_summary" in params):
-                kwargs["session_summary"] = mob_state.session_summary
-            if accepts_var_kw or "max_context_chars" in params:
-                kwargs["max_context_chars"] = self.context_manager.max_prompt_chars
-        except (TypeError, ValueError):
-            pass
+        accepts_var_kw = self._llm_accepts_var_kw
+        params = self._llm_decide_param_names
+        if working_memory is not None and (accepts_var_kw or "working_memory" in params):
+            kwargs["working_memory"] = mob_state.working_memory
+        if mob_state.plan_steps is not None and (accepts_var_kw or "plan_steps" in params):
+            kwargs["plan_steps"] = mob_state.plan_steps
+        if accepts_var_kw or "force_vision" in params:
+            kwargs["force_vision"] = force_vision
+        if accepts_var_kw or "role" in params:
+            kwargs["role"] = mob_state.role
+        if mob_state.app_hints and (accepts_var_kw or "app_hints" in params):
+            kwargs["app_hints"] = mob_state.app_hints
+        if mob_state.session_summary and (accepts_var_kw or "session_summary" in params):
+            kwargs["session_summary"] = mob_state.session_summary
+        if accepts_var_kw or "max_context_chars" in params:
+            kwargs["max_context_chars"] = self.context_manager.max_prompt_chars
 
         dec = self.llm.decide(**kwargs)
         if working_memory is not None and dec.memory:
             working_memory.update(dec.memory)
+        dec_bindings = getattr(dec, "text_bindings", None)
+        if working_memory is not None and dec_bindings:
+            working_memory.bind_texts(dec_bindings)
+        if (
+            working_memory is not None
+            and dec.action == ActionType.TAP.value
+            and dec.target_index is None
+            and dec.tap_xy is not None
+        ):
+            working_memory.add_coord_hint(
+                screen.foreground_bundle,
+                dec.reasoning or "tap_xy",
+                dec.tap_xy[0],
+                dec.tap_xy[1],
+            )
         if working_memory is not None:
             self._last_run_memory = working_memory.snapshot()
 
@@ -541,17 +577,60 @@ class HarmonyMobileJevAgent:
         return None
 
     @staticmethod
-    def _compact_recent_actions_for_jev(steps: list[StepTrace], limit: int = 2) -> list[dict[str, Any]]:
+    def _compact_recent_actions_for_jev(
+        steps: list[StepTrace],
+        limit: int = 2,
+        *,
+        current_fingerprint: str = "",
+        current_element_count: int | None = None,
+        current_bundle: str = "",
+    ) -> list[dict[str, Any]]:
+        if not steps or limit <= 0:
+            return []
+        obs_ids: dict[str, str] = {}
+
+        def _obs_tag(fp: str) -> str:
+            if not fp:
+                return ""
+            if fp not in obs_ids:
+                obs_ids[fp] = f"o{len(obs_ids) + 1}"
+            return obs_ids[fp]
+
+        for s_all in steps:
+            _obs_tag(s_all.screen_fingerprint)
+        if current_fingerprint:
+            _obs_tag(current_fingerprint)
+
+        start_idx = max(0, len(steps) - limit)
         out: list[dict[str, Any]] = []
-        for s in steps[-limit:]:
+        for i in range(start_idx, len(steps)):
+            s = steps[i]
             entry: dict[str, Any] = {
                 "src": s.action.source,
                 "action": s.action.action.value,
             }
             if s.action.target_index is not None:
                 entry["idx"] = s.action.target_index
+            if s.target_label:
+                entry["target"] = s.target_label[:14]
             if s.action.action == ActionType.TYPE_TEXT and s.action.text:
                 entry["text"] = s.action.text[:12]
+            has_next = i + 1 < len(steps)
+            next_fp = steps[i + 1].screen_fingerprint if has_next else current_fingerprint
+            next_cnt = steps[i + 1].element_count if has_next else current_element_count
+            next_bnd = steps[i + 1].foreground_bundle if has_next else current_bundle
+            o_prev = _obs_tag(s.screen_fingerprint)
+            o_next = _obs_tag(next_fp)
+            if o_prev and o_next:
+                entry["obs"] = f"{o_prev}->{o_next}"
+            if not s.executed:
+                entry["effect"] = "failed"
+            elif next_fp and s.action.action != ActionType.WAIT:
+                entry["effect"] = "same" if next_fp == s.screen_fingerprint else "changed"
+                if next_bnd and s.foreground_bundle and next_bnd != s.foreground_bundle:
+                    entry["delta"] = f"app:{next_bnd.split('.')[-1]}"
+                elif next_cnt is not None and next_fp != s.screen_fingerprint:
+                    entry["delta"] = f"el:{s.element_count}->{next_cnt}"
             out.append(entry)
         return out
 
@@ -586,13 +665,6 @@ class HarmonyMobileJevAgent:
 
     def _build_interactive_criteria(self, *args: Any, **kwargs: Any) -> dict[str, str]:
         return build_interactive_criteria(*args, **kwargs)
-
-    def _should_use_hierarchical_target(self, *args: Any, **kwargs: Any) -> bool:
-        return should_use_hierarchical_target(*args, **kwargs)
-
-    @staticmethod
-    def _build_interactive_buckets(*args: Any, **kwargs: Any) -> tuple[dict[str, str], dict[str, list[UIElement]]]:
-        return build_interactive_buckets(*args, **kwargs)
 
     def _build_app_criteria(self, *args: Any, **kwargs: Any) -> dict[str, str]:
         return build_app_criteria(*args, **kwargs)

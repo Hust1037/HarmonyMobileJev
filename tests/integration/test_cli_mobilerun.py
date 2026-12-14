@@ -10,11 +10,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from harmony_mobile_jev.agent import HarmonyMobileJevAgent
+from harmony_mobile_jev.runtime.agent import HarmonyMobileJevAgent
 from harmony_mobile_jev.cli import _resolve_brain, build_parser, main
-from harmony_mobile_jev.config import apply_runtime_config, load_user_config, mask_secret
-from harmony_mobile_jev.drivers import MockHarmonyDriver
-from harmony_mobile_jev.jev_client import MockJevClient
+from harmony_mobile_jev.core.config import apply_runtime_config, load_user_config, mask_secret
+from harmony_mobile_jev.execution.drivers import MockHarmonyDriver
+from harmony_mobile_jev.cognition.jev_client import MockJevClient
 
 
 class TestMobilerunCli(unittest.TestCase):
@@ -220,8 +220,8 @@ class TestMobilerunCli(unittest.TestCase):
         import sys
 
         with patch.dict(sys.modules, {"PIL": None, "PIL.Image": None, "PIL.ImageDraw": None, "PIL.ImageFont": None}):
-            import harmony_mobile_jev.grid_overlay as grid_mod
-            import harmony_mobile_jev.ocr_extractor as ocr_mod
+            import harmony_mobile_jev.perception.grid_overlay as grid_mod
+            import harmony_mobile_jev.perception.ocr_extractor as ocr_mod
 
             importlib.reload(grid_mod)
             importlib.reload(ocr_mod)

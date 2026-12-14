@@ -9,13 +9,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..cognition.router import WorkingMemory
+from ..core.intent import extract_target_app_names
 from ..core.models import RunResult
+
+_CONTINUATION_RE = re.compile(
+    r"(?:继续|接着|顺便|再(?:看|查|搜|点|发|写|打开)|刚才|上面|下面|向下|向上|左滑|右滑|"
+    r"返回|上一页|之前|上一个|上次|那个|这些|把结果|它|"
+    r"\b(?:continue|again|previous|last|then|that|it|follow\s*up|scroll|back)\b)",
+    re.IGNORECASE,
+)
 
 if TYPE_CHECKING:
     from .agent import HarmonyMobileJevAgent
@@ -34,9 +43,9 @@ def resolve_session_path(session_path: Path | None = None) -> Path:
 
 
 def _read_session_payload(path: Path, ttl_sec: float = DEFAULT_SESSION_TTL_SEC) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
     try:
+        if not path.is_file():
+            return None
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
@@ -173,17 +182,41 @@ class HarmonyChatSession:
         self.session_memory = WorkingMemory(max_items=self.session_memory.max_items)
         self.turns_executed = 0
         self.updated_at = 0.0
-        if self._resolved_session_path is not None and self._resolved_session_path.is_file():
+        if self._resolved_session_path is not None:
             try:
-                self._resolved_session_path.unlink()
+                if self._resolved_session_path.is_file():
+                    self._resolved_session_path.unlink()
             except Exception:
                 pass
 
+    def should_inherit_context(self, new_goal: str) -> bool:
+        """Scope cross-run memory to related/follow-up tasks so unrelated tasks stay clean."""
+        if not (self.recent_turns or self.rolling_summary or self.session_memory.items):
+            return False
+        clean_new = new_goal.strip()
+        # Re-running the exact same standalone goal should not inherit stale extracted answers
+        if self.recent_turns and clean_new == str(self.recent_turns[-1].get("goal", "")).strip():
+            return False
+        if _CONTINUATION_RE.search(clean_new):
+            return True
+        new_apps = {a.lower() for a in extract_target_app_names(clean_new)}
+        if not new_apps:
+            return False
+        prev_apps: set[str] = set()
+        if self.recent_turns:
+            prev_apps = {a.lower() for a in extract_target_app_names(str(self.recent_turns[-1].get("goal", "")))}
+        return bool(new_apps & prev_apps)
+
     def run_turn(self, user_goal: str, *, start_bundle: str | None = None) -> RunResult:
         clean_goal = user_goal.strip()
+        inherit = self.should_inherit_context(clean_goal)
+        if not inherit:
+            self.recent_turns.clear()
+            self.rolling_summary = ""
+            self.session_memory = WorkingMemory(max_items=self.session_memory.max_items)
         self.turns_executed += 1
-        ctx_str = self.build_session_context()
-        mem_snapshot = self.session_memory.snapshot()
+        ctx_str = self.build_session_context() if inherit else ""
+        mem_snapshot = self.session_memory.snapshot() if inherit else []
 
         res = self.agent.run_goal(
             goal=clean_goal,

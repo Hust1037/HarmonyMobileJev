@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -115,6 +116,16 @@ class TestJevPruningAndDrivers(unittest.TestCase):
             # Serialized JSON stays ultra-compact (<1.2KB even before Bocha expansion)
             payload_chars = len(json.dumps(call, ensure_ascii=False))
             self.assertLess(payload_chars, 1200)
+            # Clickable targets in questions["target"] must not be duplicated into state["screen"]
+            if "target" in qs:
+                target_keys = set(qs["target"]["criteria"].keys())
+                screen_lines = st["screen"].splitlines()[1:]
+                for line in screen_lines:
+                    # Editable inputs may appear in screen context; non-editable targets must not repeat
+                    if "|in]" not in line:
+                        m = re.match(r"^\[(\d+)\]", line.strip())
+                        if m:
+                            self.assertNotIn(m.group(1), target_keys)
 
     def test_hmdriver2_app_label_lookup_and_main_ability_fallback(self) -> None:
         class FakeHmDriver:
@@ -126,6 +137,7 @@ class TestJevPruningAndDrivers(unittest.TestCase):
                 return [
                     "com.atomicservice.001",
                     "com.huawei.hmos.settings",
+                    "com.placeholder.resapp",
                     "com.niche.hiddenapp",
                     "com.demo.ledger",
                 ]
@@ -133,6 +145,8 @@ class TestJevPruningAndDrivers(unittest.TestCase):
             def get_app_info(self, bundle_name: str):
                 if bundle_name == "com.demo.ledger":
                     return {"label": "随手记账本"}
+                if bundle_name == "com.placeholder.resapp":
+                    return {"label": "$string:app_name"}
                 return {}
 
             def shell(self, cmd: str):
@@ -160,8 +174,9 @@ class TestJevPruningAndDrivers(unittest.TestCase):
 
         # 1. Native get_app_info lookup
         self.assertEqual(adapter.find_app_bundle("随手记账本"), "com.demo.ledger")
-        # 2. Cached bm dump -n label lookup
+        # 2. Cached bm dump -n label lookup (and skip redundant shell bm dump when get_app_info returned $string:...)
         self.assertEqual(adapter.find_app_bundle("极速小众工具"), "com.niche.hiddenapp")
+        self.assertFalse(any("com.placeholder.resapp" in cmd for cmd in fake.shell_calls))
         shell_count_after_first = len(fake.shell_calls)
         self.assertEqual(adapter.find_app_bundle("极速小众工具"), "com.niche.hiddenapp")
         self.assertEqual(len(fake.shell_calls), shell_count_after_first)

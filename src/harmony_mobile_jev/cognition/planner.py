@@ -10,9 +10,51 @@ single-step UI execution (owned by System One Jev):
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+
+# Universal meta-placeholder patterns (not tied to any specific app) that planners
+# sometimes fabricate when a dynamic input slot is not yet known.
+_PLACEHOLDER_INPUT_RE = re.compile(
+    r"^(?:"
+    r"(?:商品|搜索|目标|待输入|待确认|未知|动态)?(?:关键词|关键字|内容|文本|数据|信息|名称|词)"
+    r"|(?:从|来自)?(?:备忘录|剪切板|剪贴板|上一步|记忆)(?:中|里)?(?:的)?.*$"
+    r"|(?:keyword|query|search\s*term|placeholder|clipboard|from\s+notes?|tbd|xxx)"
+    r"|<[^>]{1,30}>|\[[^\]]{1,30}\]"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def is_ungrounded_placeholder_text(
+    text: str | None,
+    goal: str,
+    memory_items: list[str] | None = None,
+) -> bool:
+    """Return True when `text` is a meta-placeholder rather than a literal grounded value."""
+    if not text or not text.strip():
+        return True
+    clean = text.strip()
+    # Explicitly quoted in user goal -> always treat as literal user-requested string
+    if re.search(rf'["“「『]{re.escape(clean)}["”」』]', goal):
+        return False
+    if _PLACEHOLDER_INPUT_RE.match(clean):
+        return True
+    # If the string literally appears in goal or accumulated WorkingMemory, it is grounded
+    if clean.lower() in goal.lower():
+        return False
+    if memory_items and any(clean.lower() in m.lower() for m in memory_items):
+        return False
+    # If goal clearly involves dynamic cross-step retrieval, an ungrounded free-form input_text
+    # not present in goal/memory is likely a planner guess -> defer to System Two WRITE.
+    has_dynamic_source = bool(
+        re.search(r"(?:复制|粘贴|剪切板|剪贴板|读取|获取|记录|提取|copy|paste|clipboard|extract)", goal, re.IGNORECASE)
+    )
+    if has_dynamic_source and len(clean) >= 2:
+        return True
+    return False
 
 
 class StepKind(str, Enum):
@@ -34,10 +76,21 @@ class PlanStep:
     target_count: int = 1
     completed_count: int = 0
     wait_sec: float | None = None
+    done_when: str = ""
+    was_placeholder_input: bool = False
     step_budget: int = 4
     attempts: int = 0
+    extensions_used: int = 0
     status: str = "pending"  # "pending" | "in_progress" | "done" | "skipped"
     result: str = ""
+
+    def grant_budget_extension(self, extra: int = 3, max_extensions: int = 2) -> bool:
+        """Grant Jev a fresh attempt window after LLM rescue so control does not stay latched."""
+        if self.extensions_used >= max_extensions:
+            return False
+        self.extensions_used += 1
+        self.step_budget = max(self.step_budget, self.attempts) + max(1, extra)
+        return True
 
     def to_compact_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -54,6 +107,10 @@ class PlanStep:
             d["progress"] = f"{self.completed_count}/{self.target_count}"
             if self.wait_sec is not None:
                 d["wait_sec"] = self.wait_sec
+        if self.wait_sec is not None and self.kind != StepKind.LOOP:
+            d["wait_sec"] = self.wait_sec
+        if self.done_when:
+            d["done_when"] = self.done_when
         if self.result:
             d["result"] = self.result
         return d
@@ -79,7 +136,11 @@ class PlanStep:
                 wait_sec = min(max(float(raw["wait_sec"]), 0.01), 15.0)
             except (TypeError, ValueError):
                 wait_sec = None
-        default_budget = max(4, target_count * 2 + 2) if kind == StepKind.LOOP else 4
+        default_budget = (
+            max(4, target_count * 2 + 2)
+            if kind == StepKind.LOOP
+            else (6 if kind == StepKind.NAVIGATE else 4)
+        )
         try:
             budget = max(2, min(int(raw.get("step_budget") or default_budget), 20))
         except (TypeError, ValueError):
@@ -93,6 +154,7 @@ class PlanStep:
             input_text=input_text,
             target_count=target_count,
             wait_sec=wait_sec,
+            done_when=str(raw.get("done_when") or "").strip()[:60],
             step_budget=budget,
         )
 
@@ -139,7 +201,41 @@ class PlanState:
             st.status = "pending"
             normalized.append(st)
         self.steps = done_steps + normalized
+        self.ground_input_steps(goal=self.goal)
         self.current_step()
+
+    def ground_input_steps(
+        self,
+        *,
+        goal: str,
+        memory_items: list[str] | None = None,
+        text_bindings: dict[str, str] | None = None,
+    ) -> None:
+        """Ground INPUT steps via explicit text_bindings, or convert ungrounded placeholders to WRITE."""
+        for st in self.steps:
+            if st.status in {"done", "skipped"}:
+                continue
+            needs_grounding = (
+                st.kind == StepKind.INPUT
+                and is_ungrounded_placeholder_text(st.input_text, goal, memory_items)
+            ) or (st.kind == StepKind.WRITE and st.was_placeholder_input and not st.input_text)
+            if needs_grounding:
+                bound = None
+                if text_bindings:
+                    intent_low = st.intent.lower()
+                    for slot, val in text_bindings.items():
+                        if slot and val and slot.lower() in intent_low:
+                            bound = val
+                            break
+                    if bound is None and len(text_bindings) == 1:
+                        bound = next(iter(text_bindings.values()))
+                if bound:
+                    st.kind = StepKind.INPUT
+                    st.input_text = bound[:120]
+                elif st.kind == StepKind.INPUT:
+                    st.was_placeholder_input = True
+                    st.input_text = None
+                    st.kind = StepKind.WRITE
 
     def record_loop_iteration(self) -> bool:
         """Deterministically increment completed_count on an active LOOP step.
@@ -183,5 +279,6 @@ class PlanState:
             if isinstance(item, dict)
         ]
         state = cls(goal=goal, steps=parsed, planned_by_llm=planned_by_llm)
+        state.ground_input_steps(goal=goal)
         state.current_step()
         return state

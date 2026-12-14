@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import ssl
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Protocol
 
@@ -50,14 +53,6 @@ def make_noul(instructions: str) -> dict[str, Any]:
     return {
         "type": "noul",
         "instructions": instructions,
-    }
-
-
-def make_score(instructions: str, levels: list[str]) -> dict[str, Any]:
-    return {
-        "type": "score",
-        "instructions": instructions,
-        "levels": levels,
     }
 
 
@@ -142,9 +137,10 @@ def parse_jev_response(
 
 
 class TypeSafeJevClient:
-    """Zero-dependency HTTP client for TypeSafe AI `/v1/systemone`."""
+    """Zero-dependency HTTP/HTTPS Keep-Alive client for TypeSafe AI `/v1/systemone`."""
 
     DEFAULT_URL = "https://api.typesafe.ai/v1/systemone"
+    _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504, 520, 522, 524, 529})
 
     def __init__(
         self,
@@ -165,6 +161,82 @@ class TypeSafeJevClient:
         self.model = model or os.getenv("JEV_MODEL", "." if is_local else "jev-1.14.0")
         self.timeout_sec = timeout_sec
         self.max_retries = max_retries
+        self._parsed_url = urllib.parse.urlsplit(self.base_url)
+        self._conn_lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+        self._ssl_ctx = ssl.create_default_context()
+        if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+            self._ssl_ctx.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
+
+    def _close_connection_locked(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def close(self) -> None:
+        """Close the persistent HTTP/HTTPS connection if open."""
+        with self._conn_lock:
+            self._close_connection_locked()
+
+    def _uses_proxy(self) -> bool:
+        host = self._parsed_url.hostname or ""
+        scheme = (self._parsed_url.scheme or "https").lower()
+        if host and urllib.request.proxy_bypass(host):
+            return False
+        return scheme in urllib.request.getproxies()
+
+    def _get_connection_locked(self) -> tuple[http.client.HTTPConnection, str]:
+        target = (self._parsed_url.path or "/") + (
+            f"?{self._parsed_url.query}" if self._parsed_url.query else ""
+        )
+        if self._conn is None:
+            scheme = (self._parsed_url.scheme or "https").lower()
+            if scheme == "https":
+                self._conn = http.client.HTTPSConnection(
+                    self._parsed_url.netloc,
+                    timeout=self.timeout_sec,
+                    context=self._ssl_ctx,
+                )
+            else:
+                self._conn = http.client.HTTPConnection(
+                    self._parsed_url.netloc,
+                    timeout=self.timeout_sec,
+                )
+        else:
+            self._conn.timeout = self.timeout_sec
+        return self._conn, target
+
+    def _post_keepalive(self, body: bytes, headers: dict[str, str]) -> tuple[int, str, str | None]:
+        with self._conn_lock:
+            for reconn_pass in range(2):
+                conn, target = self._get_connection_locked()
+                was_reused = conn.sock is not None
+                try:
+                    conn.request("POST", target, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    status = int(resp.status)
+                    resp_body = resp.read().decode("utf-8", errors="replace")
+                    hdr_ms = resp.getheader("X-Inference-Latency-Ms")
+                    conn_hdr = (resp.getheader("Connection") or "").lower()
+                    if conn_hdr == "close" or getattr(resp, "will_close", False):
+                        self._close_connection_locked()
+                    return status, resp_body, hdr_ms
+                except (
+                    http.client.HTTPException,
+                    ConnectionError,
+                    ssl.SSLError,
+                    TimeoutError,
+                    OSError,
+                ):
+                    self._close_connection_locked()
+                    # Transparently reopen once when a previously idle keep-alive socket disconnected
+                    if was_reused and reconn_pass == 0:
+                        continue
+                    raise
+        raise JevClientError("Keep-Alive request exhausted reconnect pass")
 
     def system_one(
         self,
@@ -184,10 +256,11 @@ class TypeSafeJevClient:
             payload["images"] = images
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
+        use_proxy = self._uses_proxy()
         headers = {
             "Content-Type": "application/json",
             "User-Agent": "harmony-mobile-jev/0.2.0",
-            "Connection": "close",
+            "Connection": "close" if use_proxy else "keep-alive",
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -196,27 +269,42 @@ class TypeSafeJevClient:
         if enable_long_context:
             headers["TypeSafe-Danger-Zone-Long-Context"] = "true"
 
-        ssl_ctx = ssl.create_default_context()
-        if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
-            ssl_ctx.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
-
         last_err: Exception | None = None
         for attempt in range(self.max_retries + 1):
             t0 = time.perf_counter()
-            req = urllib.request.Request(
-                self.base_url, data=body, headers=headers, method="POST"
-            )
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_sec, context=ssl_ctx) as resp:
-                    resp_body = resp.read().decode("utf-8")
-                    latency_ms = (time.perf_counter() - t0) * 1000.0
-                    raw = json.loads(resp_body)
-                    hdr_ms = resp.headers.get("X-Inference-Latency-Ms")
-                    srv_ms = float(hdr_ms) if hdr_ms else None
-                    return parse_jev_response(raw, latency_ms=latency_ms, server_latency_ms=srv_ms)
+                if not use_proxy:
+                    status, resp_body, hdr_ms = self._post_keepalive(body, headers)
+                    if status >= 400:
+                        err_body = resp_body[:400]
+                        if status not in self._RETRYABLE_STATUS:
+                            raise JevClientError(f"TypeSafe Jev API HTTP {status}: {err_body}")
+                        last_err = JevClientError(
+                            f"TypeSafe Jev API HTTP {status} ({self.base_url}): {err_body}"
+                        )
+                        if attempt < self.max_retries:
+                            time.sleep(0.6 * (attempt + 1))
+                            continue
+                        raise last_err
+                else:
+                    req = urllib.request.Request(
+                        self.base_url, data=body, headers=headers, method="POST"
+                    )
+                    with urllib.request.urlopen(
+                        req, timeout=self.timeout_sec, context=self._ssl_ctx
+                    ) as resp:
+                        resp_body = resp.read().decode("utf-8")
+                        hdr_ms = resp.headers.get("X-Inference-Latency-Ms")
+
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                raw = json.loads(resp_body)
+                srv_ms = float(hdr_ms) if hdr_ms else None
+                return parse_jev_response(raw, latency_ms=latency_ms, server_latency_ms=srv_ms)
+            except JevClientError:
+                raise
             except urllib.error.HTTPError as exc:
                 err_body = exc.read().decode("utf-8", errors="replace")[:400]
-                if exc.code not in {429, 500, 502, 503, 504, 520, 522, 524, 529}:
+                if exc.code not in self._RETRYABLE_STATUS:
                     raise JevClientError(
                         f"TypeSafe Jev API HTTP {exc.code}: {err_body}"
                     ) from exc
@@ -227,7 +315,14 @@ class TypeSafeJevClient:
                 raise JevClientError(
                     f"TypeSafe Jev API HTTP {exc.code} ({self.base_url}): {err_body}"
                 ) from exc
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            except (
+                http.client.HTTPException,
+                urllib.error.URLError,
+                ConnectionError,
+                ssl.SSLError,
+                TimeoutError,
+                OSError,
+            ) as exc:
                 last_err = exc
                 if attempt < self.max_retries:
                     time.sleep(0.6 * (attempt + 1))
@@ -398,5 +493,10 @@ class MockJevClient:
                 if "settings" in k and "设置" in goal_text:
                     return k, 0.95
             return keys[0], 0.75
+
+        if q_name == "arrived":
+            if "wlan 设置" in low_state or ("权限管理" in state_str and "隐私" in goal_text):
+                return "yes", 0.90
+            return "no", 0.60
 
         return keys[0], 0.75

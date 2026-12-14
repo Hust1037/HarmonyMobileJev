@@ -3,15 +3,30 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 from pathlib import Path
 from typing import Any
 
+from .base import resolve_app_bundle_with_lookup
 from .hdc_driver import (
     HdcUitestDriver,
     match_bundle_label_in_meta,
+    parse_foreground_from_aa_dump,
+    resolve_hdc_bin,
     resolve_main_ability_from_meta,
 )
+
+
+def _ensure_hdc_in_path() -> None:
+    """Expose resolved `hdc` directory on PATH so `hmdriver2`'s `/bin/sh -c hdc ...` succeeds."""
+    hdc_bin = resolve_hdc_bin()
+    if hdc_bin and os.path.isabs(hdc_bin):
+        hdc_dir = str(Path(hdc_bin).parent)
+        cur_path = os.environ.get("PATH", "")
+        parts = cur_path.split(os.pathsep) if cur_path else []
+        if hdc_dir not in parts:
+            os.environ["PATH"] = f"{hdc_dir}{os.pathsep}{cur_path}" if cur_path else hdc_dir
 
 
 class HmDriver2Adapter:
@@ -31,6 +46,7 @@ class HmDriver2Adapter:
         if driver_instance is not None:
             self._driver = driver_instance
             return
+        _ensure_hdc_in_path()
         try:
             from hmdriver2.driver import Driver  # type: ignore[import-not-found]
         except ImportError as exc:
@@ -45,25 +61,26 @@ class HmDriver2Adapter:
             self._hdc_helper = HdcUitestDriver(serial=self.serial)
         return self._hdc_helper
 
+    def _run_driver_shell(self, cmd: str) -> str | None:
+        shell_fn = getattr(self._driver, "shell", None)
+        if not callable(shell_fn) and getattr(self._driver, "hdc", None) is not None:
+            shell_fn = getattr(self._driver.hdc, "shell", None)
+        if not callable(shell_fn):
+            return None
+        try:
+            out = shell_fn(cmd)
+            if isinstance(out, tuple) and out:
+                return str(out[0] or "")
+            return "" if out is None else str(out)
+        except Exception:
+            return None
+
     def _get_bundle_meta(self, bundle_name: str) -> str:
         cached = self._bundle_meta_cache.get(bundle_name)
         if cached is not None:
             return cached
 
-        raw = ""
-        cmd = f"bm dump -n {shlex.quote(bundle_name)}"
-        shell_fn = getattr(self._driver, "shell", None)
-        if not callable(shell_fn) and getattr(self._driver, "hdc", None) is not None:
-            shell_fn = getattr(self._driver.hdc, "shell", None)
-        if callable(shell_fn):
-            try:
-                out = shell_fn(cmd)
-                if isinstance(out, tuple) and out:
-                    raw = str(out[0] or "")
-                elif out is not None:
-                    raw = str(out)
-            except Exception:
-                raw = ""
+        raw = self._run_driver_shell(f"bm dump -n {shlex.quote(bundle_name)}") or ""
         if not raw:
             try:
                 raw = self._get_hdc_helper()._get_bundle_meta(bundle_name)
@@ -73,25 +90,33 @@ class HmDriver2Adapter:
         self._bundle_meta_cache[bundle_name] = raw
         return raw
 
-    def _get_app_label_via_driver(self, bundle_name: str) -> str | None:
+    def _get_app_label_via_driver(self, bundle_name: str) -> tuple[str | None, bool]:
+        """Return `(readable_label, driver_returned_metadata)` without duplicate `bm dump -n` calls."""
         if bundle_name in self._app_label_cache:
-            return self._app_label_cache[bundle_name] or None
+            cached = self._app_label_cache[bundle_name]
+            if cached == "__META_CHECKED_EMPTY__":
+                return None, True
+            return (cached or None), bool(cached)
+        saw_non_empty_dict = False
         for attr in ("get_app_info", "app_info"):
             fn = getattr(self._driver, attr, None)
             if not callable(fn):
                 continue
             try:
                 info = fn(bundle_name)
-                if isinstance(info, dict):
+                if isinstance(info, dict) and info:
+                    saw_non_empty_dict = True
                     for key in ("label", "appName", "name", "app_name"):
                         val = str(info.get(key) or "").strip()
                         if val and not val.startswith("$string:"):
                             self._app_label_cache[bundle_name] = val
-                            return val
+                            return val, True
             except Exception:
                 continue
-        self._app_label_cache[bundle_name] = ""
-        return None
+        if saw_non_empty_dict:
+            self._app_label_cache[bundle_name] = "__META_CHECKED_EMPTY__"
+            return None, True
+        return None, False
 
     def _resolve_main_ability(self, bundle_name: str) -> str | None:
         return resolve_main_ability_from_meta(self._get_bundle_meta(bundle_name))
@@ -102,22 +127,59 @@ class HmDriver2Adapter:
         return self._get_hdc_helper().list_installed_apps()
 
     def get_foreground_app(self) -> tuple[str, str]:
+        fg_bundle, fg_ability = "", ""
         if hasattr(self._driver, "current_app"):
             info = self._driver.current_app()
             if isinstance(info, tuple) and len(info) >= 2:
-                return str(info[0] or ""), str(info[1] or "")
-            if isinstance(info, dict):
-                return str(info.get("bundleName", "")), str(info.get("abilityName", ""))
-        return "", ""
+                fg_bundle, fg_ability = str(info[0] or ""), str(info[1] or "")
+            elif isinstance(info, dict):
+                fg_bundle, fg_ability = (
+                    str(info.get("bundleName", "")),
+                    str(info.get("abilityName", "")),
+                )
+        # hmdriver2's current_app() returns `results[0]`, which can pick an auxiliary
+        # shell_assistant `#FOREGROUND` mission ahead of the active user app.
+        if fg_bundle == "com.huawei.shell_assistant":
+            aa_text = self._run_driver_shell("aa dump -l")
+            if aa_text:
+                alt_b, alt_a = parse_foreground_from_aa_dump(aa_text)
+                if alt_b and alt_b != "com.huawei.shell_assistant":
+                    return alt_b, alt_a
+        return fg_bundle, fg_ability
 
     def dump_layout(self) -> dict[str, Any]:
         raw = self._driver.dump_hierarchy()
         if isinstance(raw, str):
-            return json.loads(raw)
-        return raw if isinstance(raw, dict) else {}
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"hmdriver2 dump_hierarchy returned malformed JSON: {exc}") from exc
+        else:
+            parsed = raw
+        if not isinstance(parsed, dict) or not parsed:
+            raise RuntimeError("hmdriver2 dump_hierarchy returned empty layout")
+        return parsed
 
     def observe_snapshot(self) -> tuple[str, str, dict[str, Any]]:
-        """Fast RPC observation via persistent daemon (avoids subprocess `hdc` overhead)."""
+        """Merge foreground lookup and layout capture when `driver.shell` is available."""
+        if (
+            type(self).get_foreground_app is HmDriver2Adapter.get_foreground_app
+            and type(self).dump_layout is HmDriver2Adapter.dump_layout
+        ):
+            hdc_helper = self._get_hdc_helper()
+            marker = "__HMJEV_SPLIT__"
+            combined = self._run_driver_shell(
+                f"aa dump -l; echo {marker}; rm -f {hdc_helper.REMOTE_LAYOUT_PATH} && uitest dumpLayout -p {hdc_helper.REMOTE_LAYOUT_PATH}"
+            )
+            if combined and marker in combined:
+                aa_out, _, dump_out = combined.partition(marker)
+                fg_bundle, fg_ability = parse_foreground_from_aa_dump(aa_out)
+                if "error" not in dump_out.lower() or "saved" in dump_out.lower():
+                    try:
+                        return fg_bundle, fg_ability, hdc_helper._recv_remote_layout()
+                    except Exception:
+                        pass
+                return fg_bundle, fg_ability, self.dump_layout()
         fg_bundle, fg_ability = self.get_foreground_app()
         return fg_bundle, fg_ability, self.dump_layout()
 
@@ -145,33 +207,17 @@ class HmDriver2Adapter:
     def find_app_bundle(self, app_query: str, installed_apps: list[str] | None = None) -> str | None:
         """Resolve human app names via bundle substring, hmdriver2 app info, or cached `bm dump -n`."""
         q = app_query.strip().lower()
-        if not q:
-            return None
         bundles = installed_apps if installed_apps is not None else self.list_installed_apps()
-        non_atomic = [b for b in bundles if not b.startswith("com.atomicservice.")]
-        third_party = [
-            b for b in non_atomic
-            if not b.startswith(("com.ohos.", "com.huawei.ohos."))
-        ]
 
-        # 1. Fast path: substring match against third-party bundle names (zero RPC/shell overhead)
-        for b in third_party:
-            if q in b.lower():
-                return b
-
-        # 2. Label lookup via hmdriver2 native app_info (if exposed) or cached `bm dump -n` metadata
-        for b in third_party:
-            label = self._get_app_label_via_driver(b)
+        def _lookup(bundle_name: str) -> bool:
+            label, driver_checked_meta = self._get_app_label_via_driver(bundle_name)
             if label and q in label.lower():
-                return b
-            if match_bundle_label_in_meta(self._get_bundle_meta(b), q):
-                return b
+                return True
+            if driver_checked_meta:
+                return False
+            return match_bundle_label_in_meta(self._get_bundle_meta(bundle_name), q)
 
-        # 3. System bundle substring fallback
-        for b in non_atomic:
-            if q in b.lower():
-                return b
-        return None
+        return resolve_app_bundle_with_lookup(q, bundles, label_lookup=_lookup)
 
     def tap(self, x: int, y: int) -> None:
         self._driver.click(int(x), int(y))
@@ -179,12 +225,14 @@ class HmDriver2Adapter:
     def long_press(self, x: int, y: int) -> None:
         if hasattr(self._driver, "long_click"):
             self._driver.long_click(int(x), int(y))
-        else:
-            self._driver.click(int(x), int(y))
+            return
+        raise RuntimeError("hmdriver2 driver does not expose `long_click`")
 
     def press_enter(self) -> None:
         if hasattr(self._driver, "press_key"):
             self._driver.press_key(2054)
+            return
+        raise RuntimeError("hmdriver2 driver does not expose `press_key`")
 
     def input_text(
         self,
@@ -196,8 +244,14 @@ class HmDriver2Adapter:
         submit: bool = False,
     ) -> None:
         self._driver.click(int(x), int(y))
-        if clear and hasattr(self._driver, "clear_text"):
-            self._driver.clear_text()
+        if clear:
+            if hasattr(self._driver, "clear_text"):
+                self._driver.clear_text()
+            elif hasattr(self._driver, "shell"):
+                self._driver.shell("uitest uiInput keyEvent 2072 2017")
+                self._driver.shell("uitest uiInput keyEvent 2055")
+            elif hasattr(self._driver, "press_key"):
+                self._driver.press_key(2055)
         self._driver.input_text(text)
         if submit:
             self.press_enter()

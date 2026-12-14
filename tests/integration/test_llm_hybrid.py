@@ -2,11 +2,11 @@
 
 import unittest
 
-from harmony_mobile_jev.agent import HarmonyMobileJevAgent
-from harmony_mobile_jev.drivers import MockHarmonyDriver
-from harmony_mobile_jev.jev_client import MockJevClient
-from harmony_mobile_jev.llm_client import MockLLMClient
-from harmony_mobile_jev.models import JevChoiceResult, JevResponse
+from harmony_mobile_jev.runtime.agent import HarmonyMobileJevAgent
+from harmony_mobile_jev.execution.drivers import MockHarmonyDriver
+from harmony_mobile_jev.cognition.jev_client import MockJevClient
+from harmony_mobile_jev.cognition.llm_client import MockLLMClient
+from harmony_mobile_jev.core.models import JevChoiceResult, JevResponse
 
 
 class LowConfJevClient(MockJevClient):
@@ -82,8 +82,8 @@ class TestLlmAndHybridBrains(unittest.TestCase):
         self.assertTrue(any("visual_fallback" in s.action.note for s in res.steps))
 
     def test_hybrid_escalates_on_need_text_input_and_app_drift(self) -> None:
-        from harmony_mobile_jev.llm_client import LLMDecision
-        from harmony_mobile_jev.models import ActionType
+        from harmony_mobile_jev.cognition.llm_client import LLMDecision
+        from harmony_mobile_jev.core.models import ActionType
 
         class DriftDriver(MockHarmonyDriver):
             def __init__(self) -> None:
@@ -191,7 +191,7 @@ class TestLlmAndHybridBrains(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from PIL import Image
-        from harmony_mobile_jev.llm_client import GenerativeLLMClient
+        from harmony_mobile_jev.cognition.llm_client import GenerativeLLMClient
 
         with tempfile.TemporaryDirectory() as tmpdir:
             raw_png = Path(tmpdir) / "big.png"
@@ -202,7 +202,7 @@ class TestLlmAndHybridBrains(unittest.TestCase):
             self.assertLess(len(decoded), 40_000)
 
     def test_hybrid_escalates_when_jev_scrolls_despite_top_search_bar(self) -> None:
-        from harmony_mobile_jev.llm_client import LLMDecision
+        from harmony_mobile_jev.cognition.llm_client import LLMDecision
 
         class TopSearchDriver(MockHarmonyDriver):
             def get_foreground_app(self):

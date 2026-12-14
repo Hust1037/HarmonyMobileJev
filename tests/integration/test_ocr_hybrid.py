@@ -6,12 +6,12 @@ from pathlib import Path
 
 from PIL import Image
 
-from harmony_mobile_jev.agent import HarmonyMobileJevAgent
-from harmony_mobile_jev.drivers import MockHarmonyDriver
-from harmony_mobile_jev.jev_client import MockJevClient
-from harmony_mobile_jev.llm_client import LLMDecision, MockLLMClient
-from harmony_mobile_jev.models import Bounds
-from harmony_mobile_jev.ocr_extractor import OcrBox, ocr_image_to_screen
+from harmony_mobile_jev.runtime.agent import HarmonyMobileJevAgent
+from harmony_mobile_jev.execution.drivers import MockHarmonyDriver
+from harmony_mobile_jev.cognition.jev_client import MockJevClient
+from harmony_mobile_jev.cognition.llm_client import LLMDecision, MockLLMClient
+from harmony_mobile_jev.core.models import Bounds
+from harmony_mobile_jev.perception.ocr_extractor import OcrBox, ocr_image_to_screen
 
 
 class FakeOcrBackend:

@@ -2,7 +2,7 @@
 
 import unittest
 
-from harmony_mobile_jev.ui_normalizer import (
+from harmony_mobile_jev.perception.ui_normalizer import (
     normalize_harmony_layout,
     parse_bounds,
     sanitize_ui_text,
@@ -265,6 +265,105 @@ class TestUiNormalizer(unittest.TestCase):
         self.assertNotIn("同花顺", texts)
         self.assertNotIn("TabBar", types)
         self.assertEqual(texts, ["首页", "行情"])
+
+    def test_dedups_nested_same_label_clickable_tab_keeps_inner_target(self) -> None:
+        tree = {
+            "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2720]"},
+            "children": [
+                {
+                    "attributes": {
+                        "type": "Row",
+                        "id": "tab_all",
+                        "text": "综合",
+                        "clickable": True,
+                        "bounds": "[80,260][220,340]",
+                    },
+                    "children": [
+                        {
+                            "attributes": {
+                                "type": "Text",
+                                "text": "综合",
+                                "clickable": True,
+                                "bounds": "[100,275][200,325]",
+                            },
+                            "children": [],
+                        }
+                    ],
+                },
+                {
+                    "attributes": {"type": "Button", "text": "详情", "clickable": True, "bounds": "[900,600][1160,680]"},
+                    "children": [],
+                },
+                {
+                    "attributes": {"type": "Button", "text": "详情", "clickable": True, "bounds": "[900,1100][1160,1180]"},
+                    "children": [],
+                },
+            ],
+        }
+        scr = normalize_harmony_layout(tree)
+        tabs = [el for el in scr.elements if el.text == "综合"]
+        self.assertEqual(len(tabs), 1)
+        self.assertEqual(tabs[0].node_type, "Text")
+        self.assertEqual(tabs[0].element_id, "tab_all")
+        details = [el for el in scr.elements if el.text == "详情"]
+        self.assertEqual(len(details), 2)
+
+    def test_inner_editable_replaces_same_bounds_clickable_wrapper(self) -> None:
+        tree = {
+            "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2720]"},
+            "children": [
+                {
+                    "attributes": {
+                        "type": "Row",
+                        "id": "search_wrap",
+                        "clickable": True,
+                        "editable": False,
+                        "bounds": "[120,140][960,230]",
+                    },
+                    "children": [
+                        {
+                            "attributes": {
+                                "type": "TextInput",
+                                "text": "华为手机到底怎么样",
+                                "editable": True,
+                                "clickable": True,
+                                "bounds": "[120,140][960,230]",
+                            },
+                            "children": [],
+                        }
+                    ],
+                }
+            ],
+        }
+        scr = normalize_harmony_layout(tree)
+        self.assertEqual(len(scr.elements), 1)
+        self.assertTrue(scr.elements[0].editable)
+        self.assertEqual(scr.elements[0].node_type, "TextInput")
+        self.assertEqual(scr.elements[0].element_id, "search_wrap")
+        self.assertEqual(scr.elements[0].text, "华为手机到底怎么样")
+
+    def test_prunes_hoisted_multi_action_row_wrapper_keeps_leaf_tabs(self) -> None:
+        tree = {
+            "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2720]"},
+            "children": [
+                {
+                    "attributes": {
+                        "type": "Row",
+                        "clickable": True,
+                        "bounds": "[0,260][1260,360]",
+                    },
+                    "children": [
+                        {"attributes": {"type": "Text", "text": "综合", "clickable": True, "bounds": "[40,270][180,350]"}, "children": []},
+                        {"attributes": {"type": "Text", "text": "AI搜索", "clickable": True, "bounds": "[220,270][380,350]"}, "children": []},
+                        {"attributes": {"type": "Text", "text": "实时", "clickable": True, "bounds": "[420,270][540,350]"}, "children": []},
+                    ],
+                },
+            ],
+        }
+        scr = normalize_harmony_layout(tree)
+        texts = [e.text for e in scr.elements]
+        self.assertEqual(texts, ["综合", "AI搜索", "实时"])
+        self.assertNotIn("综合 | AI搜索 | 实时", texts)
 
 
 if __name__ == "__main__":

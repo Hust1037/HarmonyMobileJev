@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-import math
 import re
 from typing import Any
 
-from ..core.intent import SYSTEM_APP_HINTS, extract_goal_terms, goal_relevance_score
+from ..core.intent import (
+    BILINGUAL_SYNONYMS,
+    SYSTEM_APP_HINTS,
+    extract_goal_terms,
+    extract_target_app_names,
+    goal_relevance_score,
+)
 from ..core.models import NormalizedScreen, UIElement
 
 # Universal UI navigation concept expansion for single-pass dense screens
@@ -21,10 +26,12 @@ _NAV_CONCEPT_GROUPS: tuple[tuple[str, ...], ...] = (
 )
 
 
-def _expand_nav_concepts(goal: str, terms: set[str]) -> set[str]:
+def _expand_nav_concepts(goal: str, terms: set[str], *, include_search: bool = True) -> set[str]:
     expanded = set(terms)
     low = goal.lower()
     for group in _NAV_CONCEPT_GROUPS:
+        if not include_search and "搜索" in group:
+            continue
         if any(tok in low or tok in expanded for tok in group):
             expanded.update(group)
     return expanded
@@ -41,12 +48,32 @@ def _pattern_key(el: UIElement) -> str:
 def is_top_search_candidate(el: UIElement, screen: NormalizedScreen) -> bool:
     if el.editable:
         return True
+    # Universal UI geometry prior: a narrow non-editable icon sitting in the same horizontal
+    # row as a wide search bar (>= 30% screen width) is an auxiliary action icon (scan/camera/voice),
+    # NOT the primary search input trigger — even if its element_id contains "search".
+    if (
+        el.bounds.width > 0
+        and screen.screen_width > 0
+        and el.bounds.width < int(screen.screen_width * 0.16)
+    ):
+        el_cy = el.bounds.center[1]
+        row_tol = max(60, el.bounds.height)
+        has_wide_bar_in_row = any(
+            other.index != el.index
+            and (other.clickable or other.editable)
+            and other.bounds.width >= int(screen.screen_width * 0.30)
+            and abs(other.bounds.center[1] - el_cy) <= row_tol
+            for other in screen.elements
+        )
+        if has_wide_bar_in_row:
+            return False
+
     low_meta = f"{el.element_id} {el.description}".lower()
     if any(k in low_meta for k in ("search", "query", "搜索")):
         return True
     return (
         el.clickable
-        and el.bounds.top <= int(screen.screen_height * 0.18)
+        and el.bounds.top <= int(screen.screen_height * 0.12)
         and el.bounds.width >= int(screen.screen_width * 0.45)
         and el.bounds.height <= int(screen.screen_height * 0.08)
     )
@@ -60,7 +87,9 @@ def build_interactive_criteria(
     visited_targets: list[str] | None = None,
     excluded_indices: set[int] | None = None,
     boost_search_ui: bool = False,
+    submit_pending: bool = False,
     compact: bool = True,
+    query_subject: str = "",
 ) -> dict[str, str]:
     """Select up to max_items high-signal interactive elements in ONE single pass.
 
@@ -79,13 +108,20 @@ def build_interactive_criteria(
         return {}
 
     visited_set = set(visited_targets or ())
-    raw_terms = extract_goal_terms(goal) if goal else set()
-    terms = _expand_nav_concepts(goal, raw_terms) if goal else set()
+    score_goal = goal
+    if not boost_search_ui:
+        score_goal = re.sub(r"(?:搜索结果|search\s+results?)", " ", score_goal, flags=re.IGNORECASE)
+    raw_terms = extract_goal_terms(score_goal) if score_goal else set()
+    if not boost_search_ui:
+        raw_terms.discard("搜索")
+        raw_terms.discard("search")
+    terms = _expand_nav_concepts(score_goal, raw_terms, include_search=boost_search_ui) if score_goal else set()
 
     def _is_visited(el: UIElement) -> bool:
         return (
             el.to_brief_label(max_text_len=24) in visited_set
             or el.to_jev_label(max_text_len=16) in visited_set
+            or el.to_jev_label(max_text_len=22) in visited_set
         )
 
     def _is_named(el: UIElement) -> bool:
@@ -94,14 +130,50 @@ def build_interactive_criteria(
         ))
 
     def _score_el(el: UIElement) -> int:
+        if submit_pending:
+            lbl_low = (el.text or el.description or "").strip().lower()
+            is_submit_btn = (
+                el.clickable
+                and not el.editable
+                and screen.screen_height > 0
+                and screen.screen_width > 0
+                and el.bounds.top <= int(screen.screen_height * 0.24)
+                and el.bounds.width < int(screen.screen_width * 0.25)
+                and lbl_low in {"搜索", "search", "提交", "submit", "发送", "send"}
+            )
+            if is_submit_btn:
+                return 8
+            if el.editable:
+                return -5
+            if is_top_search_candidate(el, screen):
+                return -3
+        if not boost_search_ui and (el.editable or is_top_search_candidate(el, screen)):
+            # Do not let top search bars match query keywords on results pages and re-open input
+            return -3
+        if (
+            not boost_search_ui
+            and query_subject
+            and el.clickable
+            and not el.editable
+            and screen.screen_height > 0
+            and el.bounds.center[1] <= int(screen.screen_height * 0.14)
+        ):
+            q_sub = query_subject.strip().lower()
+            el_lbl = (el.text or el.description or "").strip().lower()
+            if q_sub and el_lbl and (el_lbl == q_sub or (q_sub in el_lbl and len(el_lbl) <= len(q_sub) + 6)):
+                return -3
         meta = f"{el.text} {el.description} {el.element_id}"
         sc = goal_relevance_score(meta, raw_terms) * 2
         if sc == 0 and terms:
             sc += goal_relevance_score(meta, terms)
         if el.editable:
-            sc += 5 if boost_search_ui else 3
+            sc += 5
         elif boost_search_ui and is_top_search_candidate(el, screen):
             sc += 3
+        elif not boost_search_ui and screen.is_horizontal_tab_like(el):
+            tab_txt = (el.text or el.description or "").strip().lower()
+            if not tab_txt or tab_txt not in goal.lower():
+                sc -= 1
         if not _is_named(el):
             sc -= 2
         return sc
@@ -135,20 +207,42 @@ def build_interactive_criteria(
 
         chosen_pos: set[int] = set()
         ranked_all = sorted(range(len(interactive)), key=_rank_key)
+        top_rel_cap = max(2, max_items // 3)
+        top_rel_used = 0
 
-        # First take any strongly scored (relevant/editable) or search hits
+        # First take strongly scored items (cap non-editable header matches so body cards stay visible)
         for pos in ranked_all:
             if len(chosen_pos) >= max_items:
                 break
             if scores[pos] > 0:
+                el = interactive[pos]
+                if not el.editable and el.bounds.top <= top_cut:
+                    if top_rel_used >= top_rel_cap:
+                        continue
+                    top_rel_used += 1
                 chosen_pos.add(pos)
 
-        # Ensure bottom navigation/action bar coverage (prevents header/feed starving bottom tabs)
+        # Reserve majority body-zone slots so search results / answer cards are never crowded out by tabs
+        body_cands = [
+            pos for pos in ranked_all
+            if pos not in chosen_pos
+            and top_cut < interactive[pos].bounds.center[1] < bottom_cut
+        ]
+        body_quota = max(2, max_items // 2)
+        body_already = sum(
+            1 for pos in chosen_pos if top_cut < interactive[pos].bounds.center[1] < bottom_cut
+        )
+        for pos in body_cands[: max(0, body_quota - body_already)]:
+            if len(chosen_pos) >= max_items:
+                break
+            chosen_pos.add(pos)
+
+        # Ensure bottom navigation/action bar coverage
         bottom_cands = [
             pos for pos in ranked_all
             if pos not in chosen_pos and interactive[pos].bounds.bottom >= bottom_cut
         ]
-        for pos in bottom_cands[: min(3, max(1, max_items // 4))]:
+        for pos in bottom_cands[: min(2, max(1, max_items // 5))]:
             if len(chosen_pos) >= max_items:
                 break
             chosen_pos.add(pos)
@@ -158,7 +252,7 @@ def build_interactive_criteria(
             pos for pos in ranked_all
             if pos not in chosen_pos and interactive[pos].bounds.top <= top_cut
         ]
-        for pos in top_cands[: min(2, max(1, max_items // 5))]:
+        for pos in top_cands[: min(3, max(1, max_items // 4))]:
             if len(chosen_pos) >= max_items:
                 break
             chosen_pos.add(pos)
@@ -176,7 +270,7 @@ def build_interactive_criteria(
     criteria: dict[str, str] = {}
     for el in selected:
         label = (
-            el.to_jev_label(max_text_len=16)
+            el.to_jev_label(max_text_len=18)
             if compact
             else el.to_brief_label(max_text_len=24)
         )
@@ -184,88 +278,32 @@ def build_interactive_criteria(
             label = f"{label} [top-bar]"
         if _is_visited(el):
             label = f"{label} [visited]"
+        if compact and screen.screen_height > 0:
+            ztag = screen.element_zone_tag(el, compact_for_jev=True)
+            if ztag and ztag not in label:
+                label = f"{label} {ztag}"
         criteria[str(el.index)] = label
     return criteria
 
 
-def should_use_hierarchical_target(
-    screen: NormalizedScreen,
-    goal: str,
-    *,
-    max_flat_items: int = 18,
-    warning: str | None = None,
-    excluded_indices: set[int] | None = None,
-    boost_search_ui: bool = False,
-) -> bool:
-    """Use jev-tree 2-stage bucketing when interactive controls exceed single-pass cap
-    and keyword ranking has no strong hit (or previous action stalled).
-    """
-    excl = excluded_indices or set()
-    interactive = [
-        el for el in screen.elements
-        if (el.clickable or el.editable) and el.index not in excl
-    ]
-    if len(interactive) <= max_flat_items:
-        return False
-    if warning:
-        return True
-    if boost_search_ui and any(is_top_search_candidate(el, screen) for el in interactive):
-        return False
-    terms = extract_goal_terms(goal) if goal else set()
-    if not terms:
-        return True
-    return not any(
-        goal_relevance_score(f"{el.text} {el.description} {el.element_id}", terms) > 0
-        for el in interactive
-    )
-
-
-def build_interactive_buckets(
-    screen: NormalizedScreen,
-    *,
-    visited_targets: list[str] | None = None,
-    excluded_indices: set[int] | None = None,
-    max_buckets: int = 6,
-    target_bucket_size: int = 14,
-) -> tuple[dict[str, str], dict[str, list[UIElement]]]:
-    """Partition all interactive elements into spatial buckets (`jev-tree` Pass 1)."""
-    excl = excluded_indices or set()
-    interactive = [
-        el for el in screen.elements
-        if (el.clickable or el.editable) and el.index not in excl
-    ]
-    if not interactive:
-        return {}, {}
-
-    bucket_size = max(target_bucket_size, math.ceil(len(interactive) / max_buckets))
-    band_names = ("Top", "Upper", "Middle", "Lower", "Bottom", "Footer")
-    bucket_criteria: dict[str, str] = {}
-    bucket_map: dict[str, list[UIElement]] = {}
-    visited_set = set(visited_targets or ())
-
-    for b_idx, start in enumerate(range(0, len(interactive), bucket_size)):
-        chunk = interactive[start : start + bucket_size]
-        key = f"B{b_idx}"
-        bucket_map[key] = chunk
-        avg_y = sum(el.bounds.center[1] for el in chunk) / max(1, len(chunk))
-        band_i = min(len(band_names) - 1, int((avg_y / max(1, screen.screen_height)) * len(band_names)))
-        previews: list[str] = []
-        preview_chars = 0
-        for el in chunk:
-            txt = (el.text or el.description or el.element_id or "(icon)").strip()
-            if len(txt) > 10:
-                txt = txt[:8] + ".."
-            if el.to_brief_label(max_text_len=24) in visited_set:
-                txt += "*"
-            if txt not in previews:
-                if previews and preview_chars + len(txt) + 3 > 110:
-                    continue
-                previews.append(txt)
-                preview_chars += len(txt) + 3
-        bucket_criteria[key] = (
-            f"{band_names[band_i]} region ({len(chunk)} items): {' | '.join(previews)}"
-        )
-    return bucket_criteria, bucket_map
+_APP_CRITERIA_STOP_TERMS = frozenset({
+    "app",
+    "apps",
+    "application",
+    "应用",
+    "软件",
+    "桌面",
+    "图标",
+    "列表",
+    "打开",
+    "启动",
+    "进入",
+    "search",
+    "query",
+    "find",
+    "search_bar",
+    "searchbox",
+})
 
 
 def build_app_criteria(
@@ -274,26 +312,43 @@ def build_app_criteria(
     max_items: int = 25,
     *,
     compact: bool = True,
+    require_match: bool = False,
 ) -> dict[str, str]:
     """Prioritize goal-matching & common system bundles within the single-pass cap."""
-    app_focus = goal
-    m_app = re.search(r"(?:打开|启动|进入|在|用)\s*([^\s，,。；;并然后去]+)", goal)
-    if m_app:
-        app_focus = m_app.group(1)
-    terms = extract_goal_terms(app_focus) | (
-        extract_goal_terms(goal)
-        - {"search", "query", "find", "search_bar", "searchbox"}
+    explicit_terms: set[str] = set()
+    for app_name in extract_target_app_names(goal):
+        low_name = app_name.lower()
+        if low_name and low_name not in _APP_CRITERIA_STOP_TERMS:
+            explicit_terms.add(low_name)
+        explicit_terms.update(extract_goal_terms(app_name) - _APP_CRITERIA_STOP_TERMS)
+        for key, syns in BILINGUAL_SYNONYMS.items():
+            if key == low_name or key in low_name or low_name in key:
+                explicit_terms.update(s.lower() for s in syns if s.lower() not in _APP_CRITERIA_STOP_TERMS)
+
+    fallback_terms = extract_goal_terms(goal) - _APP_CRITERIA_STOP_TERMS
+    pool = (
+        [b for b in installed_apps if not b.startswith("com.atomicservice.")]
+        if require_match
+        else installed_apps
     )
     ranked = sorted(
-        installed_apps,
+        pool,
         key=lambda b: (
-            -goal_relevance_score(b, terms),
+            -goal_relevance_score(b, explicit_terms),
+            -goal_relevance_score(b, fallback_terms),
             0 if any(h in b.lower() for h in SYSTEM_APP_HINTS) else 1,
             b,
         ),
     )
+    if require_match:
+        if explicit_terms:
+            ranked = [b for b in ranked if goal_relevance_score(b, explicit_terms) > 0]
+        elif fallback_terms:
+            matched = [b for b in ranked if goal_relevance_score(b, fallback_terms) > 0]
+            if matched:
+                ranked = matched
     if compact:
-        return {b: f"Open {b}" for b in ranked[:max_items]}
+        return {b: b for b in ranked[:max_items]}
     return {b: f"Launch HarmonyOS bundle {b}" for b in ranked[:max_items]}
 
 

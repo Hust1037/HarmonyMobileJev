@@ -3,7 +3,40 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
+
+
+def resolve_app_bundle_with_lookup(
+    app_query: str,
+    installed_apps: list[str],
+    *,
+    label_lookup: Callable[[str], bool] | None = None,
+) -> str | None:
+    """Resolve an app name across drivers with consistent filtering and system-bundle fallback."""
+    q = app_query.strip().lower()
+    if not q:
+        return None
+    non_atomic = [b for b in installed_apps if not b.startswith("com.atomicservice.")]
+    third_party = [
+        b for b in non_atomic if not b.startswith(("com.ohos.", "com.huawei.ohos."))
+    ]
+
+    # 1. Fast path: substring match against third-party bundle names (zero device overhead)
+    for b in third_party:
+        if q in b.lower():
+            return b
+
+    # 2. Metadata / label lookup via driver-provided resolver
+    if label_lookup is not None:
+        for b in third_party:
+            if label_lookup(b):
+                return b
+
+    # 3. System bundle substring fallback
+    for b in non_atomic:
+        if q in b.lower():
+            return b
+    return None
 
 
 class HarmonyDriver(Protocol):
