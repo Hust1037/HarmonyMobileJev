@@ -68,7 +68,6 @@ def _is_ungrounded_delegated_tap(
     screen: NormalizedScreen | None = None,
     *,
     interactive_count: int,
-    anchor_idxs: set[int],
     submit_pending: bool,
     need_input: bool,
     step_done_when: str = "",
@@ -79,7 +78,7 @@ def _is_ungrounded_delegated_tap(
     """Return True when Jev picks a blind/unaligned concrete TAP on a dense screen."""
     if picked_el is None or interactive_count < min_interactive or submit_pending or need_input:
         return False
-    if picked_el.index in anchor_idxs or picked_el.editable:
+    if picked_el.editable:
         return False
     if screen is not None and is_top_search_candidate(picked_el, screen):
         return False
@@ -532,17 +531,10 @@ def run_jev_step(
         )
     )
 
-    anchor_matches = agent.anchor_memory.match_screen(
-        screen,
-        intent=effective_goal,
-        excluded_indices=excluded_idxs,
-    )
-    anchor_idxs = {m.element.index for m in anchor_matches}
     target_budget = select_focused_max_items(
         screen,
         criteria_goal,
         base_max=32,
-        anchor_indices=anchor_idxs,
         excluded_indices=excluded_idxs,
         need_input=need_input,
         boost_search_ui=need_search_bar or is_search_write_intent,
@@ -558,7 +550,6 @@ def run_jev_step(
         submit_pending=submit_pending,
         compact=True,
         query_subject=plan_subject,
-        anchor_indices=anchor_idxs,
     )
     coord_choice_map: dict[str, tuple[str, int, int]] = {}
     coord_hints = state.memory.get_coord_hints(screen.foreground_bundle)
@@ -579,8 +570,6 @@ def run_jev_step(
         tap_desc = "Tap search/submit"
     elif pre_write_nav:
         tap_desc = "Tap search/input bar"
-    elif anchor_idxs:
-        tap_desc = "Tap target/anchor"
     action_criteria: dict[str, str] = {
         ActionType.TAP.value: tap_desc,
         ActionType.SCROLL_DOWN.value: "Scroll down",
@@ -760,9 +749,7 @@ def run_jev_step(
         cue_terms = sorted(extract_goal_terms(criteria_goal), key=len, reverse=True)[:2]
         cue_tag = f" (cue: {'/'.join(cue_terms)})" if cue_terms and "/".join(cue_terms) != action_goal_prompt else ""
         mode_tag = ""
-        if anchor_idxs:
-            mode_tag = " [prefer anchor]"
-        elif submit_pending:
+        if submit_pending:
             mode_tag = " [submit]"
         elif need_input or need_search_bar or is_search_write_intent:
             mode_tag = " [input/search]"
@@ -890,7 +877,6 @@ def run_jev_step(
             allow_ondemand_screenshots=agent.allow_ondemand_screenshots,
             has_coord_hints=bool(coord_choice_map),
             interactive_count=interactive_count,
-            has_anchor_hit=bool(anchor_idxs),
             has_strong_text_match=strong_text_match or allow_regular_dense_jev,
             on_launcher=on_launcher,
             in_loop_step=in_loop_step,
@@ -1055,7 +1041,6 @@ def run_jev_step(
                 picked_target_el,
                 screen=screen,
                 interactive_count=interactive_count,
-                anchor_idxs=anchor_idxs,
                 submit_pending=submit_pending,
                 need_input=need_input,
                 step_done_when=step_done_when,

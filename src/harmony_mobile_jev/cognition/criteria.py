@@ -179,7 +179,6 @@ def select_focused_max_items(
     goal: str,
     *,
     base_max: int = 32,
-    anchor_indices: set[int] | None = None,
     excluded_indices: set[int] | None = None,
     need_input: bool = False,
     boost_search_ui: bool = False,
@@ -195,8 +194,6 @@ def select_focused_max_items(
     ]
     if len(interactive) <= 8:
         return min(base_max, len(interactive) or base_max)
-    if anchor_indices and any(el.index in anchor_indices for el in interactive):
-        return min(base_max, 6)
     if need_input and sum(1 for el in interactive if el.editable) <= 2:
         return min(base_max, 8)
     raw_terms = extract_goal_terms(goal) if goal else set()
@@ -223,7 +220,6 @@ def build_interactive_criteria(
     submit_pending: bool = False,
     compact: bool = True,
     query_subject: str = "",
-    anchor_indices: set[int] | None = None,
 ) -> dict[str, str]:
     """Select up to max_items high-signal interactive elements in ONE single pass.
 
@@ -234,7 +230,6 @@ def build_interactive_criteria(
     4. Spatial zone representation (header + bottom navigation + middle body)
     """
     excl = excluded_indices or set()
-    anchors = anchor_indices or set()
     goal_ordinal = extract_goal_ordinal(goal)
     ordinals = compute_body_ordinals(
         screen,
@@ -270,8 +265,6 @@ def build_interactive_criteria(
         ))
 
     def _score_el(el: UIElement) -> int:
-        if el.index in anchors:
-            return 12
         if submit_pending:
             lbl_low = (el.text or el.description or "").strip().lower()
             is_submit_btn = (
@@ -434,8 +427,6 @@ def build_interactive_criteria(
             if compact
             else el.to_brief_label(max_text_len=28)
         )
-        if el.index in anchors:
-            label = f"{label} [anchor]"
         if el.index in ordinals:
             label = f"{label} [#{ordinals[el.index]}]"
         if boost_search_ui and not el.editable and is_top_search_candidate(el, screen) and "[search]" not in label:

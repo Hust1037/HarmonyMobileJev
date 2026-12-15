@@ -6,7 +6,6 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from ..cognition.anchor_memory import compute_page_signature
 from ..cognition.criteria import is_top_search_candidate
 from ..cognition.planner import PlanState, PlanStep, StepKind
 from ..cognition.router import DelegationContract, ProgressWatchdog, SystemTwoLease, WorkingMemory
@@ -21,6 +20,7 @@ from ..core.models import (
     NormalizedScreen,
     StepTrace,
     UIElement,
+    compute_page_signature,
 )
 from ..execution.guard import NavigationGuard
 
@@ -101,9 +101,6 @@ class LoopState:
     typed_in_step_ids: set[int] = field(default_factory=set)
     recent_jev_taps: list[tuple[int | None, str, int, str, bool]] = field(default_factory=list)
     pending_nav_edge: tuple[str, int, str, str, tuple[int, int] | None] | None = None
-    pending_anchor_tap: tuple[NormalizedScreen, str, UIElement, str] | None = None
-    commit_anchor_candidate: tuple[NormalizedScreen, str, UIElement, str] | None = None
-    anchor_blocked_sigs: set[tuple[str, int]] = field(default_factory=set)
     last_tapped_key: str = ""
     last_tapped_coords: tuple[int, int] | None = None
     step_target_keys: list[str] = field(default_factory=list)

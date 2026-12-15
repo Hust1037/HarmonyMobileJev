@@ -702,3 +702,57 @@ class RunResult:
         if self.plan_events:
             out["plan_events"] = self.plan_events
         return out
+
+
+_SIG_NUM_NORMALIZE_RE = re.compile(r"\d+")
+_SYNTHETIC_ARKUI_ID_RE = re.compile(
+    r"^(?:View|Text|Row|Column|Flex|Stack)\([^)]*\)(?:@0x[0-9a-f]+)?$",
+    re.IGNORECASE,
+)
+
+
+def _is_synthetic_element_id(el_id: str) -> bool:
+    """Return True for auto-generated ArkUI/numeric IDs rather than stable developer IDs."""
+    clean = (el_id or "").strip()
+    if not clean or clean.isdigit():
+        return True
+    return bool(_SYNTHETIC_ARKUI_ID_RE.match(clean))
+
+
+def compute_page_signature(screen: NormalizedScreen) -> str:
+    """Build a stable compact signature from top/bottom structural elements."""
+    if not screen.elements:
+        return "empty"
+    h = screen.screen_height or 2720
+    top_cut = int(h * 0.18)
+    bot_cut = int(h * 0.84)
+    tokens: list[str] = []
+    for el in screen.elements:
+        if el.bounds.top <= top_cut or el.bounds.bottom >= bot_cut:
+            el_id = (el.element_id or "").strip()
+            raw = "" if _is_synthetic_element_id(el_id) else el_id
+            if not raw:
+                raw = (el.text or el.description or "").strip()
+            if not raw:
+                continue
+            cleaned = _SIG_NUM_NORMALIZE_RE.sub("#", compact_pipe_text(raw, max_len=14))
+            if not re.sub(r"[#\W_]+", "", cleaned):
+                continue
+            if cleaned not in tokens:
+                tokens.append(cleaned)
+                if len(tokens) >= 4:
+                    break
+    if not tokens:
+        for el in screen.elements[:8]:
+            el_id = (el.element_id or "").strip()
+            raw = "" if _is_synthetic_element_id(el_id) else el_id
+            if not raw:
+                raw = (el.text or el.description or "").strip()
+            if not raw:
+                continue
+            cleaned = _SIG_NUM_NORMALIZE_RE.sub("#", compact_pipe_text(raw, max_len=14))
+            if re.sub(r"[#\W_]+", "", cleaned) and cleaned not in tokens:
+                tokens.append(cleaned)
+                if len(tokens) >= 4:
+                    break
+    return "|".join(tokens) if tokens else "generic"

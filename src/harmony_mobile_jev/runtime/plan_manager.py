@@ -623,7 +623,7 @@ def advance_post_execution_plan(
     if (
         state.manager_owned
         and state.delegation.active
-        and action.source in {"jev", "anchor", "planner"}
+        and action.source in {"jev", "planner"}
         and action.action != ActionType.DONE
     ):
         t_lbl = ""

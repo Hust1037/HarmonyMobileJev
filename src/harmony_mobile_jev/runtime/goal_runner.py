@@ -7,7 +7,6 @@ import time
 import warnings
 from typing import TYPE_CHECKING, Any
 
-from ..cognition.anchor_memory import _is_synthetic_element_id, compute_page_signature
 from ..cognition.criteria import rank_installed_apps_for_llm
 from ..cognition.llm_client import GenerativeLLMClient, LLMClientError
 from ..cognition.planner import PlanState, PlanStep, StepKind
@@ -25,6 +24,8 @@ from ..core.models import (
     AgentAction,
     NormalizedScreen,
     RunResult,
+    _is_synthetic_element_id,
+    compute_page_signature,
 )
 from ..execution.guard import NavigationGuard
 from ..reporting.reporter import write_run_artifacts
@@ -248,32 +249,7 @@ def _update_step_streaks_and_dead_ends(
     *,
     agent: HarmonyMobileJevAgent | None = None,
 ) -> set[int]:
-    """Update scroll/unchanged streaks, anchor outcomes, and dead-end blacklists."""
-    if state.pending_anchor_tap is not None:
-        prev_scr, prev_intent, tapped_el, prev_src = state.pending_anchor_tap
-        state.pending_anchor_tap = None
-        same_bundle = screen.foreground_bundle == prev_scr.foreground_bundle
-        prev_sig = compute_page_signature(prev_scr)
-        cur_sig = compute_page_signature(screen)
-        minor_el_delta = abs(len(screen.elements) - len(prev_scr.elements)) < 6
-        no_structural_transition = bool(
-            same_bundle and cur_sig == prev_sig and minor_el_delta
-        )
-        if no_structural_transition:
-            if prev_src == "anchor":
-                state.anchor_blocked_sigs.add((prev_sig, tapped_el.index))
-                state.ineffective_by_fp.setdefault(prev_scr.fingerprint, set()).add(tapped_el.index)
-                state.ineffective_by_fp.setdefault(screen.fingerprint, set()).add(tapped_el.index)
-                if agent is not None:
-                    agent.anchor_memory.record_outcome(
-                        screen=prev_scr,
-                        intent=prev_intent,
-                        element=tapped_el,
-                        succeeded=False,
-                    )
-        else:
-            state.commit_anchor_candidate = (prev_scr, prev_intent, tapped_el, prev_src)
-
+    """Update scroll/unchanged streaks and dead-end blacklists."""
     if state.steps:
         prev_step = state.steps[-1]
         if prev_step.action.action in {
@@ -472,65 +448,6 @@ def _resolve_active_plan_step(
     return cur_plan_step
 
 
-def _try_anchor_shortcut(
-    *,
-    agent: HarmonyMobileJevAgent,
-    state: LoopState,
-    screen: NormalizedScreen,
-    cur_plan_step: PlanStep | None,
-    cur_dead_ends: set[int],
-    step_num: int,
-) -> AgentAction | None:
-    """Execute a verified multi-run AnchorMemory shortcut without LLM or Jev latency."""
-    on_launcher = screen.foreground_bundle in agent.LAUNCHER_BUNDLES
-    if state.manager_owned and not state.delegation.active:
-        return None
-    if (
-        on_launcher
-        or agent.brain not in {"hybrid", "jev", "ocr_hybrid"}
-        or state.lease.is_active()
-        or state.needs_manager_reassess
-        or state.plan_step_jev_delegated_id is not None
-    ):
-        return None
-    if state.needs_manager_init and step_num > 1:
-        return None
-    if cur_plan_step is not None and cur_plan_step.kind != StepKind.NAVIGATE:
-        return None
-    if state.steps and state.steps[-1].action.source == "anchor" and state.steps[-1].foreground_bundle == screen.foreground_bundle:
-        return None
-
-    intent_query = (
-        state.delegation.subgoal
-        if (state.manager_owned and state.delegation.active and state.delegation.subgoal)
-        else (
-            state.nav_subgoal_text
-            if (cur_plan_step is not None and state.nav_subgoal_step_id == cur_plan_step.id and state.nav_subgoal_ttl > 0 and state.nav_subgoal_text)
-            else (cur_plan_step.intent if cur_plan_step is not None else (state.active_subgoal or state.goal))
-        )
-    )
-    excl = state.ineffective_by_fp.get(screen.fingerprint, set()) | cur_dead_ends
-    cur_sig = compute_page_signature(screen)
-    matches = agent.anchor_memory.match_screen(
-        screen,
-        intent=intent_query,
-        excluded_indices=excl,
-    )
-    for m in matches:
-        if not m.direct_shortcut or m.element.editable:
-            continue
-        if (cur_sig, m.element.index) in state.anchor_blocked_sigs:
-            continue
-        return AgentAction(
-            action=ActionType.TAP,
-            target_index=m.element.index,
-            confidence=1.0,
-            source="anchor",
-            note=f"AnchorMemory shortcut ({m.entry.success_count}x): {m.entry.text_hint or m.entry.element_id}",
-        )
-    return None
-
-
 def _record_step_bookkeeping(
     agent: HarmonyMobileJevAgent,
     state: LoopState,
@@ -539,20 +456,7 @@ def _record_step_bookkeeping(
     action: AgentAction,
     cur_plan_step: PlanStep | None,
 ) -> None:
-    """Update anchor learning, visited targets, and LLM-override dead-end memory."""
-    if state.commit_anchor_candidate is not None:
-        c_scr, c_intent, c_el, c_src = state.commit_anchor_candidate
-        state.commit_anchor_candidate = None
-        if action.action in {ActionType.BACK, ActionType.HOME}:
-            if c_src == "anchor":
-                agent.anchor_memory.record_outcome(
-                    screen=c_scr, intent=c_intent, element=c_el, succeeded=False
-                )
-        else:
-            agent.anchor_memory.record_outcome(
-                screen=c_scr, intent=c_intent, element=c_el, succeeded=True
-            )
-
+    """Update visited targets and recent tap dead-end bookkeeping."""
     if action.action == ActionType.TAP and action.target_index is not None:
         el = screen.find_by_index(action.target_index)
         is_tab_el = False
@@ -577,22 +481,6 @@ def _record_step_bookkeeping(
             if len(state.recent_tap_records) > 16:
                 state.recent_tap_records = state.recent_tap_records[-16:]
             is_tab_el = screen.is_horizontal_tab_like(el)
-            if (
-                not el.editable
-                and screen.foreground_bundle not in agent.LAUNCHER_BUNDLES
-                and (cur_plan_step is None or cur_plan_step.kind != StepKind.LOOP)
-                and action.source in {"llm", "anchor", "jev"}
-            ):
-                learn_intent = (
-                    state.delegation.subgoal
-                    if (state.manager_owned and state.delegation.active and state.delegation.subgoal)
-                    else (
-                        (state.nav_subgoal_text or cur_plan_step.intent)
-                        if cur_plan_step is not None
-                        else (state.active_subgoal or state.goal)
-                    )
-                )
-                state.pending_anchor_tap = (screen, learn_intent, el, action.source)
         else:
             state.last_tapped_key = ""
             state.last_tapped_coords = None
@@ -726,19 +614,6 @@ def run_goal_loop(
                 intent=cur_plan_step.intent,
                 result=cur_plan_step.result,
             )
-        elif (
-            anchor_act := _try_anchor_shortcut(
-                agent=agent,
-                state=state,
-                screen=screen,
-                cur_plan_step=cur_plan_step,
-                cur_dead_ends=cur_dead_ends,
-                step_num=step_num,
-            )
-        ) is not None:
-            action = anchor_act
-            if cur_plan_step is not None:
-                cur_plan_step.attempts += 1
         elif agent.brain == "grid_vlm":
             assert shot_path is not None
             action, llm_dec = agent._decide_with_grid_vlm(

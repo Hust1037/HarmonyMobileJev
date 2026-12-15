@@ -840,21 +840,19 @@ class TestRouterAndGenerality(unittest.TestCase):
         self.assertTrue(any(e["type"] == "macro_loop" for e in events))
         self.assertTrue(any("macro_loop(3x[" in h for h in seen_hints))
 
-    def test_jev_first_32_candidates_relaxed_pregate_and_clean_anchor(self) -> None:
-        import json
-        import tempfile
-        from pathlib import Path
-        from harmony_mobile_jev.cognition.anchor_memory import (
-            AnchorMemory,
-            compute_page_signature,
-            is_usable_page_signature,
-        )
+    def test_jev_first_32_candidates_relaxed_pregate_and_clean_signature(self) -> None:
         from harmony_mobile_jev.cognition.criteria import (
             build_interactive_criteria,
             select_focused_max_items,
         )
         from harmony_mobile_jev.cognition.output_schema import validate_and_sanitize_decision
-        from harmony_mobile_jev.core.models import Bounds, NormalizedScreen, UIElement
+        from harmony_mobile_jev.core.models import (
+            Bounds,
+            NormalizedScreen,
+            UIElement,
+            _is_synthetic_element_id,
+            compute_page_signature,
+        )
 
         # 1. Jev-First schema omits handoff -> defaults to "jev"
         mgr_dec = validate_and_sanitize_decision(
@@ -876,31 +874,15 @@ class TestRouterAndGenerality(unittest.TestCase):
         crit32 = build_interactive_criteria(scr50, max_items=32, goal="查找目标条目", compact=True)
         self.assertEqual(len(crit32), 32)
 
-        # 3. AnchorMemory cleans polluted "#" / "View(#)@0x" / comma / paren entries on load
-        with tempfile.TemporaryDirectory() as tmp:
-            mem_path = Path(tmp) / "anchors.json"
-            mem_path.write_text(
-                json.dumps(
-                    {
-                        "com.demo.workflow": [
-                            {"bundle": "com.demo.workflow", "page_sig": "#", "element_id": "266", "text_hint": "城市A, 区域B", "success_count": 5, "fail_count": 0},
-                            {"bundle": "com.demo.workflow", "page_sig": "View(#)@#x..", "element_id": "View(12)@0x60f4", "text_hint": "店铺(分店C)", "success_count": 5, "fail_count": 0},
-                            {"bundle": "com.demo.workflow", "page_sig": "nav_entry|confirm_btn", "intent_terms": ["工作", "流"], "element_id": "nav_entry", "text_hint": "静态入口", "x_pct": 0.13, "y_pct": 0.06, "success_count": 5, "fail_count": 0},
-                        ]
-                    },
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
-            am = AnchorMemory(store_path=mem_path, enable_persistence=True)
-            self.assertEqual([e.text_hint for e in am._entries.get("com.demo.workflow", [])], ["静态入口"])
-
-            syn_scr = NormalizedScreen(
-                elements=[UIElement(0, "Row", "", "View(100)@0x60f4aa11", "", Bounds(0, 0, 500, 100), True, False, False)],
-                fingerprint="fp_syn",
-                foreground_bundle="com.demo.workflow",
-            )
-            self.assertFalse(is_usable_page_signature(compute_page_signature(syn_scr)))
+        # 3. Synthetic ArkUI IDs are filtered by _is_synthetic_element_id and compute_page_signature strips numbers
+        self.assertTrue(_is_synthetic_element_id("View(12)@0x60f4"))
+        self.assertTrue(_is_synthetic_element_id("266"))
+        syn_scr = NormalizedScreen(
+            elements=[UIElement(0, "Row", "", "View(100)@0x60f4aa11", "", Bounds(0, 0, 500, 100), True, False, False)],
+            fingerprint="fp_syn",
+            foreground_bundle="com.demo.workflow",
+        )
+        self.assertEqual(compute_page_signature(syn_scr), "generic")
 
         # 4. End-to-end Jev-First: LLM plans ONCE at Step 1; Jev runs directly on a 50-element
         #    regular navigable page (NOT blocked by Pre-Gate) with 32 candidates and finishes across steps!

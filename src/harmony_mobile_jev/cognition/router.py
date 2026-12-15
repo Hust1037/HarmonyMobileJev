@@ -6,8 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .anchor_memory import _is_synthetic_element_id
-from ..core.models import ActionType, NormalizedScreen
+from ..core.models import ActionType, NormalizedScreen, _is_synthetic_element_id
 
 
 @dataclass
@@ -459,7 +458,7 @@ class ProgressWatchdog:
                 }:
                     break
                 if (
-                    st.action.source in {"jev", "anchor", "planner"}
+                    st.action.source in {"jev", "planner"}
                     and st.action.action == ActionType.TAP
                     and st.foreground_bundle == screen.foreground_bundle
                 ):

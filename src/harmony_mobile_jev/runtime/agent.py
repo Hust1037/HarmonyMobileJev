@@ -14,7 +14,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from ..cognition.anchor_memory import AnchorMemory
 from ..cognition.context_manager import MobileContextManager
 from ..cognition.criteria import (
     build_app_criteria,
@@ -91,7 +90,6 @@ class HarmonyMobileJevAgent:
         context_window: int | None = None,
         cards_dir: Path | None = None,
         app_memory_path: Path | None = None,
-        anchor_memory_path: Path | None = None,
     ) -> None:
         if brain not in {"jev", "llm", "hybrid", "grid_vlm", "ocr_hybrid"}:
             raise ValueError(f"Unsupported brain mode: {brain}")
@@ -134,10 +132,6 @@ class HarmonyMobileJevAgent:
             cards_dir=cards_dir,
             app_memory_path=app_memory_path,
             enable_persistent_memory=(not is_mock_driver) or (app_memory_path is not None),
-        )
-        self.anchor_memory = AnchorMemory(
-            store_path=anchor_memory_path,
-            enable_persistence=(not is_mock_driver) or (anchor_memory_path is not None),
         )
         self.router = EscalationRouter()
         self.executor = ActionExecutor(driver, default_step_delay_sec=step_delay_sec)
