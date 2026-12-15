@@ -204,6 +204,10 @@ class MobilerunConsole:
             if sg:
                 self._write(f"   🎯 {self._c('32', f'Subgoal -> Jev: {sg}{suffix}')}")
 
+        elif etype == "delegation_ended":
+            reason = str(event.get("reason") or "returned")
+            self._write(f"   ↩️  {self._c('33', f'Delegation -> Manager ({reason})')}")
+
         elif etype in {"plan_created", "plan_updated"}:
             plan_steps = event.get("steps") or []
             title = "Plan" if etype == "plan_created" else "Plan updated"

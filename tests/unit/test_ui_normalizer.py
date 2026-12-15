@@ -411,6 +411,29 @@ class TestUiNormalizer(unittest.TestCase):
         self.assertEqual(texts, ["搜索酒店", "酒店民宿"])
         self.assertTrue(scr.overlay_window_visible)
 
+    def test_fingerprint_covers_elements_past_index_30_and_checked_state(self) -> None:
+        def _make_calendar_tree(day26_text: str, day26_checked: bool) -> dict:
+            children = [
+                {
+                    "attributes": {
+                        "type": "Button",
+                        "text": f"day_{i}" if i != 46 else day26_text,
+                        "checked": day26_checked if i == 46 else False,
+                        "clickable": True,
+                        "bounds": f"[{(i % 7) * 160 + 40},{(i // 7) * 140 + 200}][{(i % 7) * 160 + 180},{(i // 7) * 140 + 320}]",
+                    },
+                    "children": [],
+                }
+                for i in range(60)
+            ]
+            return {"attributes": {"type": "RootNode", "bounds": "[0,0][1260,2844]"}, "children": children}
+
+        scr_a = normalize_harmony_layout(_make_calendar_tree("26", False))
+        scr_b = normalize_harmony_layout(_make_calendar_tree("26 离店", False))
+        scr_c = normalize_harmony_layout(_make_calendar_tree("26 离店", True))
+        self.assertNotEqual(scr_a.fingerprint, scr_b.fingerprint)
+        self.assertNotEqual(scr_b.fingerprint, scr_c.fingerprint)
+
 
 if __name__ == "__main__":
     unittest.main()

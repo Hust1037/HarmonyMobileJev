@@ -44,32 +44,46 @@ class TestAnchorAndConfidence(unittest.TestCase):
         router = EscalationRouter()
         scr = NormalizedScreen(elements=[], fingerprint="fp_16", foreground_bundle="com.sankuai.hmeituan")
 
-        # 16 targets dilute absolute target_conf to 0.24, but action_conf=0.86 and margin=0.11 >= 0.08
+        # Threshold-free Post-Gate ignores diluted confidence/margin when target is valid
         esc_ok = router.evaluate(
             mode="goal",
             screen=scr,
             chosen_act=ActionType.TAP,
-            conf=0.86,
+            conf=0.15,
             hybrid_conf_threshold=0.35,
-            target_conf=0.24,
-            target_margin=0.11,
+            target_conf=0.12,
+            target_margin=0.01,
             target_count=16,
         )
         self.assertFalse(esc_ok.should_escalate)
 
-        # Same 0.22 target_conf with tiny margin=0.02 (truly ambiguous) MUST still escalate!
-        esc_amb = router.evaluate(
+        # Invalid/dead-end target or dense unlabeled high-entropy screen escalates without thresholds
+        esc_invalid = router.evaluate(
             mode="goal",
             screen=scr,
             chosen_act=ActionType.TAP,
-            conf=0.86,
-            hybrid_conf_threshold=0.35,
-            target_conf=0.22,
-            target_margin=0.02,
-            target_count=16,
+            target_invalid=True,
         )
-        self.assertTrue(esc_amb.should_escalate)
-        self.assertTrue(any("low_conf" in r for r in esc_amb.reasons))
+        self.assertTrue(esc_invalid.should_escalate)
+        self.assertIn("invalid_target", esc_invalid.reasons)
+
+        pre_high_entropy = router.evaluate_pre_gate(
+            screen=scr,
+            interactive_count=28,
+            has_anchor_hit=False,
+            has_strong_text_match=False,
+        )
+        self.assertTrue(pre_high_entropy.should_escalate)
+        self.assertTrue(any("high_entropy_no_anchor" in r for r in pre_high_entropy.reasons))
+
+        # If AnchorMemory hits on that same 28-element screen, Jev runs without LLM!
+        pre_anchored = router.evaluate_pre_gate(
+            screen=scr,
+            interactive_count=28,
+            has_anchor_hit=True,
+            has_strong_text_match=False,
+        )
+        self.assertFalse(pre_anchored.should_escalate)
 
     def test_focused_pruning_and_prompt_enrichment_on_anchor_and_overlay(self) -> None:
         captured: list[dict] = []
@@ -400,6 +414,41 @@ class TestAnchorAndConfidence(unittest.TestCase):
         prompt_state = scr.to_prompt_state(max_elements=30)
         self.assertIn("nav(4/4R)", prompt_state)
         self.assertIn("@92%,7%", prompt_state)
+
+    def test_head_mid_tail_prompt_state_and_static_only_anchor_memory(self) -> None:
+        # 1. Head + Mid + Tail sampling preserves footer action buttons even on 80-element screens
+        els = [
+            UIElement(i, "Row", f"列表项_{i}", "", "", Bounds(40, 200 + (i % 20) * 90, 1200, 270 + (i % 20) * 90), True, False, False)
+            for i in range(78)
+        ] + [
+            UIElement(78, "Text", "共1晚 ¥389", "", "", Bounds(60, 2500, 500, 2600), False, False, False),
+            UIElement(79, "Button", "确定筛选", "btn_confirm", "", Bounds(800, 2480, 1180, 2620), True, False, False),
+        ]
+        scr = NormalizedScreen(elements=els, fingerprint="fp_80", foreground_bundle="com.demo.app")
+        prompt_state = scr.to_prompt_state(max_elements=45)
+        self.assertIn("[0] Row", prompt_state)
+        self.assertIn("[79] Button(click)", prompt_state)
+        self.assertIn("确定筛选", prompt_state)
+        self.assertIn("共1晚 ¥389", prompt_state)
+
+        # 2. Static-only AnchorMemory refuses dynamic dates/prices/counters even with an element_id
+        with tempfile.TemporaryDirectory() as tmp:
+            mem_path = Path(tmp) / "anchor.json"
+            mem_path.write_text(
+                '{"com.demo.app": [{"bundle": "com.demo.app", "page_sig": "顶部", "element_id": "date_bar", "text_hint": "12.25 住 2晚", "success_count": 5, "fail_count": 0}]}',
+                encoding="utf-8",
+            )
+            am = AnchorMemory(store_path=mem_path, enable_persistence=True)
+            dyn_el = UIElement(0, "Row", "12.25 住 2晚", "date_bar", "", Bounds(40, 200, 1100, 320), True, False, False)
+            price_el = UIElement(1, "Button", "¥389 起", "price_btn", "", Bounds(40, 340, 1100, 460), True, False, False)
+            static_el = UIElement(2, "Button", "酒店/旅行", "hotel_tab", "", Bounds(40, 480, 400, 600), True, False, False)
+            test_scr = NormalizedScreen(elements=[dyn_el, price_el, static_el], fingerprint="fp_t", foreground_bundle="com.demo.app")
+            am.record_outcome(screen=test_scr, intent="选12月25日日期", element=dyn_el, succeeded=True)
+            am.record_outcome(screen=test_scr, intent="查看价格", element=price_el, succeeded=True)
+            am.record_outcome(screen=test_scr, intent="进入酒店频道", element=static_el, succeeded=True)
+            self.assertEqual(am.match_screen(test_scr, intent="12.25 住 2晚"), [])
+            self.assertEqual(am.match_screen(test_scr, intent="查看价格"), [])
+            self.assertEqual(len(am.match_screen(test_scr, intent="进入酒店频道")), 1)
 
 
 if __name__ == "__main__":

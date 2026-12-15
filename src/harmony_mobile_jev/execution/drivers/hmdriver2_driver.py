@@ -233,12 +233,15 @@ class HmDriver2Adapter:
                     return raw
             except Exception as exc:
                 low_err = str(exc).lower()
-                if "illegal capture api" in low_err or "not support" in low_err:
-                    continue
                 if hasattr(client, "_hmjev_rx_buf"):
                     client._hmjev_rx_buf.clear()
+                if "illegal capture api" in low_err or "not support" in low_err:
+                    continue
+                if self._capture_layout_supported is None:
+                    self._capture_layout_supported = False
                 return None
-        self._capture_layout_supported = False
+        if self._capture_layout_supported is None:
+            self._capture_layout_supported = False
         return None
 
     def dump_layout(self) -> dict[str, Any]:

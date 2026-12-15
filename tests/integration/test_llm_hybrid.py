@@ -10,17 +10,17 @@ from harmony_mobile_jev.core.models import JevChoiceResult, JevResponse
 
 
 class LowConfJevClient(MockJevClient):
-    """Simulates Jev returning low confidence so Hybrid must escalate to System Two."""
+    """Simulates Jev returning explicit BLOCKED so Hybrid must escalate to System Two."""
 
     def system_one(self, state, questions, *, enable_images=False, enable_long_context=False):
         resp = super().system_one(
             state, questions, enable_images=enable_images, enable_long_context=enable_long_context
         )
-        if "action" in resp.choices:
+        if "action" in resp.choices and "BLOCKED" in questions.get("action", {}).get("criteria", {}):
             resp.choices["action"] = JevChoiceResult(
-                choice=resp.choices["action"].choice,
-                probabilities=resp.choices["action"].probabilities,
-                confidence=0.41,
+                choice="BLOCKED",
+                probabilities={"BLOCKED": 0.90},
+                confidence=0.90,
             )
         return resp
 
@@ -52,7 +52,6 @@ class TestLlmAndHybridBrains(unittest.TestCase):
             jev_client=jev,
             llm_client=llm,
             brain="hybrid",
-            hybrid_conf_threshold=0.72,
             max_steps=8,
             step_delay_sec=0.0,
         )
@@ -61,7 +60,7 @@ class TestLlmAndHybridBrains(unittest.TestCase):
         self.assertEqual(res.brain, "hybrid")
         self.assertGreater(jev.call_count, 0)
         self.assertGreater(llm.call_count, 0)
-        self.assertTrue(any("low_conf" in s.action.note for s in res.steps))
+        self.assertTrue(any("jev_blocked" in s.action.note for s in res.steps))
 
     def test_hybrid_audit_escalates_on_webview_blind_spot(self) -> None:
         driver = MockHarmonyDriver(scenario="compliant")

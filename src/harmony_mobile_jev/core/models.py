@@ -359,17 +359,37 @@ class NormalizedScreen:
         if len(self.elements) <= max_elements or not prioritize_interactive:
             selected = self.elements[:max_elements]
         else:
+            def _pick_head_mid_tail(items: list[UIElement], cap: int) -> list[UIElement]:
+                if len(items) <= cap:
+                    return list(items)
+                if cap <= 2:
+                    return list(items[:cap])
+                tail_n = min(max(2, cap // 5), len(items) // 3)
+                head_n = min(max(2, cap // 3), len(items) - tail_n)
+                mid_n = max(0, cap - head_n - tail_n)
+                chosen = list(items[:head_n])
+                if mid_n > 0:
+                    mid_pool = items[head_n : len(items) - tail_n]
+                    if len(mid_pool) <= mid_n:
+                        chosen.extend(mid_pool)
+                    else:
+                        step = len(mid_pool) / float(mid_n)
+                        chosen.extend(mid_pool[int(i * step)] for i in range(mid_n))
+                if tail_n > 0:
+                    chosen.extend(items[-tail_n:])
+                return chosen
+
             interactive = [el for el in self.elements if el.clickable or el.editable]
             static_ctx = [
                 el for el in self.elements
                 if not (el.clickable or el.editable) and (el.text or el.description)
             ]
-            # Reserve a few slots for static page headers/values so dense screens stay readable
+            # Reserve slots for top headers and bottom summary text so dense screens stay readable
             static_reserve = min(len(static_ctx), max(0, max_elements // 6)) if static_ctx else 0
             interactive_cap = max(1, max_elements - static_reserve)
-            selected = list(interactive[:interactive_cap])
+            selected = _pick_head_mid_tail(interactive, interactive_cap)
             chosen_ids = {el.index for el in selected}
-            for el in static_ctx:
+            for el in _pick_head_mid_tail(static_ctx, max_elements - len(selected)):
                 if len(selected) >= max_elements:
                     break
                 if el.index not in chosen_ids:

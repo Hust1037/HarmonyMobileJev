@@ -15,6 +15,38 @@ from ..core.models import NormalizedScreen, UIElement, compact_pipe_text
 DEFAULT_ANCHOR_MEMORY_PATH = Path.home() / ".hmjev" / "anchor_memory.json"
 
 _NUM_NORMALIZE_RE = re.compile(r"\d+")
+_SYNTHETIC_ARKUI_ID_RE = re.compile(r"^(?:View|Text|Row|Column|Flex|Stack)\([^)]*\)(?:@0x[0-9a-f]+)?$", re.IGNORECASE)
+_DYNAMIC_LIST_ENTITY_RE = re.compile(r"(?:[,，]\s*\S|[(（][^()（）]{2,}[)）])")
+# Reject dynamic business-value/state widgets (dates, prices, counters, ranges) from static entry anchors
+_DYNAMIC_VALUE_HINT_RE = re.compile(
+    r"(?:"
+    r"\d+\s*[.,:/-]\s*\d+"
+    r"|[¥￥$]\s*\d+"
+    r"|\d+\s*(?:元|晚|天|米|km|m|%|个|条|次|人|星|分|时|日|月|号|住|离|起|折)"
+    r"|(?:住|离|checkin|checkout)\s*[:：]?\s*\d+"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_synthetic_element_id(el_id: str) -> bool:
+    clean = (el_id or "").strip()
+    if not clean:
+        return True
+    if clean.isdigit():
+        return True
+    return bool(_SYNTHETIC_ARKUI_ID_RE.match(clean))
+
+
+def is_usable_page_signature(sig: str) -> bool:
+    """Return True only when a page signature carries real non-placeholder structural identity."""
+    clean = (sig or "").strip()
+    if not clean or clean in {"empty", "generic"}:
+        return False
+    if "View(#)@" in clean:
+        return False
+    stripped = re.sub(r"[#|\s._-]+", "", clean)
+    return len(stripped) >= 2
 
 
 def compute_page_signature(screen: NormalizedScreen) -> str:
@@ -27,19 +59,32 @@ def compute_page_signature(screen: NormalizedScreen) -> str:
     tokens: list[str] = []
     for el in screen.elements:
         if el.bounds.top <= top_cut or el.bounds.bottom >= bot_cut:
-            raw = (el.element_id or el.text or el.description or "").strip()
+            el_id = (el.element_id or "").strip()
+            raw = "" if _is_synthetic_element_id(el_id) else el_id
+            if not raw:
+                raw = (el.text or el.description or "").strip()
             if not raw:
                 continue
             cleaned = _NUM_NORMALIZE_RE.sub("#", compact_pipe_text(raw, max_len=14))
-            if cleaned and cleaned not in tokens:
+            if not re.sub(r"[#\W_]+", "", cleaned):
+                continue
+            if cleaned not in tokens:
                 tokens.append(cleaned)
                 if len(tokens) >= 4:
                     break
     if not tokens:
-        for el in screen.elements[:4]:
-            raw = (el.element_id or el.text or el.description or "").strip()
-            if raw:
-                tokens.append(_NUM_NORMALIZE_RE.sub("#", compact_pipe_text(raw, max_len=14)))
+        for el in screen.elements[:8]:
+            el_id = (el.element_id or "").strip()
+            raw = "" if _is_synthetic_element_id(el_id) else el_id
+            if not raw:
+                raw = (el.text or el.description or "").strip()
+            if not raw:
+                continue
+            cleaned = _NUM_NORMALIZE_RE.sub("#", compact_pipe_text(raw, max_len=14))
+            if re.sub(r"[#\W_]+", "", cleaned) and cleaned not in tokens:
+                tokens.append(cleaned)
+                if len(tokens) >= 4:
+                    break
     return "|".join(tokens) if tokens else "generic"
 
 
@@ -115,13 +160,23 @@ class AnchorMemory:
                 if not isinstance(item, dict):
                     continue
                 try:
+                    entry_hint = str(item.get("text_hint") or "")
+                    entry_sig = str(item.get("page_sig") or "")
+                    entry_id = str(item.get("element_id") or "")
+                    if not is_usable_page_signature(entry_sig):
+                        continue
+                    if entry_hint and (
+                        _DYNAMIC_VALUE_HINT_RE.search(entry_hint)
+                        or _DYNAMIC_LIST_ENTITY_RE.search(entry_hint)
+                    ):
+                        continue
                     parsed.append(
                         AnchorEntry(
                             bundle=str(item.get("bundle") or bundle),
-                            page_sig=str(item.get("page_sig") or ""),
+                            page_sig=entry_sig,
                             intent_terms=[str(t) for t in (item.get("intent_terms") or []) if t],
-                            element_id=str(item.get("element_id") or ""),
-                            text_hint=str(item.get("text_hint") or ""),
+                            element_id="" if _is_synthetic_element_id(entry_id) else entry_id,
+                            text_hint=entry_hint,
                             node_type=str(item.get("node_type") or ""),
                             x_pct=float(item.get("x_pct") or 0.0),
                             y_pct=float(item.get("y_pct") or 0.0),
@@ -166,7 +221,12 @@ class AnchorMemory:
         if not raw:
             return ""
         txt = compact_pipe_text(raw, max_len=20)
-        if txt.isdigit() or len(txt) > 20:
+        if (
+            txt.isdigit()
+            or len(txt) > 20
+            or _DYNAMIC_VALUE_HINT_RE.search(raw)
+            or _DYNAMIC_LIST_ENTITY_RE.search(raw)
+        ):
             return ""
         return txt
 
@@ -183,6 +243,7 @@ class AnchorMemory:
             return []
         excl = excluded_indices or set()
         page_sig = compute_page_signature(screen)
+        sig_usable = is_usable_page_signature(page_sig)
         goal_terms = extract_goal_terms(intent)
         intent_low = intent.lower()
         candidates = [
@@ -202,11 +263,15 @@ class AnchorMemory:
             if not hint_in_intent and term_overlap == 0:
                 continue
 
-            sig_match = entry.page_sig == page_sig
+            sig_match = bool(sig_usable and entry.page_sig == page_sig)
             scored_els: list[tuple[UIElement, float]] = []
             for el in candidates:
                 sc = 0.0
-                id_match = bool(entry.element_id and el.element_id == entry.element_id)
+                id_match = bool(
+                    entry.element_id
+                    and not _is_synthetic_element_id(entry.element_id)
+                    and el.element_id == entry.element_id
+                )
                 el_txt = self._clean_text_hint(el)
                 txt_exact = bool(entry.text_hint and el_txt and el_txt.lower() == entry.text_hint.lower())
                 txt_sub = bool(
@@ -244,7 +309,13 @@ class AnchorMemory:
             scored_els.sort(key=lambda pair: -pair[1])
             best_el, best_sc = scored_els[0]
             unique_el = len(scored_els) == 1 or (scored_els[0][1] - scored_els[1][1] >= 1.5)
-            is_direct = bool(entry.is_direct_shortcut and sig_match and unique_el)
+            has_semantic_id = bool(entry.element_id and not _is_synthetic_element_id(entry.element_id))
+            is_direct = bool(
+                entry.is_direct_shortcut
+                and sig_match
+                and unique_el
+                and (has_semantic_id or hint_in_intent)
+            )
             matches.append(
                 AnchorMatch(
                     entry=entry,
@@ -275,11 +346,20 @@ class AnchorMemory:
         bundle = (screen.foreground_bundle or "").strip()
         if not bundle or not intent:
             return
-        el_id = (element.element_id or "").strip()
+        raw_el_id = (element.element_id or "").strip()
+        el_id = "" if _is_synthetic_element_id(raw_el_id) else raw_el_id
+        raw_el_text = (element.text or element.description or "").strip()
+        if raw_el_text and (
+            _DYNAMIC_VALUE_HINT_RE.search(raw_el_text)
+            or _DYNAMIC_LIST_ENTITY_RE.search(raw_el_text)
+        ):
+            return
         text_hint = self._clean_text_hint(element)
         if not el_id and not text_hint:
             return
         page_sig = compute_page_signature(screen)
+        if not is_usable_page_signature(page_sig):
+            return
         terms = sorted(extract_goal_terms(intent))[:6]
         if not terms and not text_hint:
             return

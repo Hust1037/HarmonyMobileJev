@@ -40,10 +40,11 @@ from .output_schema import (
     resolve_output_token_budget,
     validate_and_sanitize_decision,
 )
-from .router import EscalationDecision, EscalationRouter, SystemTwoLease, WorkingMemory
+from .router import DelegationContract, EscalationDecision, EscalationRouter, SystemTwoLease, WorkingMemory
 
 __all__ = [
     "AppCardRegistry",
+    "DelegationContract",
     "EscalationDecision",
     "EscalationRouter",
     "GenerativeLLMClient",

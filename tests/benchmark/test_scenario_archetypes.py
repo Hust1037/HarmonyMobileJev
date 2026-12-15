@@ -294,28 +294,35 @@ class TestGeneralizationArchetypes(unittest.TestCase):
     def test_archetype_5_calibrated_margin_uncertainty_signal(self) -> None:
         router = EscalationRouter()
         scr = NormalizedScreen(elements=[], fingerprint="fp_x", foreground_bundle="com.demo.app")
-        # Conf=0.40 is above 0.35 threshold, but top1-top2 margin=0.03 -> ambiguous_margin escalates!
-        esc = router.evaluate(
-            mode="goal",
-            screen=scr,
-            chosen_act=ActionType.TAP,
-            conf=0.40,
-            hybrid_conf_threshold=0.35,
-            prob_margin=0.03,
-        )
-        self.assertTrue(esc.should_escalate)
-        self.assertTrue(any("ambiguous_margin" in r for r in esc.reasons))
-
-        # Conf=0.42 with clear margin=0.25 -> Jev proceeds directly!
+        # Threshold-free routing: low raw confidence/margin on valid TAP must NOT escalate;
+        # explicit BLOCKED or high-entropy dense icon screens escalate cleanly instead.
         esc_clear = router.evaluate(
             mode="goal",
             screen=scr,
             chosen_act=ActionType.TAP,
-            conf=0.42,
+            conf=0.18,
             hybrid_conf_threshold=0.35,
-            prob_margin=0.25,
+            prob_margin=0.02,
         )
         self.assertFalse(esc_clear.should_escalate)
+
+        esc_blocked = router.evaluate(
+            mode="goal",
+            screen=scr,
+            chosen_act=ActionType.WAIT,
+            jev_blocked=True,
+        )
+        self.assertTrue(esc_blocked.should_escalate)
+        self.assertIn("jev_blocked", esc_blocked.reasons)
+
+        pre_dense = router.evaluate_pre_gate(
+            screen=scr,
+            interactive_count=30,
+            has_anchor_hit=False,
+            has_strong_text_match=False,
+        )
+        self.assertTrue(pre_dense.should_escalate)
+        self.assertTrue(any("high_entropy_no_anchor" in r for r in pre_dense.reasons))
 
 
 if __name__ == "__main__":

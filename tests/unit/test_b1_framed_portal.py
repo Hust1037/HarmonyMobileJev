@@ -172,6 +172,31 @@ class TestB1FramedPortalAndWindows(unittest.TestCase):
         self.assertEqual(scr.elements[0].window_id, "2309")
         self.assertEqual(scr.elements[-1].window_id, "3105")
 
+    def test_captures_probe_failure_caches_unsupported_state(self) -> None:
+        calls = []
+
+        class _NoCapClient:
+            sock = None
+
+            def _recv_msg(self, *args, **kwargs):
+                return ""
+
+            def invoke_captures(self, api: str, args=None):
+                calls.append(api)
+                raise RuntimeError("socket timeout or unsupported")
+
+        class _FakeDriver:
+            def __init__(self) -> None:
+                self._client = _NoCapClient()
+
+        adapter = HmDriver2Adapter(driver_instance=_FakeDriver())
+        self.assertIsNone(adapter._dump_layout_via_socket())
+        self.assertIs(adapter._capture_layout_supported, False)
+        self.assertEqual(calls, ["dumpLayout"])
+        # Second call skips RPC completely instead of probing on every step
+        self.assertIsNone(adapter._dump_layout_via_socket())
+        self.assertEqual(calls, ["dumpLayout"])
+
 
 if __name__ == "__main__":
     unittest.main()

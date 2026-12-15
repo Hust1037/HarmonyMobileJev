@@ -943,18 +943,24 @@ class TestScopeActMechanisms(unittest.TestCase):
 
         router = EscalationRouter()
         scr = NormalizedScreen(elements=[], fingerprint="fp_type", foreground_bundle="com.sankuai.hmeituan")
-        esc = router.evaluate(
+        esc_ok = router.evaluate(
             mode="goal",
             screen=scr,
             chosen_act=ActionType.TYPE_TEXT,
-            conf=0.80,
+            conf=0.20,
             hybrid_conf_threshold=0.35,
-            target_conf=0.27,
-            target_margin=0.12,
-            target_count=16,
+            target_conf=0.20,
         )
-        self.assertTrue(esc.should_escalate)
-        self.assertTrue(any("low_conf" in r for r in esc.reasons))
+        self.assertFalse(esc_ok.should_escalate)
+
+        esc_missing = router.evaluate(
+            mode="goal",
+            screen=scr,
+            chosen_act=ActionType.TYPE_TEXT,
+            missing_input_text=True,
+        )
+        self.assertTrue(esc_missing.should_escalate)
+        self.assertIn("missing_input_text", esc_missing.reasons)
 
     def test_drift_tap_blacklists_trigger_and_pre_escalates_app_drift(self) -> None:
         class DriftLoopDriver(MockHarmonyDriver):

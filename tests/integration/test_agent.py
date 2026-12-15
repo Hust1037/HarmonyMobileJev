@@ -287,7 +287,7 @@ class TestHarmonyMobileJevAgent(unittest.TestCase):
         self.assertNotIn("region", calls[0]["questions"])
         self.assertIn("target", calls[0]["questions"])
         target_crit = calls[0]["questions"]["target"]["criteria"]
-        self.assertLessEqual(len(target_crit), 18)
+        self.assertLessEqual(len(target_crit), 32)
         self.assertIn("38", target_crit)
         self.assertEqual(res.steps[0].action.target_index, 38)
         self.assertEqual(res.steps[0].jev_input_tokens, 320)

@@ -178,18 +178,17 @@ def select_focused_max_items(
     screen: NormalizedScreen,
     goal: str,
     *,
-    base_max: int = 16,
+    base_max: int = 32,
     anchor_indices: set[int] | None = None,
     excluded_indices: set[int] | None = None,
     need_input: bool = False,
     boost_search_ui: bool = False,
     warning: bool = False,
 ) -> int:
-    """Narrow candidate count on high-signal screens so Jev softmax mass stays concentrated."""
+    """Narrow candidate count on high-signal screens while allowing up to 32 candidates on lists."""
     if warning:
-        return max(base_max, 18)
+        return max(base_max, 32)
     excl = excluded_indices or set()
-    anchors = anchor_indices or set()
     interactive = [
         el for el in screen.elements
         if (el.clickable or el.editable) and el.index not in excl
@@ -209,7 +208,7 @@ def select_focused_max_items(
             or (boost_search_ui and is_top_search_candidate(el, screen))
         )
         if 1 <= strong_hits <= 3:
-            return min(base_max, 10)
+            return min(base_max, 12)
     return base_max
 
 
@@ -402,7 +401,7 @@ def build_interactive_criteria(
                     diverse_bottom.append(bottom_cands[lo])
                 lo += 1
                 hi -= 1
-            bottom_quota = min(4, max(2, max_items // 4))
+            bottom_quota = min(6, max(2, max_items // 4))
             for pos in diverse_bottom[:bottom_quota]:
                 if len(chosen_pos) >= max_items:
                     break
@@ -413,7 +412,7 @@ def build_interactive_criteria(
             pos for pos in ranked_all
             if pos not in chosen_pos and interactive[pos].bounds.top <= top_cut
         ]
-        for pos in top_cands[: min(3, max(1, max_items // 4))]:
+        for pos in top_cands[: min(5, max(1, max_items // 4))]:
             if len(chosen_pos) >= max_items:
                 break
             chosen_pos.add(pos)

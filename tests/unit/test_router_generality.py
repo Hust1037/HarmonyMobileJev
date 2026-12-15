@@ -29,7 +29,7 @@ class TestRouterAndGenerality(unittest.TestCase):
                     return JevResponse(
                         model="mock",
                         choices={
-                            "action": JevChoiceResult(choice="SCROLL_DOWN", probabilities={"SCROLL_DOWN": 0.2}, confidence=0.2),
+                            "action": JevChoiceResult(choice="BLOCKED", probabilities={"BLOCKED": 0.9}, confidence=0.9),
                         },
                         input_tokens=100,
                         latency_ms=10.0,
@@ -114,10 +114,20 @@ class TestRouterAndGenerality(unittest.TestCase):
                 self.n += 1
                 if self.n == 1:
                     raise JevClientError("TypeSafe Jev API HTTP 503: upstream unavailable")
+                if self.n == 2:
+                    # Triggers Post-Gate `unsafe_escape` after LLM step -> LLM timeout degrades back to Jev
+                    return JevResponse(
+                        model="mock",
+                        choices={
+                            "action": JevChoiceResult(choice="BACK", probabilities={"BACK": 0.90}, confidence=0.90),
+                        },
+                        input_tokens=80,
+                        latency_ms=10.0,
+                    )
                 return JevResponse(
                     model="mock",
                     choices={
-                        "action": JevChoiceResult(choice="DONE", probabilities={"DONE": 0.25}, confidence=0.25),
+                        "action": JevChoiceResult(choice="DONE", probabilities={"DONE": 0.90}, confidence=0.90),
                     },
                     input_tokens=80,
                     latency_ms=10.0,
@@ -136,12 +146,12 @@ class TestRouterAndGenerality(unittest.TestCase):
             llm_client=FlakyLLM(),
             brain="hybrid",
             hybrid_conf_threshold=0.35,
-            max_steps=3,
+            max_steps=4,
             step_delay_sec=0.0,
         )
         res = agent.run_goal("打开设置")
         self.assertTrue(res.success)
-        self.assertEqual(len(res.steps), 2)
+        self.assertEqual(len(res.steps), 3)
         self.assertEqual(res.steps[0].action.source, "llm")
         self.assertIn("jev_failover", res.steps[0].action.note)
         self.assertEqual(res.steps[1].action.source, "jev")
@@ -508,6 +518,646 @@ class TestRouterAndGenerality(unittest.TestCase):
         self.assertFalse(
             _is_redundant_back_subgoal(AgentAction(action=ActionType.BACK), scr, "向下滚动并点击「电池」")
         )
+
+    def test_threshold_free_pre_gate_and_post_gate_invariants(self) -> None:
+        from harmony_mobile_jev.cognition.router import EscalationRouter
+        from harmony_mobile_jev.core.models import NormalizedScreen
+
+        router = EscalationRouter()
+        scr = NormalizedScreen(elements=[], fingerprint="fp_dense", foreground_bundle="com.demo.feed")
+
+        # Pre-Gate: dense screen (>=25 interactive elements) without anchor or text match skips Jev directly
+        pre_dense = router.evaluate_pre_gate(
+            screen=scr,
+            interactive_count=32,
+            has_anchor_hit=False,
+            has_strong_text_match=False,
+        )
+        self.assertTrue(pre_dense.should_escalate)
+        self.assertIn("high_entropy_no_anchor(interactive=32)", pre_dense.reasons)
+
+        # Same dense screen with strong lexical text match stays with Jev
+        pre_matched = router.evaluate_pre_gate(
+            screen=scr,
+            interactive_count=32,
+            has_anchor_hit=False,
+            has_strong_text_match=True,
+        )
+        self.assertFalse(pre_matched.should_escalate)
+
+        # Pre-Gate: nav_subgoal unchanged after Jev TAP triggers immediately
+        pre_sub = router.evaluate_pre_gate(
+            screen=scr,
+            unchanged_streak=1,
+            has_nav_subgoal=True,
+            prev_was_jev_tap=True,
+        )
+        self.assertIn("nav_subgoal_unchanged", pre_sub.reasons)
+
+        # Post-Gate: unverified DONE, invalid OPEN_APP, unsafe BACK/HOME escalate regardless of conf
+        self.assertIn(
+            "unverified_done",
+            router.evaluate(mode="goal", screen=scr, chosen_act=ActionType.DONE, conf=0.99, unverified_done=True).reasons,
+        )
+        self.assertIn(
+            "invalid_open_app",
+            router.evaluate(mode="goal", screen=scr, chosen_act=ActionType.OPEN_APP, conf=0.99, open_app_invalid=True).reasons,
+        )
+        self.assertIn(
+            "unsafe_escape",
+            router.evaluate(mode="goal", screen=scr, chosen_act=ActionType.BACK, conf=0.99, allow_escape=False).reasons,
+        )
+
+    def test_ssl_eof_retry_tls12_and_direct_manager_failover_to_jev(self) -> None:
+        import json as _json
+        import ssl
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch
+
+        from harmony_mobile_jev.cognition.llm_client import GenerativeLLMClient
+
+        client = GenerativeLLMClient(provider="anthropic", api_key="sk-test", model="MiniMax-M4", base_url="https://api.minimaxi.com/anthropic")
+        seen_tls12_flags: list[bool] = []
+
+        class _FakeResp:
+            headers: dict[str, str] = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return _json.dumps({"ok": True}).encode("utf-8")
+
+        class _FakeOpener:
+            def __init__(self, force_tls12: bool) -> None:
+                self.force_tls12 = force_tls12
+
+            def open(self, req, timeout=None):
+                seen_tls12_flags.append(self.force_tls12)
+                if len(seen_tls12_flags) == 1:
+                    raise urllib.error.URLError(ssl.SSLEOFError("[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred"))
+                return _FakeResp()
+
+        def _fake_build_ssl(force_tls12: bool = False):
+            ctx = ssl.create_default_context()
+            ctx._test_force_tls12 = force_tls12  # type: ignore[attr-defined]
+            return ctx
+
+        def _fake_build_opener(handler):
+            return _FakeOpener(bool(getattr(handler._context, "_test_force_tls12", False)))  # type: ignore[attr-defined]
+
+        with (
+            patch.object(client, "_build_ssl_context", side_effect=_fake_build_ssl),
+            patch.object(urllib.request, "build_opener", side_effect=_fake_build_opener),
+            patch("harmony_mobile_jev.cognition.llm_client.time.sleep"),
+        ):
+            client._ssl_ctx = _fake_build_ssl(False)
+            data, _ = client._post_json("https://api.minimaxi.com/anthropic/v1/messages", {"a": 1}, {})
+        self.assertEqual(data, {"ok": True})
+        self.assertEqual(seen_tls12_flags, [False, True])
+
+        # Direct Manager Step 1 transient LLM failure gracefully falls back to Jev instead of crashing
+        events: list[dict] = []
+
+        class FailingDirectLLM(MockLLMClient):
+            use_dynamic_manager = True
+
+            def decide(self, **kwargs) -> LLMDecision:
+                raise LLMClientError("transient SSL EOF")
+
+        agent = HarmonyMobileJevAgent(
+            driver=MockHarmonyDriver(scenario="compliant"),
+            jev_client=MockJevClient(),
+            llm_client=FailingDirectLLM(),
+            brain="hybrid",
+            max_steps=4,
+            step_delay_sec=0.0,
+            on_event=events.append,
+        )
+        res = agent.run_goal("打开设置，查看WLAN并记录")
+        self.assertTrue(any(e["type"] == "llm_direct_failover" for e in events))
+        self.assertGreaterEqual(len(res.steps), 1)
+        self.assertEqual(res.steps[0].action.source, "jev")
+
+    def test_macro_loop_dense_matrix_and_strict_done_when_gating(self) -> None:
+        from harmony_mobile_jev.cognition.router import EscalationRouter, ProgressWatchdog
+        from harmony_mobile_jev.core.models import Bounds, NormalizedScreen, UIElement
+
+        # 1. Macro-loop detector catches >=3 non-consecutive revisits to same (page_sig, step_id, goal)
+        seq = [
+            ("list_sig", 2, "筛选日期"),
+            ("modal_sig", 2, "筛选日期"),
+            ("scrolled_sig", 2, "筛选日期"),
+            ("list_sig", 2, "筛选日期"),
+            ("modal_sig", 2, "筛选日期"),
+            ("list_sig", 2, "筛选日期"),
+        ]
+        hit = ProgressWatchdog.detect_macro_loop(seq, min_repeats=3, window=12)
+        self.assertEqual(hit, (3, "list_sig"))
+
+        # Multi-step scrolling on same page_sig does NOT falsely count as macro loop
+        scroll_seq = [
+            ("list_sig", 2, "浏览列表"),
+            ("other_sig", 2, "浏览列表"),
+            ("list_sig", 2, "浏览列表"),
+            ("list_sig", 2, "浏览列表"),
+        ]
+        self.assertIsNone(ProgressWatchdog.detect_macro_loop(scroll_seq, min_repeats=3, window=12))
+
+        # 2. Dense homogeneous selection matrix (>=10 short numeric/code cells & >=25 interactive) skips Jev
+        matrix_els = [
+            UIElement(i, "Text", str(i + 1), "", "", Bounds(40 + (i % 7) * 160, 300 + (i // 7) * 120, 180 + (i % 7) * 160, 400 + (i // 7) * 120), True, False, False)
+            for i in range(30)
+        ]
+        matrix_scr = NormalizedScreen(elements=matrix_els, fingerprint="fp_cal", foreground_bundle="com.demo.cal")
+        grid_cells = ProgressWatchdog.count_homogeneous_grid_cells(matrix_scr)
+        self.assertGreaterEqual(grid_cells, 10)
+        pre = EscalationRouter().evaluate_pre_gate(
+            screen=matrix_scr,
+            interactive_count=30,
+            has_strong_text_match=True,
+            dense_matrix_cells=grid_cells,
+            macro_loop_hit=hit,
+        )
+        self.assertTrue(any("dense_selection_matrix" in r for r in pre.reasons))
+        self.assertTrue(any("macro_loop(3x[list_sig])" in r for r in pre.reasons))
+
+        # Commercial product/hotel list with prices & ratings must NOT trigger dense_selection_matrix
+        list_els = [
+            UIElement(i, "Text", ["¥389", "4.8分", "500m"][i % 3], "", "", Bounds(40, 300 + i * 60, 400, 350 + i * 60), True, False, False)
+            for i in range(30)
+        ]
+        list_scr = NormalizedScreen(elements=list_els, fingerprint="fp_list", foreground_bundle="com.demo.shop")
+        self.assertLess(ProgressWatchdog.count_homogeneous_grid_cells(list_scr), 10)
+        from harmony_mobile_jev.runtime.jev_executor import _has_strong_text_match
+        self.assertTrue(
+            _has_strong_text_match({str(k): f"商品{k}" for k in range(16)}, "向下滑动浏览列表", "", submit_pending=False)
+        )
+
+        # 3. Strict done_when gating: dynamic Manager with unmet done_when does NOT expose DONE after 2 steps
+        seen_criteria_actions: list[list[str]] = []
+
+        class SlowGridDriver(MockHarmonyDriver):
+            def __init__(self) -> None:
+                super().__init__(scenario="compliant")
+                self.n = 0
+
+            def get_foreground_app(self):
+                return ("com.demo.app", "MainAbility")
+
+            def tap(self, x: int, y: int) -> bool:
+                self.n += 1
+                return True
+
+            def swipe(self, x1: int, y1: int, x2: int, y2: int, duration: int = 300) -> bool:
+                self.n += 1
+                return True
+
+            def dump_layout(self):
+                return {
+                    "attributes": {"type": "root", "bounds": "[0,0][1260,2720]", "bundleName": "com.demo.app"},
+                    "children": [
+                        {"attributes": {"type": "Button", "text": f"选项_{self.n}", "clickable": True, "bounds": "[80,500][400,620]"}, "children": []},
+                    ],
+                }
+
+        class SubgoalLLM(MockLLMClient):
+            use_dynamic_manager = True
+
+            def decide(self, **kwargs) -> LLMDecision:
+                self.call_count += 1
+                if self.call_count == 1:
+                    return LLMDecision(action="TAP", target_index=0, handoff="jev", subgoal="下滑找到目标选项", done_when="已确认成功", executor_steps=2, reasoning="step1")
+                return LLMDecision(action="DONE", step_status="done", reasoning="done")
+
+        class SpyActionJev(MockJevClient):
+            def system_one(self, state, questions, **kwargs):
+                seen_criteria_actions.append(list(questions["action"]["criteria"].keys()))
+                return JevResponse(model="m", choices={"action": JevChoiceResult("SCROLL_DOWN", {"SCROLL_DOWN": 0.9}, 0.9)}, input_tokens=50)
+
+        agent = HarmonyMobileJevAgent(
+            driver=SlowGridDriver(),
+            jev_client=SpyActionJev(),
+            llm_client=SubgoalLLM(),
+            brain="hybrid",
+            auto_launch_app=False,
+            max_steps=6,
+            step_delay_sec=0.0,
+        )
+        res = agent.run_goal("打开应用，先选中目标选项再读取结果")
+        self.assertTrue(res.success)
+        self.assertGreaterEqual(len(seen_criteria_actions), 2)
+        for acts in seen_criteria_actions:
+            self.assertNotIn("DONE", acts)
+
+    def test_window_level_macro_loop_breaks_across_rephrased_subgoals_and_path_c(self) -> None:
+        from harmony_mobile_jev.cognition.router import ProgressWatchdog
+
+        # Rephrased subgoals on step_id=None still trigger macro_loop when revisiting page_sig >= 3x
+        rephrased_seq = [
+            ("酒店搜索页", None, "设置日期"),
+            ("日历弹窗", None, "选下周五"),
+            ("酒店搜索页", None, "重开日历改日期"),
+            ("日历弹窗", None, "改离店"),
+            ("酒店搜索页", None, "确认1晚日期"),
+        ]
+        self.assertEqual(
+            ProgressWatchdog.detect_macro_loop(rephrased_seq, min_repeats=3, window=12),
+            (3, "酒店搜索页"),
+        )
+
+        # End-to-end Path C (direct LLM lease) receives macro_loop hint & emits event
+        events: list[dict] = []
+        seen_hints: list[str] = []
+
+        class ToggleModalDriver(MockHarmonyDriver):
+            def __init__(self) -> None:
+                super().__init__(scenario="compliant")
+                self.in_modal = False
+
+            def get_foreground_app(self):
+                return ("com.demo.hotel", "MainAbility")
+
+            def tap(self, x: int, y: int) -> bool:
+                self.in_modal = not self.in_modal
+                return True
+
+            def dump_layout(self):
+                title = "弹层选项" if self.in_modal else "酒店首页"
+                return {
+                    "attributes": {"type": "root", "bounds": "[0,0][1260,2720]", "bundleName": "com.demo.hotel"},
+                    "children": [
+                        {"attributes": {"type": "Button", "text": title, "clickable": True, "bounds": "[60,300][600,420]"}, "children": []},
+                    ],
+                }
+
+        class PingPongLLM(MockLLMClient):
+            use_dynamic_manager = True
+
+            def decide(self, **kwargs) -> LLMDecision:
+                self.call_count += 1
+                hint = str(kwargs.get("hybrid_hint") or "")
+                seen_hints.append(hint)
+                if "macro_loop(" in hint:
+                    return LLMDecision(action="DONE", step_status="done", reasoning="macro loop detected; finish or switch")
+                # Alternate Path C -> Jev -> Path C across modal toggle
+                return LLMDecision(
+                    action="TAP",
+                    target_index=0,
+                    handoff="jev" if self.call_count % 2 == 1 else "llm",
+                    subgoal=f"子目标_v{self.call_count}",
+                    executor_steps=1,
+                    reasoning="toggle",
+                )
+
+        class PingPongJev(MockJevClient):
+            def system_one(self, state, questions, **kwargs):
+                return JevResponse(
+                    model="m",
+                    choices={
+                        "action": JevChoiceResult("TAP", {"TAP": 0.9}, 0.9),
+                        "target": JevChoiceResult("0", {"0": 0.9}, 0.9),
+                    },
+                    input_tokens=40,
+                )
+
+        agent = HarmonyMobileJevAgent(
+            driver=ToggleModalDriver(),
+            jev_client=PingPongJev(),
+            llm_client=PingPongLLM(),
+            brain="hybrid",
+            auto_launch_app=False,
+            max_steps=10,
+            step_delay_sec=0.0,
+            on_event=events.append,
+        )
+        res = agent.run_goal("打开应用，先选条件再完成任务")
+        self.assertTrue(res.success)
+        self.assertTrue(any(e["type"] == "macro_loop" for e in events))
+        self.assertTrue(any("macro_loop(3x[" in h for h in seen_hints))
+
+    def test_jev_first_32_candidates_relaxed_pregate_and_clean_anchor(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+        from harmony_mobile_jev.cognition.anchor_memory import (
+            AnchorMemory,
+            compute_page_signature,
+            is_usable_page_signature,
+        )
+        from harmony_mobile_jev.cognition.criteria import (
+            build_interactive_criteria,
+            select_focused_max_items,
+        )
+        from harmony_mobile_jev.cognition.output_schema import validate_and_sanitize_decision
+        from harmony_mobile_jev.core.models import Bounds, NormalizedScreen, UIElement
+
+        # 1. Jev-First schema omits handoff -> defaults to "jev"
+        mgr_dec = validate_and_sanitize_decision(
+            {"action": "TAP", "target_index": 0, "reasoning": "plan step 1"},
+            mode="goal",
+            role="manager",
+            has_plan=True,
+            valid_indices={0},
+        )
+        self.assertEqual(mgr_dec["handoff"], "jev")
+
+        # 2. select_focused_max_items & build_interactive_criteria allow up to 32 candidates on dense lists
+        list_els = [
+            UIElement(i, "Row", f"条目_{i}", f"row_{i}", "", Bounds(40, 220 + (i % 20) * 80, 1000, 280 + (i % 20) * 80), True, False, False)
+            for i in range(50)
+        ]
+        scr50 = NormalizedScreen(elements=list_els, fingerprint="fp_50", foreground_bundle="com.demo.list")
+        self.assertEqual(select_focused_max_items(scr50, "查找目标条目"), 32)
+        crit32 = build_interactive_criteria(scr50, max_items=32, goal="查找目标条目", compact=True)
+        self.assertEqual(len(crit32), 32)
+
+        # 3. AnchorMemory cleans polluted "#" / "View(#)@0x" / comma / paren entries on load
+        with tempfile.TemporaryDirectory() as tmp:
+            mem_path = Path(tmp) / "anchors.json"
+            mem_path.write_text(
+                json.dumps(
+                    {
+                        "com.demo.workflow": [
+                            {"bundle": "com.demo.workflow", "page_sig": "#", "element_id": "266", "text_hint": "城市A, 区域B", "success_count": 5, "fail_count": 0},
+                            {"bundle": "com.demo.workflow", "page_sig": "View(#)@#x..", "element_id": "View(12)@0x60f4", "text_hint": "店铺(分店C)", "success_count": 5, "fail_count": 0},
+                            {"bundle": "com.demo.workflow", "page_sig": "nav_entry|confirm_btn", "intent_terms": ["工作", "流"], "element_id": "nav_entry", "text_hint": "静态入口", "x_pct": 0.13, "y_pct": 0.06, "success_count": 5, "fail_count": 0},
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            am = AnchorMemory(store_path=mem_path, enable_persistence=True)
+            self.assertEqual([e.text_hint for e in am._entries.get("com.demo.workflow", [])], ["静态入口"])
+
+            syn_scr = NormalizedScreen(
+                elements=[UIElement(0, "Row", "", "View(100)@0x60f4aa11", "", Bounds(0, 0, 500, 100), True, False, False)],
+                fingerprint="fp_syn",
+                foreground_bundle="com.demo.workflow",
+            )
+            self.assertFalse(is_usable_page_signature(compute_page_signature(syn_scr)))
+
+        # 4. End-to-end Jev-First: LLM plans ONCE at Step 1; Jev runs directly on a 50-element
+        #    regular navigable page (NOT blocked by Pre-Gate) with 32 candidates and finishes across steps!
+        seen_target_counts: list[int] = []
+
+        class DenseNavDriver(MockHarmonyDriver):
+            def __init__(self) -> None:
+                super().__init__(scenario="compliant")
+                self.stage = 0
+
+            def get_foreground_app(self):
+                return ("com.demo.list", "MainAbility")
+
+            def tap(self, x: int, y: int) -> bool:
+                self.stage += 1
+                return True
+
+            def dump_layout(self):
+                if self.stage == 0:
+                    children = [
+                        {"attributes": {"type": "Button", "id": "entry_btn", "text": "频道入口", "clickable": True, "bounds": "[40,120][300,200]"}, "children": []},
+                    ]
+                    for i in range(49):
+                        children.append({
+                            "attributes": {"type": "Row", "text": f"栏目_{i}", "clickable": True, "bounds": f"[40,{220+i*48}][1000,{260+i*48}]"},
+                            "children": [],
+                        })
+                    return {"attributes": {"type": "root", "bounds": "[0,0][1260,2720]", "bundleName": "com.demo.list"}, "children": children}
+                if self.stage == 1:
+                    children = [
+                        {"attributes": {"type": "Button", "id": "sub_btn", "text": "城市筛选", "clickable": True, "bounds": "[40,120][300,200]"}, "children": []},
+                    ]
+                    for i in range(49):
+                        children.append({
+                            "attributes": {"type": "Row", "text": f"候选项_{i}", "clickable": True, "bounds": f"[40,{220+i*48}][1000,{260+i*48}]"},
+                            "children": [],
+                        })
+                    return {"attributes": {"type": "root", "bounds": "[0,0][1260,2720]", "bundleName": "com.demo.list"}, "children": children}
+                return {
+                    "attributes": {"type": "root", "bounds": "[0,0][1260,2720]", "bundleName": "com.demo.list"},
+                    "children": [
+                        {"attributes": {"type": "Text", "text": "最终结果页 已完成", "clickable": False, "bounds": "[40,300][600,400]"}, "children": []},
+                    ],
+                }
+
+        class PlanOnceLLM(MockLLMClient):
+            use_dynamic_manager = True
+
+            def decide(self, **kwargs) -> LLMDecision:
+                self.call_count += 1
+                if self.call_count == 1:
+                    return LLMDecision(
+                        action="TAP",
+                        target_index=0,
+                        handoff="jev",
+                        subgoal="点击城市筛选",
+                        executor_steps=5,
+                        replan=[
+                            {"kind": "navigate", "intent": "点击城市筛选"},
+                            {"kind": "extract", "intent": "读取最终结果页"},
+                        ],
+                        reasoning="plan once and hand off to Jev",
+                    )
+                return LLMDecision(action="DONE", step_status="done", reasoning="最终结果页 已完成")
+
+        class MultiStepJev(MockJevClient):
+            def system_one(self, state, questions, **kwargs):
+                self.call_count += 1
+                t_crit = questions.get("target", {}).get("criteria", {})
+                if t_crit:
+                    seen_target_counts.append(len(t_crit))
+                if "最终结果页" in str(state.get("screen", "")):
+                    return JevResponse(
+                        model="m",
+                        choices={"action": JevChoiceResult("DONE", {"DONE": 0.9}, 0.9)},
+                        input_tokens=50,
+                    )
+                return JevResponse(
+                    model="m",
+                    choices={
+                        "action": JevChoiceResult("TAP", {"TAP": 0.9}, 0.9),
+                        "target": JevChoiceResult("0", {"0": 0.9}, 0.9),
+                    },
+                    input_tokens=50,
+                )
+
+        llm = PlanOnceLLM()
+        jev = MultiStepJev()
+        agent = HarmonyMobileJevAgent(
+            driver=DenseNavDriver(),
+            jev_client=jev,
+            llm_client=llm,
+            brain="hybrid",
+            auto_launch_app=False,
+            max_steps=8,
+            step_delay_sec=0.0,
+        )
+        res = agent.run_goal("打开应用，先进入频道筛选城市并查看最终结果")
+        self.assertTrue(res.success)
+        # Step 1 LLM plan -> Step 2 Jev runs on 50-element page with 32 candidates! -> Step 3 LLM reads & DONE
+        self.assertGreaterEqual(jev.call_count, 1)
+        self.assertIn(32, seen_target_counts)
+        self.assertEqual(llm.call_count, 2)
+
+    def test_short_window_pingpong_dedup_across_index_shift_and_synthetic_ids(self) -> None:
+        from harmony_mobile_jev.cognition.router import ProgressWatchdog
+        from harmony_mobile_jev.core.models import Bounds, NormalizedScreen, StepTrace, UIElement
+
+        # Replicate S06 -> S07 -> S08 ping-pong:
+        # S06 tapped '目标条目' (idx=10, coords=(322,832), View(100)@0xabc)
+        # S07 tapped '无效选项' (idx=25, screen unchanged)
+        # On S08, '目标条目' shifted to idx=9 with new synthetic View(200)@0xdef -> MUST be excluded!
+        s06 = StepTrace(
+            step=6,
+            timestamp="t6",
+            screen_fingerprint="fp_a",
+            foreground_bundle="com.demo.app",
+            element_count=63,
+            action=AgentAction(action=ActionType.TAP, target_index=10, source="jev"),
+            executed=True,
+            observe_ms=0.0,
+            decide_ms=0.0,
+            execute_ms=0.0,
+        )
+        s07 = StepTrace(
+            step=7,
+            timestamp="t7",
+            screen_fingerprint="fp_b",
+            foreground_bundle="com.demo.app",
+            element_count=62,
+            action=AgentAction(action=ActionType.TAP, target_index=25, source="jev"),
+            executed=True,
+            observe_ms=0.0,
+            decide_ms=0.0,
+            execute_ms=0.0,
+        )
+        recent_recs = [
+            (6, "jev", "com.demo.app", 63, (322, 832), "目标条目", 10),
+            (7, "jev", "com.demo.app", 62, (772, 1699), "无效选项", 25),
+        ]
+        s08_scr = NormalizedScreen(
+            elements=[
+                UIElement(9, "Custom", "目标条目", "View(200)@0xdef", "", Bounds(200, 800, 444, 864), True, False, False),
+                UIElement(12, "Custom", "其他有效项", "View(201)@0xdef", "", Bounds(200, 920, 444, 984), True, False, False),
+                UIElement(25, "Custom", "无效选项", "View(202)@0xdef", "", Bounds(650, 1660, 894, 1738), True, False, False),
+            ],
+            fingerprint="fp_b",
+            foreground_bundle="com.demo.app",
+        )
+        res = ProgressWatchdog.compute_excluded_targets(
+            s08_scr,
+            steps=[s06, s07],
+            base_excluded={25},
+            recent_jev_taps=[(1, "com.demo.app", 10, "View(100)@0xabc", False), (1, "com.demo.app", 25, "View(101)@0xabc", False)],
+            last_tapped_key="无效选项",
+            last_tapped_coords=(772, 1699),
+            need_input_raw=False,
+            in_loop_step=False,
+            recent_tap_records=recent_recs,
+        )
+        self.assertIn(9, res.excluded_idxs)
+        self.assertIn(25, res.excluded_idxs)
+        self.assertNotIn(12, res.excluded_idxs)
+
+        # After an intervening LLM step or TYPE_TEXT, short-window dedup resets cleanly
+        s08_llm = StepTrace(
+            step=8,
+            timestamp="t8",
+            screen_fingerprint="fp_b",
+            foreground_bundle="com.demo.app",
+            element_count=62,
+            action=AgentAction(action=ActionType.TYPE_TEXT, target_index=0, text="新词", source="jev"),
+            executed=True,
+            observe_ms=0.0,
+            decide_ms=0.0,
+            execute_ms=0.0,
+        )
+        res_after_type = ProgressWatchdog.compute_excluded_targets(
+            s08_scr,
+            steps=[s06, s07, s08_llm],
+            base_excluded=set(),
+            recent_jev_taps=[],
+            last_tapped_key="",
+            last_tapped_coords=None,
+            need_input_raw=False,
+            in_loop_step=False,
+            recent_tap_records=recent_recs,
+        )
+        self.assertNotIn(9, res_after_type.excluded_idxs)
+
+    def test_state_change_navigate_not_skipped_by_picker_editable_box(self) -> None:
+        from harmony_mobile_jev.cognition.planner import PlanState
+        from harmony_mobile_jev.cognition.router import WorkingMemory
+        from harmony_mobile_jev.core.models import Bounds, NormalizedScreen, UIElement
+        from harmony_mobile_jev.execution.guard import NavigationGuard
+        from harmony_mobile_jev.runtime.goal_runner import LoopState, _resolve_active_plan_step
+
+        agent = HarmonyMobileJevAgent(
+            driver=MockHarmonyDriver(scenario="compliant"),
+            jev_client=MockJevClient(),
+            llm_client=MockLLMClient(),
+        )
+        # Picker screen happens to contain a search TextInput alongside option buttons
+        picker_scr = NormalizedScreen(
+            elements=[
+                UIElement(0, "TextInput", "", "picker_search", "输入城市或条件", Bounds(40, 120, 1000, 210), True, False, True),
+                UIElement(1, "Button", "目标选项B", "opt_b", "", Bounds(40, 300, 400, 390), True, False, False),
+            ],
+            fingerprint="fp_picker",
+            foreground_bundle="com.demo.app",
+        )
+        # Case 1: State-changing NAVIGATE ("将条件从A改为B") followed by INPUT MUST NOT be auto-completed!
+        st_change = LoopState(
+            goal="切换条件并搜索",
+            installed_apps=["com.demo.app"],
+            expected_app_bundles={"com.demo.app"},
+            plan=PlanState.from_raw_plan(
+                "切换条件并搜索",
+                [
+                    {"kind": "navigate", "intent": "将条件从A改为B", "done_when": "已选中B"},
+                    {"kind": "input", "intent": "输入关键词", "input_text": "关键词"},
+                ],
+                planned_by_llm=True,
+            ),
+            desired_input_text="关键词",
+            multi_phase_legacy=False,
+            memory=WorkingMemory(),
+            lease=SystemTwoLease(),
+            nav_guard=NavigationGuard(),
+        )
+        cur = _resolve_active_plan_step(agent, st_change, 3, picker_scr)
+        self.assertIsNotNone(cur)
+        self.assertEqual(cur.id, 1)
+        self.assertEqual(cur.intent, "将条件从A改为B")
+
+        # Case 2: Explicit input-prep NAVIGATE ("点击搜索栏进入搜索输入页") still auto-advances when TextInput is visible
+        st_prep = LoopState(
+            goal="搜索关键词",
+            installed_apps=["com.demo.app"],
+            expected_app_bundles={"com.demo.app"},
+            plan=PlanState.from_raw_plan(
+                "搜索关键词",
+                [
+                    {"kind": "navigate", "intent": "打开搜索栏进入输入页"},
+                    {"kind": "input", "intent": "输入关键词", "input_text": "关键词"},
+                ],
+                planned_by_llm=True,
+            ),
+            desired_input_text="关键词",
+            multi_phase_legacy=False,
+            memory=WorkingMemory(),
+            lease=SystemTwoLease(),
+            nav_guard=NavigationGuard(),
+        )
+        cur_prep = _resolve_active_plan_step(agent, st_prep, 3, picker_scr)
+        self.assertIsNotNone(cur_prep)
+        self.assertEqual(cur_prep.id, 2)
 
 
 if __name__ == "__main__":

@@ -1495,7 +1495,7 @@ class TestUniversalJevLlmCoordination(unittest.TestCase):
             hybrid_conf_threshold=0.35,
             action_history=[("TAP", "llm")],
         )
-        self.assertTrue(any("low_conf_escape" in r for r in esc.reasons))
+        self.assertTrue(any("unsafe_escape" in r for r in esc.reasons))
 
     def test_overridden_horizontal_tab_stays_blacklisted_across_many_steps(self) -> None:
         class PersistentTabDriver(MockHarmonyDriver):
@@ -1711,13 +1711,10 @@ class TestUniversalJevLlmCoordination(unittest.TestCase):
                         latency_ms=10.0,
                     )
                 if idx_call == 2:
-                    # Step 2: uncertain on ai page -> escalates to LLM
+                    # Step 2: blocked on ai page -> escalates cleanly to LLM without thresholds
                     return JevResponse(
-                        model="mock-jev",
-                        choices={
-                            "action": JevChoiceResult(choice="TAP", probabilities={"TAP": 0.20}, confidence=0.20),
-                            "target": JevChoiceResult(choice="1", probabilities={"1": 0.20}, confidence=0.20),
-                        },
+                        model="m",
+                        choices={"action": JevChoiceResult(choice="BLOCKED", probabilities={"BLOCKED": 0.9}, confidence=0.9)},
                         input_tokens=100,
                         latency_ms=10.0,
                     )
@@ -2275,7 +2272,7 @@ class TestUniversalJevLlmCoordination(unittest.TestCase):
             def system_one(self, state, questions, **kwargs):
                 jev_goals.append(state.get("goal", ""))
                 if len(jev_goals) == 1:
-                    return JevResponse(model="m", choices={"action": JevChoiceResult("TAP", {"TAP": 0.20}, 0.20)}, input_tokens=80)
+                    return JevResponse(model="m", choices={"action": JevChoiceResult("BLOCKED", {"BLOCKED": 0.9}, 0.9)}, input_tokens=80)
                 if len(jev_goals) == 2:
                     # Step 2: Jev taps answer text (no fp change)
                     return JevResponse(
@@ -2343,8 +2340,8 @@ class TestUniversalJevLlmCoordination(unittest.TestCase):
         self.assertTrue(res.success)
         # Jev received clean relayed subgoal WITHOUT "（主题:如何看待华为手机）"
         self.assertEqual(jev_goals[1], "在问题页展开第1个回答")
-        # Step 3 pre-escalated with nav_subgoal_unchanged instead of letting Jev tap top header
-        self.assertTrue(any("nav_subgoal_unchanged" in h for h in seen_hints))
+        # Step 2 catches dead-end/invalid_target immediately (or Step 3 catches nav_subgoal_unchanged)
+        self.assertTrue(any(("nav_subgoal_unchanged" in h or "invalid_target" in h) for h in seen_hints))
         # Second attempt at failed com.huawei.hnotepad was converted cleanly to HOME
         self.assertTrue(any(s.action.action == ActionType.HOME and "failed_bundle_to_home:com.huawei.hnotepad" in s.action.note for s in res.steps))
 

@@ -435,7 +435,7 @@ class MobileContextManager:
 
         include_bounds = bool(screen.needs_visual_fallback or mode == "audit")
         screen_state = screen.to_prompt_state(
-            max_elements=45,
+            max_elements=60,
             include_bounds=include_bounds,
             include_id=True,
             max_text_len=96,
