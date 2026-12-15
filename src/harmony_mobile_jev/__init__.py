@@ -33,6 +33,7 @@ from .execution import (
     HdcUitestDriver,
     HmDriver2Adapter,
     MockHarmonyDriver,
+    PortalDriver,
 )
 from .runtime import HarmonyMobileJevAgent
 
@@ -53,6 +54,7 @@ __all__ = [
     "MockJevClient",
     "MockLLMClient",
     "NormalizedScreen",
+    "PortalDriver",
     "RunResult",
     "StepTrace",
     "SystemTwoLease",

@@ -383,15 +383,30 @@ def build_interactive_criteria(
                 break
             chosen_pos.add(pos)
 
-        # Ensure bottom navigation/action bar coverage
-        bottom_cands = [
-            pos for pos in ranked_all
-            if pos not in chosen_pos and interactive[pos].bounds.bottom >= bottom_cut
-        ]
-        for pos in bottom_cands[: min(2, max(1, max_items // 5))]:
-            if len(chosen_pos) >= max_items:
-                break
-            chosen_pos.add(pos)
+        # Ensure bottom navigation/action bar coverage, sampling left + right + middle edges
+        # so unnamed far-right tabs (e.g. Profile/Mine) are not crowded out by tie-break order.
+        bottom_cands = sorted(
+            (
+                pos
+                for pos in ranked_all
+                if pos not in chosen_pos and interactive[pos].bounds.bottom >= bottom_cut
+            ),
+            key=lambda p: (interactive[p].bounds.center[0], p),
+        )
+        if bottom_cands:
+            diverse_bottom: list[int] = []
+            lo, hi = 0, len(bottom_cands) - 1
+            while lo <= hi:
+                diverse_bottom.append(bottom_cands[hi])
+                if lo != hi:
+                    diverse_bottom.append(bottom_cands[lo])
+                lo += 1
+                hi -= 1
+            bottom_quota = min(4, max(2, max_items // 4))
+            for pos in diverse_bottom[:bottom_quota]:
+                if len(chosen_pos) >= max_items:
+                    break
+                chosen_pos.add(pos)
 
         # Ensure top navigation/search bar coverage
         top_cands = [

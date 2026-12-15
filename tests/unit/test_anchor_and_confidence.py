@@ -369,6 +369,38 @@ class TestAnchorAndConfidence(unittest.TestCase):
             )
             self.assertEqual(agent.anchor_memory.match_screen(stage0_scr, intent="静态顶栏"), [])
 
+    def test_positional_row_slot_tags_and_far_right_bottom_icon_survival(self) -> None:
+        from harmony_mobile_jev.cognition.criteria import build_interactive_criteria
+
+        elements = [
+            UIElement(i, "Button", f"商品卡{i}", "", "", Bounds(60, 400 + i * 80, 1100, 460 + i * 80), True, False, False)
+            for i in range(18)
+        ]
+        # Top-right standalone unnamed icon + 4 unnamed bottom-nav icons
+        elements.append(UIElement(18, "Image", "", "", "", Bounds(1120, 140, 1210, 220), True, False, False))
+        for k, left in enumerate((40, 340, 640, 940)):
+            elements.append(
+                UIElement(19 + k, "Column", "", "", "", Bounds(left, 2500, left + 260, 2660), True, False, False)
+            )
+        scr = NormalizedScreen(
+            elements=elements,
+            fingerprint="fp_dense_icons",
+            foreground_bundle="com.wudaokou.hippo_hmos",
+        )
+        crit = build_interactive_criteria(scr, max_items=12, goal="进入我的完成登录")
+        # Far-right unnamed bottom icon [22] and far-left [19] must survive pruning with distinct slots
+        self.assertIn("22", crit)
+        self.assertIn("19", crit)
+        self.assertIn("[nav 4/4R]", crit["22"])
+        self.assertIn("[nav 1/4L]", crit["19"])
+        self.assertNotEqual(crit["19"], crit["22"])
+        # Standalone unnamed top-right icon gets spatial % anchor
+        self.assertIn("@92%,7%", scr.element_zone_tag(elements[18], compact_for_jev=True))
+        # LLM prompt state also gets horizontal x% + slot for unnamed icons
+        prompt_state = scr.to_prompt_state(max_elements=30)
+        self.assertIn("nav(4/4R)", prompt_state)
+        self.assertIn("@92%,7%", prompt_state)
+
 
 if __name__ == "__main__":
     unittest.main()

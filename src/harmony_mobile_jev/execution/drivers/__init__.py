@@ -8,6 +8,7 @@ from .base import HarmonyDriver
 from .hdc_driver import HdcError, HdcUitestDriver, resolve_hdc_bin
 from .hmdriver2_driver import HmDriver2Adapter
 from .mock_driver import MockHarmonyDriver
+from .portal_driver import PortalDriver, PortalError
 
 
 def hmdriver2_available() -> bool:
@@ -20,9 +21,12 @@ def create_harmony_driver(
     *,
     serial: str | None = None,
 ) -> tuple[HarmonyDriver, str]:
-    """Create a HarmonyOS driver using daemon-first (`auto` -> `hmdriver2` then `hdc`) policy."""
+    """Create a HarmonyOS driver (`portal` -> `hm_portal`, `hmdriver2`, `hdc`, or `auto`)."""
     mode = (driver_mode or "auto").strip().lower()
     sn_label = serial or "auto"
+
+    if mode == "portal":
+        return PortalDriver(serial=serial), f"hm_portal daemon (serial={sn_label})"
 
     if mode == "hmdriver2":
         return HmDriver2Adapter(serial=serial), f"hmdriver2 daemon (serial={sn_label})"
@@ -43,6 +47,8 @@ __all__ = [
     "HdcUitestDriver",
     "HmDriver2Adapter",
     "MockHarmonyDriver",
+    "PortalDriver",
+    "PortalError",
     "create_harmony_driver",
     "hmdriver2_available",
     "resolve_hdc_bin",

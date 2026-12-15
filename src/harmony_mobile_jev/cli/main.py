@@ -574,8 +574,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("-d", "--device", "--serial", dest="serial", help="指定鸿蒙设备 SN（hdc list targets）")
         p.add_argument(
             "--driver",
-            choices=["auto", "hmdriver2", "hdc"],
-            help="底层驱动模式（默认 auto：优先 hmdriver2 常驻守护进程，不可用时自动降级 hdc）",
+            choices=["auto", "portal", "hmdriver2", "hdc"],
+            help="底层驱动模式（默认 auto：优先 hmdriver2 常驻守护进程；portal：直连 Root 设备 hm_portal）",
         )
         p.add_argument("--mock", action="store_true", help="使用内置鸿蒙模拟器 + Mock 模型离线演示")
         p.add_argument(
@@ -665,7 +665,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--no-browser", action="store_true", help="不自动弹出浏览器")
     p_cfg.add_argument("--brain", choices=list(VALID_BRAINS), help="默认决策引擎")
     p_cfg.add_argument("--hybrid-conf", type=float, default=None, help="hybrid 切换置信度阈值")
-    p_cfg.add_argument("--driver", choices=["auto", "hmdriver2", "hdc"], help="默认驱动（推荐 auto）")
+    p_cfg.add_argument("--driver", choices=["auto", "portal", "hmdriver2", "hdc"], help="默认驱动（推荐 auto 或 portal）")
     p_cfg.add_argument("-d", "--device", "--serial", dest="serial", help="默认设备 SN")
     p_cfg.add_argument("--jev-url", help="默认 Jev SystemOne 接口地址")
     p_cfg.add_argument("-m", "--model", "--jev-model", dest="jev_model", help="默认 Jev 模型")

@@ -270,20 +270,69 @@ class NormalizedScreen:
         )
         return peers >= 2
 
+    def _horizontal_row_slot(self, el: UIElement) -> tuple[int, int] | None:
+        """Return 1-based `(rank, total)` left-to-right position among horizontal clickable peers."""
+        if (
+            not el.clickable
+            or el.editable
+            or self.screen_width <= 0
+            or self.screen_height <= 0
+            or el.bounds.width >= int(self.screen_width * 0.45)
+        ):
+            return None
+        el_cy = el.bounds.center[1]
+        row_tol = max(45, el.bounds.height)
+        row_items = [
+            other
+            for other in self.elements
+            if other.clickable
+            and not other.editable
+            and other.bounds.width < int(self.screen_width * 0.45)
+            and abs(other.bounds.center[1] - el_cy) <= row_tol
+        ]
+        if len(row_items) < 2:
+            return None
+        row_items.sort(key=lambda item: (item.bounds.center[0], item.index))
+        for idx, item in enumerate(row_items, start=1):
+            if item.index == el.index:
+                return idx, len(row_items)
+        return None
+
     def element_zone_tag(self, el: UIElement, *, compact_for_jev: bool = False) -> str:
-        """Concise vertical position + role cue for spatial disambiguation."""
+        """Concise vertical + horizontal/row-slot cue for spatial disambiguation."""
         if self.screen_height <= 0:
             return ""
+        has_label = bool((el.text or el.description).strip())
+        x_pct = (
+            max(0, min(99, int(round(el.bounds.center[0] * 100 / self.screen_width))))
+            if self.screen_width > 0
+            else 50
+        )
+        y_pct = max(0, min(99, int(round(el.bounds.center[1] * 100 / self.screen_height))))
+        slot = self._horizontal_row_slot(el) if not has_label else None
+        slot_tag = ""
+        if slot is not None:
+            rank, total = slot
+            edge = "L" if rank == 1 else ("R" if rank == total else "")
+            slot_tag = f"{rank}/{total}{edge}"
+
         if compact_for_jev:
             if self.is_horizontal_tab_like(el):
-                return "[tab]"
+                return f"[tab {slot_tag}]" if slot_tag else "[tab]"
             if el.clickable and not el.editable and el.bounds.bottom >= int(self.screen_height * 0.86):
-                return "[nav]"
+                if slot_tag:
+                    return f"[nav {slot_tag}]"
+                return f"[nav @{x_pct}%]" if not has_label else "[nav]"
+            if not has_label and (el.clickable or el.editable):
+                return f"[@{x_pct}%,{y_pct}% {slot_tag}]" if slot_tag else f"[@{x_pct}%,{y_pct}%]"
             return ""
-        y_pct = max(0, min(99, int(round(el.bounds.center[1] * 100 / self.screen_height))))
         if self.is_horizontal_tab_like(el):
+            if not has_label:
+                return f"@{x_pct}%,{y_pct}%,tab({slot_tag})" if slot_tag else f"@{x_pct}%,{y_pct}%,tab"
             return f"@{y_pct}%,tab"
         if el.clickable and not el.editable and el.bounds.bottom >= int(self.screen_height * 0.86):
+            if not has_label:
+                return f"@{x_pct}%,{y_pct}%,nav({slot_tag})" if slot_tag else f"@{x_pct}%,{y_pct}%,nav"
             return f"@{y_pct}%,nav"
         if (
             self.screen_width > 0
@@ -292,6 +341,8 @@ class NormalizedScreen:
             and el.bounds.top >= int(self.screen_height * 0.16)
         ):
             return f"@{y_pct}%,card"
+        if not has_label and (el.clickable or el.editable):
+            return f"@{x_pct}%,{y_pct}%({slot_tag})" if slot_tag else f"@{x_pct}%,{y_pct}%"
         return f"@{y_pct}%"
 
     def to_prompt_state(

@@ -22,3 +22,6 @@ traces/
 .DS_Store
 .idea/
 .vscode/
+
+# Native C++ Portal build artifacts
+native/hm_portal/build*/
