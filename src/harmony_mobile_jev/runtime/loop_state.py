@@ -256,6 +256,25 @@ def _sanitize_open_app_action(
         action.note = f"{action.note} [failed_bundle_to_home:{orig}]".strip()
 
 
+def find_unvisited_expected_bundles(
+    state: LoopState, screen: NormalizedScreen
+) -> list[str]:
+    """Return goal-required app bundles never opened or visited when no PlanState governs completion."""
+    if not state.expected_app_bundles or state.plan.planned_by_llm or state.confirmed_non_drift_bundles:
+        return []
+    visited = {st.foreground_bundle for st in state.steps if st.foreground_bundle}
+    for st in state.steps:
+        if st.action.action == ActionType.OPEN_APP and st.action.bundle_name:
+            visited.add(st.action.bundle_name)
+    if screen.foreground_bundle:
+        visited.add(screen.foreground_bundle)
+    return sorted(
+        b
+        for b in state.expected_app_bundles
+        if b not in visited and b not in state.failed_bundles
+    )
+
+
 def _should_whitelist_opened_bundle(
     agent: HarmonyMobileJevAgent,
     state: LoopState,
@@ -420,6 +439,20 @@ def _screen_matches_completion_cues(
     return False
 
 
+def _screen_has_non_search_target(screen: NormalizedScreen, needle: str) -> bool:
+    """Return True when non-search body controls already contain the target entity text."""
+    low = (needle or "").strip().lower()
+    if len(low) < 2:
+        return False
+    return any(
+        (el.clickable or el.editable)
+        and not el.editable
+        and not is_top_search_candidate(el, screen)
+        and low in f"{el.text} {el.description}".lower()
+        for el in screen.elements
+    )
+
+
 def _find_unique_top_search_focus_action(
     *,
     state: LoopState,
@@ -429,9 +462,22 @@ def _find_unique_top_search_focus_action(
     excluded_idxs: set[int],
     editable_els: list[Any],
     already_typed: bool,
+    nav_search_text: str | None = None,
 ) -> AgentAction | None:
-    """Return a deterministic TAP on a unique top search bar when INPUT/search-WRITE needs focus."""
-    if cur_plan_step is None or on_launcher or editable_els or already_typed:
+    """Return a deterministic TAP on a unique top search bar when INPUT/search needs focus."""
+    is_nav_search = bool(
+        nav_search_text
+        and (
+            (cur_plan_step is not None and cur_plan_step.kind == StepKind.NAVIGATE)
+            or bool(state.active_subgoal)
+        )
+        and not _screen_has_non_search_target(screen, nav_search_text)
+        and not any(
+            st.action.action == ActionType.TYPE_TEXT and st.action.text == nav_search_text
+            for st in state.steps[-3:]
+        )
+    )
+    if on_launcher or editable_els or already_typed or (cur_plan_step is None and not is_nav_search):
         return None
     if (
         state.expected_app_bundles
@@ -439,12 +485,18 @@ def _find_unique_top_search_focus_action(
     ):
         return None
     is_search_write = bool(
-        cur_plan_step.kind == StepKind.WRITE
+        cur_plan_step is not None
+        and cur_plan_step.kind == StepKind.WRITE
         and not _screen_ready_for_write(screen)
         and cur_plan_step.id not in state.typed_in_step_ids
         and any(kw in cur_plan_step.intent.lower() for kw in ("搜索", "检索", "查找", "search"))
     )
-    if cur_plan_step.kind != StepKind.INPUT and not is_search_write:
+    if (
+        cur_plan_step is not None
+        and cur_plan_step.kind != StepKind.INPUT
+        and not is_search_write
+        and not is_nav_search
+    ):
         return None
     top_search_cands = [
         el

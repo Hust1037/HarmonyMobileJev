@@ -39,6 +39,7 @@ from .loop_state import (
     _screen_matches_completion_cues,
     _screen_ready_for_write,
     _should_whitelist_opened_bundle,
+    find_unvisited_expected_bundles,
 )
 from .plan_manager import (
     advance_post_execution_plan,
@@ -93,12 +94,17 @@ def _init_loop_state(
         isinstance(agent.llm, GenerativeLLMClient)
         or bool(getattr(agent.llm, "use_dynamic_manager", False))
     )
+    force_cross_app_stage0 = bool(
+        isinstance(agent.llm, GenerativeLLMClient)
+        and callable(getattr(agent.llm, "plan", None))
+        and len(target_app_names) >= 2
+    )
     if (
         agent.brain == "hybrid"
         and agent.llm is not None
         and needs_llm_plan(goal, target_app_names)
     ):
-        if has_custom_stage0_planner and not wants_dynamic_manager:
+        if (has_custom_stage0_planner and not wants_dynamic_manager) or force_cross_app_stage0:
             try:
                 ranked_apps = rank_installed_apps_for_llm(installed_apps, goal, limit=40)
                 raw_steps, p_in, p_out, _ = agent.llm.plan(goal=goal, installed_apps=ranked_apps)
@@ -196,7 +202,7 @@ def _init_loop_state(
                 installed_apps,
                 allow_device_scan=False,
             )
-            if extra_b:
+            if extra_b and extra_b not in failed_init_bundles:
                 expected_app_bundles.add(extra_b)
 
     memory = WorkingMemory()
@@ -832,6 +838,24 @@ def run_goal_loop(
                 source="guard",
                 note=f"NavigationGuard blocked root BACK on {screen.foreground_bundle}",
             )
+
+        if action.action == ActionType.DONE:
+            unvisited_apps = find_unvisited_expected_bundles(state, screen)
+            if unvisited_apps:
+                next_app = unvisited_apps[0]
+                agent._emit(
+                    "guard_blocked",
+                    step=step_num,
+                    reason=f"Blocked premature DONE: required goal app {next_app} has 0 visited steps",
+                )
+                action = AgentAction(
+                    action=ActionType.OPEN_APP,
+                    bundle_name=next_app,
+                    confidence=1.0,
+                    source="guard",
+                    note=f"Blocked premature DONE; opening unvisited required app {next_app}",
+                )
+                state.needs_manager_reassess = bool(state.plan.planned_by_llm or state.dynamic_manager)
 
         _sanitize_open_app_action(agent, state, action, current_bundle=screen.foreground_bundle)
         _record_step_bookkeeping(agent, state, screen=screen, action=action, cur_plan_step=cur_plan_step)

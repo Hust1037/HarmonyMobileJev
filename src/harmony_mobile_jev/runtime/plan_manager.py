@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from ..cognition.llm_client import LLMDecision
+from ..cognition.criteria import rank_installed_apps_for_llm
+from ..cognition.llm_client import GenerativeLLMClient, LLMDecision
 from ..cognition.planner import PlanState, PlanStep, StepKind
 from ..cognition.router import DelegationContract, SystemTwoLease, WorkingMemory
-from ..core.intent import resolve_target_app_bundle
+from ..core.intent import extract_target_app_names, needs_llm_plan, resolve_target_app_bundle
 from ..core.models import ActionType, AgentAction, NormalizedScreen, StepTrace
 from .loop_state import (
     LoopState,
@@ -17,6 +18,7 @@ from .loop_state import (
     _requires_system_two_capability,
     _screen_ready_for_write,
     detect_active_macro_loop,
+    find_unvisited_expected_bundles,
 )
 
 if TYPE_CHECKING:
@@ -191,6 +193,33 @@ def apply_llm_post_step(
         action=action,
         screen=screen,
     )
+    if (
+        state.dynamic_manager
+        and not state.plan.planned_by_llm
+        and action.action != ActionType.DONE
+        and isinstance(agent.llm, GenerativeLLMClient)
+    ):
+        g_apps = extract_target_app_names(state.goal)
+        if needs_llm_plan(state.goal, g_apps):
+            try:
+                ranked = rank_installed_apps_for_llm(state.installed_apps, state.goal, limit=40)
+                raw_steps, p_in, p_out, _ = agent.llm.plan(goal=state.goal, installed_apps=ranked)
+                state.total_llm_tokens += p_in + p_out
+                if raw_steps:
+                    new_steps = [
+                        PlanStep.from_dict(item, default_id=idx + 1)
+                        for idx, item in enumerate(raw_steps)
+                        if isinstance(item, dict)
+                    ]
+                    if new_steps:
+                        state.plan.replace_remaining(new_steps)
+                        state.plan.planned_by_llm = True
+                        state.expected_app_bundles.update(state.plan.expected_apps())
+                        _record_plan_event(
+                            agent, state, "plan_created", step=step_num, steps=state.plan.to_compact_list()
+                        )
+            except Exception:
+                pass
     dec_bindings = getattr(llm_dec, "text_bindings", None)
     if dec_bindings:
         _record_plan_event(
@@ -471,6 +500,11 @@ def run_direct_llm_step(
         )
     if cur_dead_ends:
         hint_label = f"{hint_label}; avoid_backtracked_indices={sorted(cur_dead_ends)}"
+    unvisited_apps = find_unvisited_expected_bundles(state, screen)
+    if unvisited_apps:
+        hint_label = f"{hint_label}; unvisited_required_apps={unvisited_apps} (do NOT emit DONE until visited)"
+    if state.dynamic_manager and not state.plan.planned_by_llm and needs_llm_plan(state.goal, extract_target_app_names(state.goal)):
+        hint_label = f"{hint_label}; MUST emit non-empty `replan` steps"
     action, llm_dec = agent._decide_with_llm(
         mode="goal",
         goal=state.goal,

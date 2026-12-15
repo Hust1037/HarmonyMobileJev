@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..cognition.criteria import (
+    _expand_nav_concepts,
     build_app_criteria,
     build_interactive_criteria,
     is_top_search_candidate,
@@ -29,9 +30,11 @@ from .loop_state import (
     _find_unique_top_search_focus_action,
     _record_plan_event,
     _requires_system_two_capability,
+    _screen_has_non_search_target,
     _screen_matches_completion_cues,
     _screen_ready_for_write,
     detect_active_macro_loop,
+    find_unvisited_expected_bundles,
 )
 from .plan_manager import apply_llm_post_step
 
@@ -52,42 +55,82 @@ _ORDINAL_OR_SCROLL_RE = (
 )
 
 
+_NAV_PICKER_ACTION_WORDS = (
+    "确定", "确认", "完成", "下一步", "更多", "全部", "国际", "港澳台", "海外", "国内",
+    "done", "confirm", "more", "all",
+)
+_SEARCH_INTENT_KWS = ("搜索", "检索", "查找", "输入", "搜", "search", "type", "find", "query")
+
+
 def _is_ungrounded_delegated_tap(
     effective_goal: str,
     picked_el: Any,
+    screen: NormalizedScreen | None = None,
     *,
     interactive_count: int,
     anchor_idxs: set[int],
     submit_pending: bool,
     need_input: bool,
+    step_done_when: str = "",
+    step_input_text: str | None = None,
+    allow_empty_label: bool = True,
+    min_interactive: int = 20,
 ) -> bool:
-    """Return True when Jev picks a blind/unaligned TAP on a dense screen during delegation."""
-    if picked_el is None or interactive_count < 20 or submit_pending or need_input:
+    """Return True when Jev picks a blind/unaligned concrete TAP on a dense screen."""
+    if picked_el is None or interactive_count < min_interactive or submit_pending or need_input:
         return False
-    if picked_el.index in anchor_idxs:
+    if picked_el.index in anchor_idxs or picked_el.editable:
+        return False
+    if screen is not None and is_top_search_candidate(picked_el, screen):
         return False
     goal_low = (effective_goal or "").lower()
     if any(k in goal_low for k in _ORDINAL_OR_SCROLL_RE):
         return False
-    distinctive = [
-        t.lower()
-        for t in extract_goal_terms(effective_goal)
-        if len(t) >= 2 and t.lower() not in _GENERIC_DELEGATION_VERBS
-    ]
-    if not distinctive:
-        return False
     raw_lbl = f"{picked_el.text} {picked_el.description}".strip().lower()
     if not raw_lbl:
-        return True
+        return allow_empty_label
+    if not allow_empty_label and any(w in raw_lbl for w in _NAV_PICKER_ACTION_WORDS):
+        return False
+    cue_source = " ".join(p for p in (effective_goal, step_done_when, step_input_text or "") if p)
+    raw_terms = extract_goal_terms(cue_source)
+    distinctive = {
+        t.lower()
+        for t in raw_terms
+        if len(t) >= 2 and t.lower() not in _GENERIC_DELEGATION_VERBS
+    }
+    if not distinctive:
+        return False
+    expanded = _expand_nav_concepts(cue_source, distinctive)
     full_lbl = f"{raw_lbl} {picked_el.element_id}".lower()
-    return not any(t in full_lbl for t in distinctive)
+    # Any semantic concept overlap or literal goal-term match counts as grounded
+    if any(t in full_lbl for t in expanded):
+        return False
+    if any(t.lower() in full_lbl for t in raw_terms if len(t) >= 2):
+        return False
+    return True
 
 
 def _resolve_step_intent(
     state: LoopState,
     cur_plan_step: PlanStep | None,
+    screen: NormalizedScreen | None = None,
 ) -> tuple[str, str, str | None, bool, bool]:
     """Unify delegated PlanStep / nav_subgoal / dynamic subgoal into active step intent."""
+    def _nav_search_binding(intent_text: str) -> str | None:
+        if not any(kw in (intent_text or "").lower() for kw in _SEARCH_INTENT_KWS):
+            return None
+        bound = state.memory.resolve_text_binding(intent_text)
+        if not bound:
+            return None
+        if screen is not None and _screen_has_non_search_target(screen, bound):
+            return None
+        if any(
+            st.action.action == ActionType.TYPE_TEXT and st.action.text == bound
+            for st in state.steps[-3:]
+        ):
+            return None
+        return bound
+
     if state.manager_owned and state.delegation.active:
         effective_goal = state.delegation.subgoal
         step_done_when = state.delegation.done_when or (
@@ -99,10 +142,17 @@ def _resolve_step_intent(
             cur_plan_step.input_text
             if (cur_plan_step is not None and cur_plan_step.input_text)
             else (
-                extract_input_text_from_goal(effective_goal)
-                or state.memory.resolve_text_binding(effective_goal)
+                state.memory.resolve_text_binding(effective_goal)
+                or extract_input_text_from_goal(effective_goal)
             )
         )
+        if (
+            step_input_text
+            and screen is not None
+            and (cur_plan_step is None or cur_plan_step.kind == StepKind.NAVIGATE)
+            and _screen_has_non_search_target(screen, step_input_text)
+        ):
+            step_input_text = None
         return effective_goal, step_done_when, step_input_text, True, True
     is_delegated_jev = bool(
         cur_plan_step is not None
@@ -134,15 +184,23 @@ def _resolve_step_intent(
         step_input_text = cur_plan_step.input_text
         if not step_input_text and cur_plan_step.kind in {StepKind.INPUT, StepKind.WRITE}:
             step_input_text = state.memory.resolve_text_binding(effective_goal)
+        elif not step_input_text and cur_plan_step.kind == StepKind.NAVIGATE:
+            step_input_text = _nav_search_binding(effective_goal)
     else:
         effective_goal = state.active_subgoal or state.goal
         step_done_when = state.nav_done_when if state.active_subgoal else ""
         state.subgoal_steps += 1
-        step_input_text = (
+        step_input_text = state.memory.resolve_text_binding(effective_goal) or (
             extract_input_text_from_goal(state.active_subgoal)
             if state.active_subgoal
             else state.desired_input_text
-        ) or state.memory.resolve_text_binding(effective_goal)
+        )
+        if (
+            step_input_text
+            and screen is not None
+            and _screen_has_non_search_target(screen, step_input_text)
+        ):
+            step_input_text = None
     return effective_goal, step_done_when, step_input_text, is_delegated_jev, has_nav_subgoal
 
 
@@ -256,6 +314,9 @@ def _escalate_to_llm(
         hint_parts.append(f"goal_requires_search_text={step_input_text!r}")
     if cur_dead_ends:
         hint_parts.append(f"avoid_backtracked_indices={sorted(cur_dead_ends)}")
+    unvisited_apps = find_unvisited_expected_bundles(state, screen)
+    if unvisited_apps:
+        hint_parts.append(f"unvisited_required_apps={unvisited_apps} (do NOT emit DONE until visited)")
     hybrid_hint_str = "; ".join(hint_parts)
 
     learned_already = False
@@ -345,7 +406,7 @@ def run_jev_step(
     """Execute Path D: System One (Jev) primary execution with threshold-free Pre/Post Gates."""
     assert agent.jev is not None
     effective_goal, step_done_when, step_input_text, is_delegated_jev, has_nav_subgoal = (
-        _resolve_step_intent(state, cur_plan_step)
+        _resolve_step_intent(state, cur_plan_step, screen=screen)
     )
     in_loop_step = cur_plan_step is not None and cur_plan_step.kind == StepKind.LOOP
     on_launcher = screen.foreground_bundle in agent.LAUNCHER_BUNDLES
@@ -405,6 +466,18 @@ def run_jev_step(
             excluded_idxs=excluded_idxs,
             editable_els=editable_els,
             already_typed=already_typed,
+            nav_search_text=(
+                step_input_text
+                if (
+                    need_search_bar
+                    and (
+                        (cur_plan_step is not None and cur_plan_step.kind == StepKind.NAVIGATE)
+                        or bool(state.active_subgoal)
+                    )
+                    and any(kw in (effective_goal or "").lower() for kw in _SEARCH_INTENT_KWS)
+                )
+                else None
+            ),
         )
     )
     if det_focus_action is not None:
@@ -958,19 +1031,37 @@ def run_jev_step(
             and bool(step_done_when)
             and not done_cue_matched
         )
+        has_concrete_entity_target = bool(
+            (state.manager_owned and state.delegation.active)
+            or (
+                (cur_plan_step is not None or bool(state.active_subgoal))
+                and (
+                    bool(step_input_text)
+                    or bool(step_done_when)
+                    or has_nav_subgoal
+                    or bool(state.active_subgoal)
+                )
+                and not in_loop_step
+                and not on_launcher
+            )
+        )
         ungrounded_delegated_tap = bool(
-            state.manager_owned
-            and state.delegation.active
+            has_concrete_entity_target
             and chosen_act == ActionType.TAP
             and tap_xy is None
             and not jev_blocked
             and _is_ungrounded_delegated_tap(
                 effective_goal,
                 picked_target_el,
+                screen=screen,
                 interactive_count=interactive_count,
                 anchor_idxs=anchor_idxs,
                 submit_pending=submit_pending,
                 need_input=need_input,
+                step_done_when=step_done_when,
+                step_input_text=step_input_text,
+                allow_empty_label=bool(state.manager_owned and state.delegation.active),
+                min_interactive=18,
             )
         )
         esc = agent.router.evaluate(

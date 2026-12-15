@@ -80,6 +80,8 @@ def resolve_output_token_budget(
         return ROLE_OUTPUT_TOKEN_BUDGETS["audit"]
     if role == "executor" and not has_plan:
         return ROLE_OUTPUT_TOKEN_BUDGETS["executor"]
+    if role == "manager" and not has_plan:
+        return 900
     return ROLE_OUTPUT_TOKEN_BUDGETS["manager"]
 
 
@@ -152,7 +154,7 @@ def build_mobile_action_tool(
         if role == "manager" and mode != "audit":
             props["replan"] = {
                 "type": "array",
-                "maxItems": 6,
+                "maxItems": 8,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -421,7 +423,7 @@ def validate_and_sanitize_decision(
 
     replan_list: list[dict[str, Any]] = []
     if role == "manager" and isinstance(parsed.get("replan"), list):
-        for item in parsed["replan"][:6]:
+        for item in parsed["replan"][:8]:
             if isinstance(item, dict) and str(item.get("intent") or "").strip():
                 r_intent = str(item.get("intent") or "").strip()
                 r_kind = str(item.get("kind") or "navigate").strip().lower()

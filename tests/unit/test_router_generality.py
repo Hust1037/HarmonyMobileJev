@@ -1159,6 +1159,342 @@ class TestRouterAndGenerality(unittest.TestCase):
         self.assertIsNotNone(cur_prep)
         self.assertEqual(cur_prep.id, 2)
 
+    def test_cross_app_stage0_plan_and_unvisited_app_done_guard(self) -> None:
+        from harmony_mobile_jev.cognition.llm_client import GenerativeLLMClient
+
+        class CrossAppDriver(MockHarmonyDriver):
+            def __init__(self) -> None:
+                super().__init__(scenario="compliant")
+                self.fg = "com.xunmeng.pinduoduo.hos"
+
+            def list_installed_apps(self):
+                return ["com.xunmeng.pinduoduo.hos", "com.huawei.hmos.notepad"]
+
+            def get_foreground_app(self):
+                return (self.fg, "MainAbility")
+
+            def start_app(self, bundle_name: str, ability_name: str | None = None) -> bool:
+                self.fg = bundle_name
+                return True
+
+            def dump_layout(self):
+                return {
+                    "attributes": {"type": "root", "bounds": "[0,0][1260,2720]", "bundleName": self.fg},
+                    "children": [
+                        {"attributes": {"type": "Button", "text": "搜索" if self.fg == "com.xunmeng.pinduoduo.hos" else "笔记1", "clickable": True, "bounds": "[40,120][400,220]"}, "children": []},
+                    ],
+                }
+
+        # 1. Cross-app GenerativeLLMClient MUST run Stage-0 plan() upfront before Step 1
+        class SpyGenCrossAppLLM(GenerativeLLMClient):
+            def __init__(self) -> None:
+                super().__init__(provider="openai", api_key="k", model="m")
+                self.plan_calls = 0
+                self.decide_calls = 0
+
+            def plan(self, *, goal: str, installed_apps=None):
+                self.plan_calls += 1
+                return (
+                    [
+                        {"kind": "launch", "intent": "打开拼多多", "target_app": "com.xunmeng.pinduoduo.hos"},
+                        {"kind": "launch", "intent": "打开备忘录", "target_app": "com.huawei.hmos.notepad"},
+                        {"kind": "extract", "intent": "复制一条备忘录数据", "target_app": "com.huawei.hmos.notepad"},
+                        {"kind": "launch", "intent": "回到拼多多", "target_app": "com.xunmeng.pinduoduo.hos"},
+                        {"kind": "navigate", "intent": "搜索武汉黄鹤楼", "target_app": "com.xunmeng.pinduoduo.hos"},
+                    ],
+                    100,
+                    50,
+                    10.0,
+                )
+
+            def decide(self, **kwargs) -> LLMDecision:
+                self.decide_calls += 1
+                return LLMDecision(action="DONE", step_status="done", step_result="done", reasoning="done")
+
+        class DoneJev(MockJevClient):
+            def system_one(self, state, questions, **kwargs):
+                return JevResponse(model="m", choices={"action": JevChoiceResult("DONE", {"DONE": 0.9}, 0.9)}, input_tokens=20)
+
+        drv1 = CrossAppDriver()
+        llm1 = SpyGenCrossAppLLM()
+        agent1 = HarmonyMobileJevAgent(
+            driver=drv1,
+            jev_client=DoneJev(),
+            llm_client=llm1,
+            brain="hybrid",
+            auto_launch_app=True,
+            max_steps=8,
+            step_delay_sec=0.0,
+        )
+        res1 = agent1.run_goal("打开拼多多，打开备忘录复制一条数据回到拼多多，最后搜索武汉黄鹤楼")
+        self.assertTrue(res1.success)
+        self.assertEqual(llm1.plan_calls, 1)
+        # Step 1 deterministically launches com.huawei.hmos.notepad instead of skipping to search!
+        self.assertEqual(res1.steps[0].action.action, ActionType.OPEN_APP)
+        self.assertEqual(res1.steps[0].action.bundle_name, "com.huawei.hmos.notepad")
+
+        # 2. Even when dynamic fallback has no PlanState, DONE is blocked if required goal app was never visited
+        class HallucinatingDynamicLLM(MockLLMClient):
+            use_dynamic_manager = True
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.seen_bundles: list[str] = []
+
+            def decide(self, *, screen_state, **kwargs) -> LLMDecision:
+                self.call_count += 1
+                self.seen_bundles.append("notepad" if "笔记1" in screen_state else "pdd")
+                return LLMDecision(action="DONE", reasoning="pretend everything done")
+
+        drv2 = CrossAppDriver()
+        llm2 = HallucinatingDynamicLLM()
+        agent2 = HarmonyMobileJevAgent(
+            driver=drv2,
+            jev_client=DoneJev(),
+            llm_client=llm2,
+            brain="hybrid",
+            auto_launch_app=True,
+            max_steps=5,
+            step_delay_sec=0.0,
+        )
+        res2 = agent2.run_goal("打开拼多多，打开备忘录复制一条数据回到拼多多")
+        self.assertTrue(res2.success)
+        self.assertEqual(llm2.seen_bundles, ["pdd", "notepad"])
+        self.assertEqual(res2.steps[0].action.action, ActionType.OPEN_APP)
+        self.assertEqual(res2.steps[0].action.bundle_name, "com.huawei.hmos.notepad")
+
+    def test_navigate_picker_text_binding_search_and_ungrounded_tap_guard(self) -> None:
+        # Part 1: NAVIGATE subgoal with text_bindings activates search focus & TYPE_TEXT,
+        # then once target appears in body results, Jev taps result instead of re-searching.
+        class PickerFlowDriver(MockHarmonyDriver):
+            def __init__(self) -> None:
+                super().__init__(scenario="compliant")
+                self.fg = "com.demo.travel"
+                self.stage = "home"
+                self.tapped_labels: list[str] = []
+
+            def list_installed_apps(self) -> list[str]:
+                return ["com.ohos.sceneboard", "com.demo.travel"]
+
+            def get_foreground_app(self):
+                return (self.fg, "MainAbility")
+
+            def tap(self, x: int, y: int) -> None:
+                if self.stage == "home" and y == 370:
+                    self.tapped_labels.append("昆明")
+                    self.stage = "picker_list"
+                elif self.stage == "picker_list" and y == 160:
+                    self.tapped_labels.append("搜索城市")
+                    self.stage = "picker_edit"
+                elif self.stage == "picker_list":
+                    self.tapped_labels.append("上海")
+                elif self.stage == "picker_results" and y == 450:
+                    self.tapped_labels.append("东京(结果)")
+                    self.stage = "done_city"
+
+            def input_text(self, x: int, y: int, text: str) -> None:
+                if self.stage == "picker_edit":
+                    self.stage = "picker_results"
+
+            def dump_layout(self):
+                if self.stage == "home":
+                    return {
+                        "attributes": {"type": "root", "bounds": "[0,0][1260,2844]"},
+                        "children": [
+                            {"attributes": {"type": "Button", "text": "昆明", "clickable": True, "bounds": "[900,320][1150,420]"}, "children": []},
+                            {"attributes": {"type": "Button", "text": "查酒店", "clickable": True, "bounds": "[100,600][1100,720]"}, "children": []},
+                        ],
+                    }
+                if self.stage == "picker_list":
+                    children = [
+                        {"attributes": {"type": "Button", "text": "搜索城市/机场", "clickable": True, "bounds": "[100,120][1160,200]"}, "children": []},
+                        {"attributes": {"type": "Button", "text": "上海", "clickable": True, "bounds": "[80,500][300,580]"}, "children": []},
+                    ]
+                    for idx in range(20):
+                        children.append(
+                            {"attributes": {"type": "Button", "text": f"热门城市{idx}", "clickable": True, "bounds": f"[80,{620 + idx * 70}][300,{680 + idx * 70}]"}, "children": []}
+                        )
+                    return {"attributes": {"type": "root", "bounds": "[0,0][1260,2844]"}, "children": children}
+                if self.stage == "picker_edit":
+                    return {
+                        "attributes": {"type": "root", "bounds": "[0,0][1260,2844]"},
+                        "children": [
+                            {"attributes": {"type": "TextInput", "text": "", "editable": True, "clickable": True, "bounds": "[100,120][1000,200]"}, "children": []},
+                        ],
+                    }
+                return {
+                    "attributes": {"type": "root", "bounds": "[0,0][1260,2844]"},
+                    "children": [
+                        {"attributes": {"type": "Button", "text": "搜索城市/机场", "clickable": True, "bounds": "[100,120][1160,200]"}, "children": []},
+                        {"attributes": {"type": "Button", "text": "东京 羽田", "clickable": True, "bounds": "[80,410][600,490]"}, "children": []},
+                    ],
+                }
+
+        class PickerJevProxy(MockJevClient):
+            def __init__(self, driver: PickerFlowDriver) -> None:
+                super().__init__()
+                self.driver = driver
+
+            def system_one(self, state, questions, **kwargs):
+                action_opts = questions.get("action", {}).get("criteria", {})
+                target_opts = questions.get("target", {}).get("criteria", {})
+                if self.driver.stage == "done_city" and "DONE" in action_opts:
+                    return JevResponse(model="m", choices={"action": JevChoiceResult("DONE", {"DONE": 0.9}, 0.9)}, input_tokens=50)
+                if "DONE" in action_opts and any("东京" in v for v in target_opts.values()):
+                    for k, v in target_opts.items():
+                        if "东京" in v:
+                            return JevResponse(
+                                model="m",
+                                choices={
+                                    "action": JevChoiceResult("TAP", {"TAP": 0.8}, 0.8),
+                                    "target": JevChoiceResult(k, {k: 0.8}, 0.8),
+                                },
+                                input_tokens=50,
+                            )
+                if "TYPE_TEXT" in action_opts:
+                    return JevResponse(
+                        model="m",
+                        choices={"action": JevChoiceResult("TYPE_TEXT", {"TYPE_TEXT": 0.9}, 0.9)},
+                        input_tokens=50,
+                    )
+                return JevResponse(model="m", choices={"action": JevChoiceResult("BLOCKED", {"BLOCKED": 0.9}, 0.9)}, input_tokens=50)
+
+        class PickerLLM(MockLLMClient):
+            def plan(self, *, goal, installed_apps=None):
+                return (
+                    [
+                        {"kind": "navigate", "intent": "修改目的地为东京", "target_app": "com.demo.travel"},
+                        {"kind": "navigate", "intent": "查看结果", "target_app": "com.demo.travel"},
+                    ],
+                    30,
+                    15,
+                    5.0,
+                )
+
+            def decide(self, *, screen_state="", **kwargs) -> LLMDecision:
+                self.call_count += 1
+                if self.call_count == 1:
+                    return LLMDecision(
+                        action="TAP",
+                        target_index=0,
+                        handoff="jev",
+                        subgoal="在城市选择页搜索并选择东京作为目的地",
+                        done_when="东京",
+                        text_bindings={"目的地": "东京"},
+                        reasoning="open picker",
+                    )
+                if "东京 羽田" in screen_state:
+                    return LLMDecision(action="TAP", target_index=1, handoff="jev", reasoning="select tokyo")
+                return LLMDecision(action="DONE", reasoning="arrived at Tokyo")
+
+        drv1 = PickerFlowDriver()
+        llm1 = PickerLLM()
+        agent1 = HarmonyMobileJevAgent(
+            driver=drv1,
+            jev_client=PickerJevProxy(drv1),
+            llm_client=llm1,
+            brain="hybrid",
+            auto_launch_app=False,
+            max_steps=8,
+            step_delay_sec=0.0,
+        )
+        res1 = agent1.run_goal("把目的地改为东京", start_bundle="com.demo.travel")
+        self.assertTrue(res1.success)
+        self.assertEqual(drv1.tapped_labels, ["昆明", "搜索城市", "东京(结果)"])
+        self.assertNotIn("上海", drv1.tapped_labels)
+
+        # Part 2: Without search bar, if Jev tries to blind-tap '上海' when goal wants '东京',
+        # Post-Gate intercepts BEFORE clicking device and escalates with ungrounded_delegated_tap.
+        class NoSearchPickerDriver(MockHarmonyDriver):
+            def __init__(self) -> None:
+                super().__init__(scenario="compliant")
+                self.stage = "home"
+                self.tapped_shanghai = False
+
+            def list_installed_apps(self) -> list[str]:
+                return ["com.ohos.sceneboard", "com.demo.travel"]
+
+            def get_foreground_app(self):
+                return ("com.demo.travel", "MainAbility")
+
+            def tap(self, x: int, y: int) -> None:
+                if self.stage == "home":
+                    self.stage = "picker_no_search"
+                elif self.stage == "picker_no_search" and y == 540:
+                    self.tapped_shanghai = True
+
+            def dump_layout(self):
+                if self.stage == "home":
+                    return {
+                        "attributes": {"type": "root", "bounds": "[0,0][1260,2844]"},
+                        "children": [{"attributes": {"type": "Button", "text": "昆明", "clickable": True, "bounds": "[900,320][1150,420]"}, "children": []}],
+                    }
+                children = [{"attributes": {"type": "Button", "text": "上海", "clickable": True, "bounds": "[80,500][300,580]"}, "children": []}]
+                for idx in range(20):
+                    children.append({"attributes": {"type": "Button", "text": f"城市_{idx}", "clickable": True, "bounds": f"[80,{620 + idx * 70}][300,{680 + idx * 70}]"}, "children": []})
+                return {"attributes": {"type": "root", "bounds": "[0,0][1260,2844]"}, "children": children}
+
+        class BlindTapShanghaiJev(MockJevClient):
+            def __init__(self, driver: NoSearchPickerDriver) -> None:
+                super().__init__()
+                self.driver = driver
+
+            def system_one(self, state, questions, **kwargs):
+                if self.driver.stage == "home":
+                    return JevResponse(model="m", choices={"action": JevChoiceResult("BLOCKED", {"BLOCKED": 0.9}, 0.9)}, input_tokens=40)
+                return JevResponse(
+                    model="m",
+                    choices={
+                        "action": JevChoiceResult("TAP", {"TAP": 0.4}, 0.4),
+                        "target": JevChoiceResult("0", {"0": 0.4}, 0.4),
+                    },
+                    input_tokens=40,
+                )
+
+        class SpyEscapeLLM(MockLLMClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.hints: list[str] = []
+
+            def plan(self, *, goal, installed_apps=None):
+                return (
+                    [{"kind": "navigate", "intent": "选择目的地为东京", "target_app": "com.demo.travel"}],
+                    30,
+                    15,
+                    5.0,
+                )
+
+            def decide(self, *, hybrid_hint="", **kwargs) -> LLMDecision:
+                self.call_count += 1
+                self.hints.append(hybrid_hint)
+                if self.call_count == 1:
+                    return LLMDecision(
+                        action="TAP",
+                        target_index=0,
+                        handoff="jev",
+                        subgoal="在城市选择页选择东京作为目的地",
+                        done_when="东京",
+                        text_bindings={"目的地": "东京"},
+                        reasoning="open picker",
+                    )
+                return LLMDecision(action="DONE", reasoning="escalated before blind tap")
+
+        drv2 = NoSearchPickerDriver()
+        llm2 = SpyEscapeLLM()
+        agent2 = HarmonyMobileJevAgent(
+            driver=drv2,
+            jev_client=BlindTapShanghaiJev(drv2),
+            llm_client=llm2,
+            brain="hybrid",
+            auto_launch_app=False,
+            max_steps=4,
+            step_delay_sec=0.0,
+        )
+        res2 = agent2.run_goal("选择目的地东京", start_bundle="com.demo.travel")
+        self.assertTrue(res2.success)
+        self.assertFalse(drv2.tapped_shanghai)
+        self.assertTrue(any("ungrounded_delegated_tap" in h for h in llm2.hints))
+
 
 if __name__ == "__main__":
     unittest.main()
