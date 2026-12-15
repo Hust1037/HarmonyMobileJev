@@ -86,6 +86,38 @@ sequenceDiagram
 
 ---
 
+## 2.5 Manager–Jev Tight Feedback Loop (v3, Mobilerun-aligned default)
+
+For `brain=hybrid` (real `GenerativeLLMClient`) and `brain=llm`, runs execute in the new
+single-action Manager loop (`runtime/manager_loop.py`) instead of the legacy Jev-first
+scheduler:
+
+```
+Manager (LLM) --plan + atomic subgoal--> Jev single-action executor (or LLM fallback)
+     ^                                           |
+     |                                           v
+     +---- screen diff + action outcome <---- ActionExecutor + safety invariants + stabilization
+```
+
+- **Manager owns everything semantic**: rolling plan (first line = atomic subgoal), memory,
+  progress summary, direct action / deterministic ops, and the ONLY completion decision.
+- **Jev is a stateless single-action executor** (`runtime/executor_backends.py:JevBackend`):
+  receives one atomic instruction + candidate table + action whitelist; returns one action /
+  target + confidence, or an explicit `abstain` with reason. It never loops/plans/emits DONE.
+- **LLM fallback executor** (`LlmBackend`): on Jev transport error (after one retry) the same
+  step falls back to a single-action LLM executor; repeated errors/abstains trip a run-level
+  circuit breaker that locks the executor backend to LLM for the rest of the run.
+- **Single shared state** (`runtime/run_state.py:RunState`) replaces PlanState/LoopState/lease:
+  Manager semantic fields + runtime observations/action history/outcomes/errors/backend health.
+- **Typed event stream** (`runtime/events.py`): Start / Manager* / Executor* / JevRequest+Response
+  / BackendFallback / Retry / Error / ToolExecution / UIStateDiff / Finalize / Result.
+- **Dataset export**: each Jev turn is recorded in `jev_records.jsonl` (instruction, candidates,
+  chosen action/target, confidence, abstain reason, execution result) for training/calibration.
+- Legacy Jev-first loop remains available via `--arch legacy` / `HMJEV_EXECUTION_ARCH=legacy`
+  and is also used automatically for lightweight custom/mock hybrid LLMs.
+
+---
+
 ## 3. Backward Compatibility Policy
 
 Top-level modules (`harmony_mobile_jev.agent`, `.models`, `.config`, `.ui_normalizer`, `.jev_client`, `.llm_client`, `.router`, `.console`, `.reporter`, `.drivers`) are retained as thin re-export shims so external scripts and legacy imports continue working without breaking changes. New code should import from the canonical layered packages (`core`, `perception`, `cognition`, `execution`, `runtime`, `reporting`, `cli`).

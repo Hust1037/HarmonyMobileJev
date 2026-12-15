@@ -1207,6 +1207,7 @@ class TestRouterAndGenerality(unittest.TestCase):
             auto_launch_app=True,
             max_steps=8,
             step_delay_sec=0.0,
+            execution_arch="legacy",
         )
         res1 = agent1.run_goal("打开拼多多，打开备忘录复制一条数据回到拼多多，最后搜索武汉黄鹤楼")
         self.assertTrue(res1.success)

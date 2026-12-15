@@ -457,14 +457,16 @@ class TestUniversalJevLlmCoordination(unittest.TestCase):
 
         # 4. _ensure_hdc_in_path exposes resolved SDK hdc directory to subprocess shells
         orig_path = os.environ.get("PATH", "")
+        fake_hdc = os.path.join(os.getcwd(), "fake_sdk", "toolchains", "hdc")
         try:
             with patch(
                 "harmony_mobile_jev.execution.drivers.hmdriver2_driver.resolve_hdc_bin",
-                return_value="/opt/fake-deveco/toolchains/hdc",
+                return_value=fake_hdc,
             ):
                 os.environ["PATH"] = "/usr/bin:/bin"
                 _ensure_hdc_in_path()
-                self.assertTrue(os.environ["PATH"].startswith("/opt/fake-deveco/toolchains:"))
+                expected_dir = os.path.dirname(fake_hdc)
+                self.assertTrue(os.environ["PATH"].startswith(expected_dir + os.pathsep))
         finally:
             os.environ["PATH"] = orig_path
 

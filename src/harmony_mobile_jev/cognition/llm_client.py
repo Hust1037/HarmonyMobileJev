@@ -27,6 +27,7 @@ from typing import Any, Protocol
 
 from .output_schema import (
     OutputValidationError,
+    build_manager_tool,
     build_mobile_action_tool,
     build_planner_tool,
     extract_valid_screen_indices,
@@ -34,10 +35,13 @@ from .output_schema import (
     to_anthropic_tool,
     to_openai_tool,
     validate_and_sanitize_decision,
+    validate_and_sanitize_manager_response,
     validate_and_sanitize_plan,
 )
 from .prompts import (
     _PLANNER_SYSTEM_PROMPT,
+    _build_manager_system_prompt,
+    _build_manager_user_prompt,
     _build_system_prompt,
     _build_user_prompt,
     _format_flat_history,
@@ -69,6 +73,13 @@ class LLMDecision:
     replan: list[dict[str, Any]] = field(default_factory=list)  # Optional replacement remaining steps
     handoff: str = "jev"  # "jev" (hand back to System One) | "llm" (keep System Two next step)
     audit_findings: list[dict[str, Any]] = field(default_factory=list)
+    # --- Manager-protocol fields (Mobilerun-aligned Manager–Executor loop) ---
+    plan: str = ""
+    progress_summary: str = ""
+    add_memory: str = ""
+    answer: str = ""
+    request_accomplished: bool = False
+    input_text: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
     latency_ms: float = 0.0
@@ -96,6 +107,15 @@ class LLMClient(Protocol):
         app_hints: list[str] | None = None,
         session_summary: str = "",
         max_context_chars: int | None = None,
+        manager_protocol: bool = False,
+        plan_text: str = "",
+        progress_summary: str = "",
+        current_subgoal: str = "",
+        device_date: str = "",
+        previous_screen_state: str = "",
+        error_history: list[str] | None = None,
+        pending_user_messages: list[str] | None = None,
+        backend_note: str = "",
     ) -> LLMDecision:
         ...
 
@@ -340,7 +360,38 @@ class GenerativeLLMClient:
         app_hints: list[str] | None = None,
         session_summary: str = "",
         max_context_chars: int | None = None,
+        manager_protocol: bool = False,
+        plan_text: str = "",
+        progress_summary: str = "",
+        current_subgoal: str = "",
+        device_date: str = "",
+        previous_screen_state: str = "",
+        error_history: list[str] | None = None,
+        pending_user_messages: list[str] | None = None,
+        backend_note: str = "",
     ) -> LLMDecision:
+        if manager_protocol:
+            return self._decide_manager(
+                mode=mode,
+                goal=goal,
+                screen_state=screen_state,
+                recent_actions=recent_actions,
+                installed_apps=installed_apps,
+                screenshot_path=screenshot_path,
+                working_memory=working_memory,
+                force_vision=force_vision,
+                app_hints=app_hints,
+                session_summary=session_summary,
+                max_context_chars=max_context_chars,
+                plan_text=plan_text,
+                progress_summary=progress_summary,
+                current_subgoal=current_subgoal,
+                device_date=device_date,
+                previous_screen_state=previous_screen_state,
+                error_history=error_history,
+                pending_user_messages=pending_user_messages,
+                backend_note=backend_note,
+            )
         has_plan = bool(plan_steps)
         sys_prompt = _build_system_prompt(
             mode,
@@ -468,6 +519,135 @@ class GenerativeLLMClient:
             replan=sanitized["replan"],
             handoff=sanitized["handoff"],
             audit_findings=sanitized["audit_findings"],
+            input_tokens=total_in_tok,
+            output_tokens=total_out_tok,
+            latency_ms=latency_ms,
+            server_latency_ms=srv_ms,
+            model=self.model,
+            raw_text=raw_text,
+        )
+
+    def _decide_manager(
+        self,
+        *,
+        mode: str,
+        goal: str,
+        screen_state: str,
+        recent_actions: list[dict[str, Any]],
+        installed_apps: list[str] | None = None,
+        screenshot_path: Path | None = None,
+        working_memory: list[str] | None = None,
+        force_vision: bool = False,
+        app_hints: list[str] | None = None,
+        session_summary: str = "",
+        max_context_chars: int | None = None,
+        plan_text: str = "",
+        progress_summary: str = "",
+        current_subgoal: str = "",
+        device_date: str = "",
+        previous_screen_state: str = "",
+        error_history: list[str] | None = None,
+        pending_user_messages: list[str] | None = None,
+        backend_note: str = "",
+    ) -> LLMDecision:
+        """Mobilerun-aligned Manager decision protocol (plan/subgoal/finish/direct action)."""
+        sys_prompt = _build_manager_system_prompt(mode, backend_note=backend_note)
+        user_prompt = _build_manager_user_prompt(
+            goal=goal,
+            screen_state=screen_state,
+            recent_actions=recent_actions,
+            installed_apps=installed_apps,
+            plan_text=plan_text,
+            current_subgoal=current_subgoal,
+            progress_summary=progress_summary,
+            working_memory=working_memory,
+            app_hints=app_hints,
+            session_summary=session_summary,
+            device_date=device_date,
+            previous_screen_state=previous_screen_state,
+            error_history=error_history,
+            pending_messages=pending_user_messages,
+            backend_note=backend_note,
+            max_context_chars=max_context_chars,
+        )
+        valid_indices = extract_valid_screen_indices(screen_state)
+        max_tokens = 900
+        img_b64: str | None = None
+        media_type = "image/png"
+        use_vision = (
+            (self.enable_vision or (force_vision and not self._vision_rejected))
+            and screenshot_path is not None
+            and screenshot_path.is_file()
+        )
+        if use_vision and screenshot_path is not None:
+            img_b64, media_type = self._encode_screenshot_b64(screenshot_path, max_dim=768)
+        allow_tap_xy = bool(use_vision)
+        if not use_vision and "VisualFallbackHint:" in screen_state:
+            user_prompt += (
+                "\n\n[No-Vision] No screenshot attached; do NOT output `tap_xy`. "
+                "Use visible indices or deterministic actions."
+            )
+        tool_spec = build_manager_tool()
+        t0 = time.perf_counter()
+        raw_text = ""
+        total_in_tok = 0
+        total_out_tok = 0
+        srv_ms: float | None = None
+        sanitized: dict[str, Any] | None = None
+        repair_reason = ""
+        for attempt in range(3):
+            prompt_to_send = user_prompt if attempt == 0 else (
+                f"{user_prompt}\n\n"
+                f"[Output Repair {attempt}/2] Previous response failed schema validation: {repair_reason}\n"
+                "Return ONLY the corrected JSON object."
+            )
+            raw_text, in_tok, out_tok, call_srv_ms, img_b64 = self._invoke_with_capability_fallback(
+                sys_prompt=sys_prompt,
+                user_prompt=prompt_to_send,
+                img_b64=img_b64,
+                media_type=media_type,
+                max_tokens=max_tokens,
+                tool_spec=tool_spec,
+                grid_mode=False,
+            )
+            total_in_tok += in_tok
+            total_out_tok += out_tok
+            if call_srv_ms is not None:
+                srv_ms = (srv_ms or 0.0) + call_srv_ms
+            try:
+                parsed = _extract_json_object(raw_text)
+                sanitized = validate_and_sanitize_manager_response(
+                    parsed,
+                    valid_indices=valid_indices,
+                    allow_tap_xy=allow_tap_xy,
+                    mode=mode,
+                )
+                break
+            except (json.JSONDecodeError, OutputValidationError, ValueError) as exc:
+                repair_reason = str(exc)
+                if attempt == 2:
+                    raise LLMClientError(
+                        f"Failed Manager output validation after 3 attempts ({repair_reason}): {raw_text[:240]}"
+                    ) from exc
+        assert sanitized is not None
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        return LLMDecision(
+            action=sanitized["action"] or "",
+            target_index=sanitized["target_index"],
+            tap_xy=sanitized["tap_xy"],
+            text=sanitized["text"],
+            bundle_name=sanitized["bundle_name"],
+            submit=sanitized["submit"],
+            reasoning=sanitized["reasoning"],
+            memory=sanitized["memory"],
+            subgoal=sanitized["subgoal"],
+            text_bindings=sanitized["text_bindings"],
+            audit_findings=sanitized["audit_findings"],
+            plan=sanitized["plan"],
+            progress_summary=sanitized["progress_summary"],
+            answer=sanitized["answer"],
+            request_accomplished=sanitized["request_accomplished"],
+            input_text=sanitized["input_text"],
             input_tokens=total_in_tok,
             output_tokens=total_out_tok,
             latency_ms=latency_ms,

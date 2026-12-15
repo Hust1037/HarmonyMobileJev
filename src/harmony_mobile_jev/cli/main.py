@@ -318,6 +318,10 @@ def cmd_configure(args: argparse.Namespace) -> int:
     flag_updates: dict[str, Any] = {}
     if getattr(args, "brain", None):
         flag_updates["brain"] = args.brain
+    if getattr(args, "arch", None) and args.arch != "auto":
+        flag_updates["execution_arch"] = args.arch
+    elif getattr(args, "arch", None) == "auto":
+        flag_updates["execution_arch"] = "auto"
     if getattr(args, "driver", None):
         flag_updates["driver"] = args.driver
     if getattr(args, "serial", None):
@@ -490,6 +494,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         on_event=console.handle_event,
         auto_launch_app=not is_mock,
         context_window=_resolve_context_window(args),
+        execution_arch=getattr(args, "arch", None),
     )
     session = HarmonyChatSession(agent=agent)
     if getattr(args, "fresh", False):
@@ -614,10 +619,16 @@ def build_parser() -> argparse.ArgumentParser:
             help="决策引擎模式：jev | llm | hybrid | grid_vlm | ocr_hybrid",
         )
         p.add_argument(
+            "--arch",
+            choices=["auto", "manager", "legacy"],
+            default=None,
+            help="编排架构：auto（hybrid 用 Manager–Jev 紧反馈环）/ manager / legacy（旧 Jev-first 循环）",
+        )
+        p.add_argument(
             "--hybrid-conf",
             type=float,
             default=_default_hybrid_conf(),
-            help="hybrid 模式下 Jev 直行置信度阈值（默认 0.35，低于该值升级 LLM 介入）",
+            help="旧 legacy hybrid 模式的 Jev 升级阈值（新 Manager 循环下保留兼容参数）",
         )
         p.add_argument(
             "--context-window",
@@ -664,6 +675,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--port", type=int, default=8765, help="Web 配置中心监听端口（默认 8765）")
     p_cfg.add_argument("--no-browser", action="store_true", help="不自动弹出浏览器")
     p_cfg.add_argument("--brain", choices=list(VALID_BRAINS), help="默认决策引擎")
+    p_cfg.add_argument("--arch", choices=["auto", "manager", "legacy"], help="默认编排架构")
     p_cfg.add_argument("--hybrid-conf", type=float, default=None, help="hybrid 切换置信度阈值")
     p_cfg.add_argument("--driver", choices=["auto", "portal", "hmdriver2", "hdc"], help="默认驱动（推荐 auto 或 portal）")
     p_cfg.add_argument("-d", "--device", "--serial", dest="serial", help="默认设备 SN")

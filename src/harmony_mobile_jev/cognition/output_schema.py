@@ -92,6 +92,192 @@ def extract_valid_screen_indices(screen_state: str) -> set[int]:
     return {int(m.group(1)) for m in _INDEX_LINE_RE.finditer(screen_state)}
 
 
+def build_manager_tool() -> dict[str, Any]:
+    """Build native tool schema for the Mobilerun-aligned Manager protocol.
+
+    Manager owns the rolling plan + finish decision and optionally emits a direct action.
+    Jev (Executor) never receives this tool; only Manager can finish the run.
+    """
+    props: dict[str, Any] = {
+        "reasoning": {"type": "string", "description": "One short thought for this turn."},
+        "plan": {
+            "type": "string",
+            "description": (
+                "Rolling ordered plan lines. Line 1 is the next atomic single-action subgoal "
+                "locatable on the current screen (literal/spatial cues)."
+            ),
+        },
+        "current_subgoal": {"type": "string", "description": "Optional override of plan line 1."},
+        "action": {"type": "string", "enum": list(DECISION_ACTIONS)},
+        "target_index": {"type": ["integer", "null"]},
+        "tap_xy": {
+            "type": ["array", "null"],
+            "items": {"type": "integer"},
+            "minItems": 2,
+            "maxItems": 2,
+        },
+        "text": {"type": ["string", "null"]},
+        "submit": {"type": "boolean"},
+        "bundle_name": {"type": ["string", "null"]},
+        "input_text": {"type": ["string", "null"], "description": "Literal text to type for the current subgoal."},
+        "memory": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+        "add_memory": {"type": "string"},
+        "progress_summary": {"type": "string"},
+        "text_bindings": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+                "type": "object",
+                "properties": {"slot": {"type": "string"}, "value": {"type": "string"}},
+                "required": ["slot", "value"],
+            },
+        },
+        "request_accomplished": {"type": "boolean"},
+        "answer": {"type": "string"},
+    }
+    return {
+        "name": "emit_manager_decision",
+        "description": (
+            "Emit the Manager decision: rolling plan with an atomic subgoal for the executor, "
+            "a direct action, or final task completion with evidence."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": props,
+            "required": ["reasoning"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def validate_and_sanitize_manager_response(
+    parsed: dict[str, Any],
+    *,
+    valid_indices: set[int] | None = None,
+    allow_tap_xy: bool = True,
+    mode: str = "goal",
+) -> dict[str, Any]:
+    """Validate the Manager protocol response; returns a normalized dict."""
+    if not isinstance(parsed, dict):
+        raise OutputValidationError("Response must be a JSON object.")
+
+    reasoning = re.sub(r"\s+", " ", str(parsed.get("reasoning") or parsed.get("thought") or "").strip())
+    plan = str(parsed.get("plan") or "").strip()[:1600]
+    subgoal = re.sub(r"\s+", " ", str(parsed.get("current_subgoal") or "").strip())[:160]
+    if not subgoal and plan:
+        first_line = next((ln.strip() for ln in plan.splitlines() if ln.strip()), "")
+        if first_line.lower().startswith("<script>"):
+            first_line = first_line[len("<script>"):].split("</script>")[0].strip()
+        subgoal = first_line[:160]
+    input_text = parsed.get("input_text")
+    input_text = str(input_text).strip()[:300] if input_text not in (None, "") else None
+
+    raw_act = str(parsed.get("action") or "").strip().upper()
+    action: str | None = None
+    target_index: int | None = None
+    tap_xy: tuple[int, int] | None = None
+    text = str(parsed.get("text")) if parsed.get("text") is not None else None
+    submit = bool(parsed.get("submit", False))
+    bundle_name = str(parsed.get("bundle_name")).strip() if parsed.get("bundle_name") else None
+    if raw_act:
+        if raw_act not in DECISION_ACTIONS:
+            raise OutputValidationError(
+                f"Unsupported action {raw_act!r}. Must be one of {', '.join(DECISION_ACTIONS)}."
+            )
+        action = raw_act
+        if raw_act != "DONE":
+            target_index = _parse_int_or_none(parsed.get("target_index"))
+            tap_xy = _parse_xy_or_none(parsed.get("tap_xy"))
+            if not allow_tap_xy:
+                tap_xy = None
+            if target_index is not None and valid_indices and target_index not in valid_indices:
+                raise OutputValidationError(
+                    f"target_index={target_index} is not in CurrentScreen elements {sorted(valid_indices)[:15]}."
+                )
+            if raw_act in {"TAP", "LONG_PRESS"} and target_index is None and tap_xy is None:
+                raise OutputValidationError(f"{raw_act} requires target_index or tap_xy.")
+            if raw_act == "TYPE_TEXT":
+                if not (text and text.strip()):
+                    raise OutputValidationError("TYPE_TEXT requires non-empty text.")
+                if target_index is None and tap_xy is None:
+                    raise OutputValidationError("TYPE_TEXT requires target_index or tap_xy.")
+            if raw_act == "OPEN_APP" and not bundle_name:
+                raise OutputValidationError("OPEN_APP requires non-empty bundle_name.")
+
+    accomplished = bool(parsed.get("request_accomplished", False)) or raw_act == "DONE"
+    answer = str(parsed.get("answer") or (reasoning if accomplished else "")).strip()[:800]
+    if not accomplished and action is None and not subgoal:
+        raise OutputValidationError(
+            "Manager must provide either a plan/current_subgoal for the executor, "
+            "a direct action, or request_accomplished=true."
+        )
+
+    memory: list[str] = []
+    raw_mem = parsed.get("memory")
+    if isinstance(raw_mem, str):
+        mem_candidates = [raw_mem]
+    elif isinstance(raw_mem, list):
+        mem_candidates = [str(m) for m in raw_mem]
+    else:
+        mem_candidates = []
+    add_mem = str(parsed.get("add_memory") or "").strip()
+    if add_mem:
+        mem_candidates.insert(0, add_mem)
+    for item in mem_candidates:
+        clean = item.strip()[:120]
+        if clean and clean not in memory:
+            memory.append(clean)
+        if len(memory) >= 4:
+            break
+
+    bindings: dict[str, str] = {}
+    raw_bindings = parsed.get("text_bindings")
+    if isinstance(raw_bindings, dict):
+        iterable = [{"slot": k, "value": v} for k, v in raw_bindings.items()]
+    elif isinstance(raw_bindings, list):
+        iterable = raw_bindings
+    else:
+        iterable = []
+    for item in iterable[:4]:
+        if not isinstance(item, dict):
+            continue
+        sk = str(item.get("slot") or item.get("key") or "").strip()[:28]
+        sv = str(item.get("value") or item.get("text") or "").strip()[:120]
+        if sk and sv:
+            bindings[sk] = sv
+
+    progress = str(parsed.get("progress_summary") or "").strip()[:300]
+    findings: list[dict[str, Any]] = []
+    if mode == "audit" and isinstance(parsed.get("audit_findings"), list):
+        for f in parsed["audit_findings"][:6]:
+            if isinstance(f, dict) and f.get("category"):
+                findings.append({
+                    "category": str(f.get("category"))[:60],
+                    "severity": str(f.get("severity") or "MEDIUM").upper()[:12],
+                    "evidence": str(f.get("evidence") or "")[:120],
+                    "rule_ref": str(f.get("rule_ref") or "")[:60],
+                })
+
+    return {
+        "action": action,
+        "target_index": target_index,
+        "tap_xy": tap_xy,
+        "text": text,
+        "bundle_name": bundle_name,
+        "submit": submit,
+        "reasoning": reasoning[:400],
+        "plan": plan,
+        "subgoal": subgoal,
+        "input_text": input_text,
+        "memory": memory,
+        "progress_summary": progress,
+        "text_bindings": bindings,
+        "request_accomplished": accomplished,
+        "answer": answer,
+        "audit_findings": findings,
+    }
+
+
 def build_mobile_action_tool(
     *,
     mode: str,

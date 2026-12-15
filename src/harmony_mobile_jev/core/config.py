@@ -25,14 +25,16 @@ CONFIG_TO_ENV: dict[str, str] = {
     "max_steps": "HMJEV_MAX_STEPS",
     "hybrid_conf": "HMJEV_HYBRID_CONF",
     "context_window": "HMJEV_CONTEXT_WINDOW",
+    "execution_arch": "HMJEV_EXECUTION_ARCH",
+    "jev_min_confidence": "HMJEV_JEV_MIN_CONF",
 }
 
 BRAIN_MODE_OPTIONS: tuple[dict[str, str], ...] = (
     {
         "id": "hybrid",
-        "title": "Hybrid 混合模式（推荐）",
+        "title": "Manager–Jev 紧反馈混合模式（推荐）",
         "badge": "Recommended",
-        "summary": "Jev 极速直行 + LLM 复杂接管（租约连续执行、共享记忆、按需视觉与双向降级）",
+        "summary": "LLM Manager 每拍重评并下发原子指令，Jev 单动作定位执行；Jev 弃权/故障自动回退 LLM 执行器",
     },
     {
         "id": "jev",
@@ -44,7 +46,7 @@ BRAIN_MODE_OPTIONS: tuple[dict[str, str], ...] = (
         "id": "llm",
         "title": "纯 LLM 模式（System Two）",
         "badge": "Reasoning",
-        "summary": "全程由生成式大模型 / VLM 规划决策，无需配置 Jev API，适合强语义推理任务",
+        "summary": "同一 Manager 循环，无 Jev 时由 LLM 直接输出单动作 / VLM 兜底，适合强语义推理任务",
     },
 )
 

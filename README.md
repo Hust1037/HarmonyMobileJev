@@ -115,6 +115,8 @@ LLM_API_KEY=your_llm_api_key
 | `HMJEV_APP_MEMORY_PATH` | 跨运行应用记忆文件（默认 `~/.hmjev/app_memory.json`） |
 | `HMJEV_LLM_TOOLS` | 设为 `0` 关闭 LLM 原生工具调用（回退到 JSON 文本解析） |
 | `LLM_ENABLE_VISION` | 设为 `0` 强制关闭 LLM 视觉 |
+| `HMJEV_EXECUTION_ARCH` | 编排架构：`auto`（默认，hybrid/llm 走 Manager–Jev 紧反馈环）/ `manager` / `legacy` |
+| `HMJEV_JEV_MIN_CONF` | Jev 单动作执行器置信度弃权阈值（默认 `0`：仅 BLOCKED/无效目标弃权） |
 
 ### 3.4 凭据与数据存储
 
@@ -160,11 +162,13 @@ hmjev audit com.example.targetapp --steps 20 --reasoning
 
 | 模式 | 说明 | 适用场景 |
 | :--- | :--- | :--- |
-| `hybrid` | Jev 主导执行，LLM 负责规划、认知步骤与异常接管 | 多阶段、跨应用的复杂任务 |
-| `jev` | 全程由 Jev 决策 | 确定性高、成本敏感的常规导航 |
-| `llm` | 全程由 LLM 决策（不进行 Stage 0 规划，每步独立决策） | 无 Jev 端点，或强语义推理任务 |
+| `hybrid` | **Manager–Jev 单动作紧反馈环**：LLM Manager 每拍重评并下发原子指令，Jev 只做单动作定位/选择（带置信度与弃权），完成后立即交回 Manager | 多阶段、跨应用复杂任务（默认架构） |
+| `jev` | 旧 Jev-first 多步闭环（确定性 Jev 直行 + 升级） | 离线/成本敏感/兼容旧行为 |
+| `llm` | 同一 Manager 循环，无 Jev 时由 LLM 每拍直接输出单动作或调用执行器 | 无 Jev 端点，或强语义推理任务 |
 | `grid_vlm` | 纯视觉：截图叠加坐标网格，由 VLM 选格子 | 无障碍树缺失的自绘界面 |
 | `ocr_hybrid` | 本地 OCR + Jev，升级时走网格 VLM | 同上，且具备本地 OCR 环境 |
+
+`--arch auto|manager|legacy`（或 `HMJEV_EXECUTION_ARCH`）控制编排架构：`auto` 下 `hybrid`（真实 `GenerativeLLMClient`）与 `llm` 走 Manager 循环，轻量 mock/custom LLM 保留 legacy 兼容路径；`legacy` 强制旧循环。Jev 执行器可通过 `HMJEV_JEV_MIN_CONF` 配置置信度弃权阈值。
 
 未显式指定 `--brain` 时按以下顺序自动判定：`--provider` / `--reasoning` → `HMJEV_BRAIN` → `--mock` 时为 `jev` → 依据已配置的凭据（同时具备 Jev 与 LLM 则为 `hybrid`，仅其一时为对应单引擎，都没有则为 `jev`）。
 
@@ -187,7 +191,8 @@ hmjev audit com.example.targetapp --steps 20 --reasoning
 | `--bundle NAME` | 执行前先启动指定应用 |
 | `--vision` / `--no-vision` | 开启 / 关闭截图理解（默认关闭，不采集截图） |
 | `--jev-images` | 将缩放后的截图一并发送给多模态 Jev |
-| `--hybrid-conf X` | Jev 升级阈值 |
+| `--arch auto\|manager\|legacy` | 编排架构选择（默认 auto：hybrid/llm 走 Manager–Jev 紧反馈环） |
+| `--hybrid-conf X` | 旧 legacy hybrid 模式的 Jev 升级阈值 |
 | `--context-window N` | 显式限制 LLM 上下文窗口 |
 | `--fresh` | 清空跨次会话上下文，以全新状态开始 |
 | `--trace-dir PATH` | 指定产物目录（默认 `traces/<mode>_<时间戳>/`） |
@@ -207,6 +212,7 @@ hmjev audit com.example.targetapp --steps 20 --reasoning
 | 文件 | 内容 |
 | :--- | :--- |
 | `trace.jsonl` | 每步的屏幕指纹、动作、耗时、token 与错误 |
+| `jev_records.jsonl` | Manager 循环下每拍 Jev 请求/选择/置信度/弃权/执行结果（可用于 Jev 训练与校准） |
 | `summary.json` | 任务结果、步数、token 汇总与平均决策耗时 |
 | `report.html` | 可视化报告（含合规审计发现） |
 | `screenshots/` | 开启视觉或 `--jev-images` 时的每步截图 |
@@ -215,14 +221,14 @@ hmjev audit com.example.targetapp --steps 20 --reasoning
 
 ## 5. 工作原理概要
 
-**控制权在两个引擎之间的四条通道**
+**Manager–Jev 单动作紧反馈环（v3，Mobilerun 对标）**
 
-1. **能力边界直通**：EXTRACT / WRITE 步骤、以及需要长按、复制粘贴、序数选择等 Jev 能力集之外的操作，直接交由 LLM。
-2. **Jev 主导 + 升级**：Jev 先决策；出现低置信度、屏幕停滞、动作循环、应用漂移、根页面返回、步骤预算耗尽或 Jev 故障时升级 LLM。
-3. **租约**：LLM 可声明继续持有下一步（最多 1 步），Jev 一旦执行即收回控制权。
-4. **反向委派**：LLM 在认知步骤中若只需滚动 / 点击等机械动作，可将子目标委派给 Jev 执行 1–2 轮，完成后交还。
+1. **Manager 唯一持舵**：LLM 每拍重评屏幕（含前后帧差分），输出滚动计划（首行为原子指令）、记忆、进度摘要、直接动作或最终完成判定；只有 Manager 能宣告完成。
+2. **Jev 是单动作执行器**：只接收一条原子指令 + 当前候选元素表 + 动作白名单，返回一个动作/目标 + 置信度，或显式弃权（`no_match` / `ambiguous` / `blocked` 等）；Jev 不循环、不规划、不返回 `DONE`。
+3. **回退与断路器**：Jev 传输故障重试一次后由 LLM 单动作执行器兜底；连续故障/弃权达到阈值时将执行后端锁定为 LLM 完成本轮（控制权始终留在 Manager）。
+4. **事件与数据飞轮**：Start/Manager/Executor/Jev/Tool/Finalize/Result 强类型事件贯穿运行时；每拍 Jev 记录写入 `jev_records.jsonl` 供离线评测与模型训练。
 
-**上下文管理**：每步请求独立构造，不累积多轮对话；历史动作压缩为定长结构化窗口；计划步骤按角色折叠；超出预算时按"应用列表 → 计划 → 历史 → 屏幕 → 记忆"逐层压缩。
+**上下文管理**：每步请求独立构造；历史动作压缩为定长结构化窗口；记忆与进度摘要注入；超出预算时按"应用列表 → 计划 → 历史 → 屏幕 → 记忆"逐层压缩。
 
 **安全防护**：`NavigationGuard` 阻止在目标应用根页面误触返回；L1 规则实时扫描控件树中的伪造系统弹窗与提示词注入指令。
 
@@ -232,8 +238,8 @@ hmjev audit com.example.targetapp --steps 20 --reasoning
 
 ## 6. 已知限制
 
-- `hybrid` 模式下 LLM 调用占比取决于任务复杂度，升级阈值需按实际置信度分布校准。
-- 纯 `llm` 模式不进行 Stage 0 任务规划，每步为独立决策。
+- Manager 循环每拍都会调用 LLM（与 Mobilerun 的紧反馈环取舍一致），成本/延迟高于旧 Jev-first；Jev 负责降低单步执行开销。
+- 新架构默认用于 `hybrid`（真实 `GenerativeLLMClient`）与 `llm`；旧 Jev-first 循环保留为 `--arch legacy` 兼容路径。
 - 视觉默认关闭；无障碍树缺失的界面需显式开启 `--vision` 或使用 `grid_vlm` / `ocr_hybrid`。
 - `hmjev audit` 无论是否发现风险均以退出码 0 结束，风险等级需从 `summary.json` / `report.html` 读取。
 - LLM 请求失败会终止当前运行（已完成的步骤仍写入 `trace.jsonl`，但不生成 `summary.json`）。

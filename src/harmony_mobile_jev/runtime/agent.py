@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import io
 import json
+import os
 import tempfile
 import time
 import warnings
@@ -23,7 +24,7 @@ from ..cognition.criteria import (
     shrink_for_token_budget,
 )
 from ..cognition.jev_client import JevClient, JevClientError
-from ..cognition.llm_client import LLMClient, LLMDecision
+from ..cognition.llm_client import GenerativeLLMClient, LLMClient, LLMDecision
 from ..cognition.router import EscalationRouter, WorkingMemory
 from ..core.intent import (
     BILINGUAL_SYNONYMS,
@@ -90,9 +91,18 @@ class HarmonyMobileJevAgent:
         context_window: int | None = None,
         cards_dir: Path | None = None,
         app_memory_path: Path | None = None,
+        execution_arch: str | None = None,
+        jev_min_confidence: float = 0.0,
     ) -> None:
         if brain not in {"jev", "llm", "hybrid", "grid_vlm", "ocr_hybrid"}:
             raise ValueError(f"Unsupported brain mode: {brain}")
+        resolved_arch = (
+            execution_arch
+            or os.getenv("HMJEV_EXECUTION_ARCH", "").strip().lower()
+            or "auto"
+        )
+        if resolved_arch not in {"auto", "manager", "legacy"}:
+            raise ValueError(f"Unsupported execution_arch: {resolved_arch}")
         if brain in {"jev", "hybrid", "ocr_hybrid"} and jev_client is None:
             raise ValueError(f"`jev_client` is required for brain='{brain}'")
         if brain in {"llm", "hybrid", "grid_vlm"} and llm_client is None:
@@ -134,6 +144,18 @@ class HarmonyMobileJevAgent:
             enable_persistent_memory=(not is_mock_driver) or (app_memory_path is not None),
         )
         self.router = EscalationRouter()
+        self.execution_arch = resolved_arch
+        env_conf = os.getenv("HMJEV_JEV_MIN_CONF", "").strip()
+        if jev_min_confidence and jev_min_confidence > 0:
+            resolved_conf = float(jev_min_confidence)
+        elif env_conf:
+            try:
+                resolved_conf = max(0.0, min(float(env_conf), 0.99))
+            except ValueError:
+                resolved_conf = 0.0
+        else:
+            resolved_conf = 0.0
+        self.jev_min_confidence = resolved_conf
         self.executor = ActionExecutor(driver, default_step_delay_sec=step_delay_sec)
         self._ondemand_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._llm_accepts_var_kw, self._llm_decide_param_names = self._inspect_llm_decide_params(
@@ -167,6 +189,17 @@ class HarmonyMobileJevAgent:
         self._active_session_summary = session_summary
         self._last_run_memory = list(initial_memory or [])
         try:
+            if self._should_use_manager_loop():
+                from .manager_loop import run_manager_loop
+
+                return run_manager_loop(
+                    self,
+                    goal=goal,
+                    start_bundle=start_bundle,
+                    wait_sec=wait_sec,
+                    initial_memory=initial_memory,
+                    session_summary=session_summary,
+                )
             return run_goal_loop(
                 self,
                 goal=goal,
@@ -198,6 +231,28 @@ class HarmonyMobileJevAgent:
     def _emit(self, event_type: str, **payload: Any) -> None:
         if self.on_event is not None:
             self.on_event({"type": event_type, **payload})
+
+    def _emit_event(self, event_type: str, **payload: Any) -> None:
+        self._emit(event_type, **payload)
+
+    def _should_use_manager_loop(self) -> bool:
+        """Resolve whether goal runs use the Manager–Jev single-action tight loop.
+
+        - `execution_arch="legacy"` keeps the old Jev-first loop.
+        - `execution_arch="manager"` forces the new loop whenever an LLM exists.
+        - `auto` uses the new loop for `llm` brain and for `hybrid` with the real
+          `GenerativeLLMClient`; lightweight custom/mock hybrid LLMs keep the legacy
+          loop for backward compatibility (tests / custom embeddings) unless opted in.
+        """
+        if self.llm is None or self.brain not in {"hybrid", "llm"}:
+            return False
+        if self.execution_arch == "legacy":
+            return False
+        if self.execution_arch == "manager":
+            return True
+        if self.brain == "llm":
+            return True
+        return isinstance(self.llm, GenerativeLLMClient)
 
     def _observe(self) -> tuple[NormalizedScreen, float]:
         t0 = time.perf_counter()
@@ -417,6 +472,15 @@ class HarmonyMobileJevAgent:
         role: str = "executor",
         expected_app_bundles: set[str] | None = None,
         session_summary: str = "",
+        manager_protocol: bool = False,
+        plan_text: str = "",
+        progress_summary: str = "",
+        current_subgoal: str = "",
+        device_date: str = "",
+        previous_screen_state: str = "",
+        error_history: list[str] | None = None,
+        pending_user_messages: list[str] | None = None,
+        backend_note: str = "",
     ) -> tuple[AgentAction, LLMDecision]:
         assert self.llm is not None
         ranked_apps = (
@@ -468,10 +532,23 @@ class HarmonyMobileJevAgent:
             kwargs["session_summary"] = mob_state.session_summary
         if accepts_var_kw or "max_context_chars" in params:
             kwargs["max_context_chars"] = self.context_manager.max_prompt_chars
+        if manager_protocol and (accepts_var_kw or "manager_protocol" in params):
+            kwargs["manager_protocol"] = True
+            kwargs["plan_text"] = plan_text
+            kwargs["progress_summary"] = progress_summary
+            kwargs["current_subgoal"] = current_subgoal
+            kwargs["device_date"] = device_date
+            kwargs["previous_screen_state"] = previous_screen_state
+            kwargs["error_history"] = error_history or []
+            kwargs["pending_user_messages"] = pending_user_messages or []
+            kwargs["backend_note"] = backend_note
 
         dec = self.llm.decide(**kwargs)
         if working_memory is not None and dec.memory:
             working_memory.update(dec.memory)
+        add_mem = getattr(dec, "add_memory", "")
+        if working_memory is not None and add_mem:
+            working_memory.update([add_mem])
         dec_bindings = getattr(dec, "text_bindings", None)
         if working_memory is not None and dec_bindings:
             working_memory.bind_texts(dec_bindings)

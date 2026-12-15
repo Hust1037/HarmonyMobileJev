@@ -188,8 +188,60 @@ class MobilerunConsole:
             )
 
         elif etype == "manager_plan":
-            reason = str(event.get("reason") or "planning subgoal")
-            self._write(f"   🧭 {self._c('36', f'Manager (System Two): {reason}')}")
+            reason = str(event.get("reason") or "").strip()
+            plan = str(event.get("plan") or "").strip()
+            subgoal = str(event.get("current_subgoal") or event.get("subgoal") or "").strip()
+            if subgoal or plan:
+                self._write(
+                    f"   🧭 {self._c('36', 'Manager plan:')} "
+                    f"subgoal={subgoal[:80] or '-'}"
+                )
+                if plan:
+                    first_lines = " | ".join(ln.strip() for ln in plan.splitlines()[:3] if ln.strip())
+                    if first_lines:
+                        self._write(f"      {self._c('2', first_lines[:160])}")
+            else:
+                label = reason or "planning subgoal"
+                self._write(f"   🧭 {self._c('36', f'Manager (System Two): {label}')}")
+
+        elif etype == "jev_response":
+            abstain = bool(event.get("abstain"))
+            conf = float(event.get("confidence", 0.0) or 0.0)
+            lat = float(event.get("latency_ms", 0.0) or 0.0)
+            if abstain:
+                reason = str(event.get("abstain_reason") or "blocked")
+                self._write(
+                    f"   🚫 {self._c('33', f'Jev abstain ({reason})')} "
+                    f"{self._c('2', f'(conf={conf:.2f}, {lat:.0f}ms)')}"
+                )
+            else:
+                act = str(event.get("action") or "")
+                tgt = str(event.get("selected_label") or event.get("target") or "")
+                self._write(
+                    f"   🎯 {self._c('32', f'Jev single-action:')} {act}"
+                    + (f" -> {tgt}" if tgt else "")
+                    + f" {self._c('2', f'(conf={conf:.2f}, {lat:.0f}ms)')}"
+                )
+
+        elif etype == "backend_fallback":
+            self._write(
+                f"   🔁 {self._c('33', 'Executor backend fallback:')} "
+                f"{event.get('from_backend')} -> {event.get('to_backend')} "
+                f"({str(event.get('reason') or '')[:60]})"
+            )
+
+        elif etype == "retry":
+            self._write(
+                f"   ⏳ {self._c('33', 'Retry:')} {event.get('scope')} "
+                f"attempt={event.get('attempt')} ({str(event.get('reason') or '')[:60]})"
+            )
+
+        elif etype == "error":
+            scope = event.get("scope")
+            self._write(
+                f"   ⚠️  {self._c('31', f'Error [{scope}]:')} "
+                f"{str(event.get('error') or '')[:120]}"
+            )
 
         elif etype == "subgoal":
             sg = str(event.get("subgoal") or "").strip()
