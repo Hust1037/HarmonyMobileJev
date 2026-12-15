@@ -51,7 +51,9 @@ _CLIPBOARD_PASTE_KWS = ("来自剪贴板", "剪贴板", "剪切板", "粘贴", "
 
 _GENERIC_DONE_CUE_TERMS = frozenset({
     "出现", "显示", "进入", "完成", "可见", "页面", "界面", "打开", "看到", "到达",
-    "loaded", "visible", "page", "screen", "done", "open",
+    "标签", "标签页", "按钮", "处于", "选中", "选中态", "高亮", "状态", "栏", "列表", "方案", "结果",
+    "loaded", "visible", "page", "screen", "done", "open", "tab", "button", "selected", "checked",
+    "active", "state", "bar", "list", "result",
 })
 
 
@@ -327,6 +329,26 @@ def _is_redundant_back_subgoal(action: AgentAction, screen: Any, subgoal: str) -
     return False
 
 
+def _is_redundant_action_subgoal(action: AgentAction, screen: Any, subgoal: str) -> bool:
+    """Guard against LLM echoing the exact action/element it ALREADY executes on this step."""
+    if _is_redundant_back_subgoal(action, screen, subgoal):
+        return True
+    if not subgoal or action.action != ActionType.TAP or action.target_index is None:
+        return False
+    el = screen.find_by_index(action.target_index)
+    if el is None:
+        return False
+    el_txt = (el.text or el.description or "").strip().lower()
+    if len(el_txt) < 3:
+        return False
+    sg_low = subgoal.strip().lower()
+    if any(sep in sg_low for sep in ("然后", "随后", "之后", "并且", "并切", "再", "then")):
+        return False
+    if not any(v in sg_low for v in ("点击", "点选", "选择", "打开", "tap", "click", "select")):
+        return False
+    return el_txt in sg_low or (len(el_txt) >= 6 and el_txt[:8] in sg_low)
+
+
 def _compute_avg_latencies(steps: list[StepTrace]) -> tuple[float, float | None]:
     decide_vals = [s.decide_ms for s in steps if s.decide_ms > 0]
     avg_d = sum(decide_vals) / len(decide_vals) if decide_vals else 0.0
@@ -344,25 +366,52 @@ def _screen_matches_completion_cues(
 ) -> bool:
     """Return True when visible non-search-bar elements contain explicit completion evidence."""
     body_parts: list[str] = []
+    selected_parts: list[str] = []
     for el in screen.elements:
         if el.editable or is_top_search_candidate(el, screen):
             continue
         txt = f"{el.text} {el.description}".strip()
         if txt:
-            body_parts.append(txt.lower())
+            low = txt.lower()
+            body_parts.append(low)
+            if el.checked:
+                selected_parts.append(low)
     if not body_parts:
         return False
     blob = " ".join(body_parts)
+    selected_blob = " ".join(selected_parts)
     if done_when:
-        cue_terms = sorted(
-            (
-                t for t in extract_goal_terms(done_when)
-                if len(t) >= 2 and t.lower() not in _GENERIC_DONE_CUE_TERMS
-            ),
-            key=lambda t: (-len(t), t),
-        )
-        if cue_terms:
-            return all(t.lower() in blob for t in cue_terms[:4])
+        # Support "A/B" slash alternatives as OR-groups while stripping UI meta words
+        or_groups: list[list[str]] = []
+        for chunk in re.split(r"[\s,，;；、。\"“”'‘’「」『』()（）\[\]]+", done_when):
+            if not chunk:
+                continue
+            if "/" in chunk or "|" in chunk:
+                alts = [
+                    t.lower()
+                    for part in re.split(r"[/|]+", chunk)
+                    for t in extract_goal_terms(part)
+                    if len(t) >= 2 and t.lower() not in _GENERIC_DONE_CUE_TERMS
+                ]
+                if alts:
+                    or_groups.append(alts)
+            else:
+                for t in extract_goal_terms(chunk):
+                    if len(t) >= 2 and t.lower() not in _GENERIC_DONE_CUE_TERMS:
+                        or_groups.append([t.lower()])
+        asks_selected = any(k in done_when.lower() for k in ("选中", "勾选", "高亮", "selected", "checked", "active"))
+        if asks_selected and selected_blob and or_groups:
+            if any(any(t in selected_blob for t in grp) for grp in or_groups):
+                return True
+        if or_groups:
+            dedup_groups: list[list[str]] = []
+            seen_g: set[tuple[str, ...]] = set()
+            for grp in sorted(or_groups, key=lambda g: -max(len(x) for x in g)):
+                key = tuple(grp)
+                if key not in seen_g:
+                    seen_g.add(key)
+                    dedup_groups.append(grp)
+            return all(any(t in blob for t in grp) for grp in dedup_groups[:4])
     subj = (goal_subject or "").strip().lower()
     if subj and len(subj) >= 2 and subj in blob:
         if any(k in goal.lower() for k in ("价格", "最低", "多少", "price", "cost")):

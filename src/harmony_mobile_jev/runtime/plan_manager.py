@@ -11,6 +11,7 @@ from ..core.intent import resolve_target_app_bundle
 from ..core.models import ActionType, AgentAction, NormalizedScreen, StepTrace
 from .loop_state import (
     LoopState,
+    _is_redundant_action_subgoal,
     _is_redundant_back_subgoal,
     _record_plan_event,
     _requires_system_two_capability,
@@ -225,7 +226,7 @@ def apply_llm_post_step(
         ),
     )
     if not state.manager_owned and not state.plan.planned_by_llm:
-        if llm_dec.subgoal and not _is_redundant_back_subgoal(action, screen, llm_dec.subgoal):
+        if llm_dec.subgoal and not _is_redundant_action_subgoal(action, screen, llm_dec.subgoal):
             state.active_subgoal = llm_dec.subgoal
             state.nav_done_when = getattr(llm_dec, "done_when", "")
             state.nav_subgoal_ttl = exec_budget
@@ -238,7 +239,7 @@ def apply_llm_post_step(
                 done_when=state.nav_done_when,
                 budget=exec_budget,
             )
-        elif action.action == ActionType.OPEN_APP or _is_redundant_back_subgoal(action, screen, llm_dec.subgoal):
+        elif action.action == ActionType.OPEN_APP or _is_redundant_action_subgoal(action, screen, llm_dec.subgoal):
             state.clear_dynamic_subgoal()
     if action.action == ActionType.DONE:
         eff_handoff = "jev"
@@ -254,7 +255,7 @@ def apply_llm_post_step(
         else:
             active_after = state.plan.current_step() if state.plan.planned_by_llm else None
             has_explicit_sg = bool(
-                llm_dec.subgoal and not _is_redundant_back_subgoal(action, screen, llm_dec.subgoal)
+                llm_dec.subgoal and not _is_redundant_action_subgoal(action, screen, llm_dec.subgoal)
             )
             d_subgoal = llm_dec.subgoal.strip() if has_explicit_sg else ""
             if (
@@ -334,7 +335,7 @@ def apply_llm_post_step(
         ActionType.SWIPE_RIGHT,
     }
     has_explicit_subgoal = bool(
-        llm_dec.subgoal and not _is_redundant_back_subgoal(action, screen, llm_dec.subgoal)
+        llm_dec.subgoal and not _is_redundant_action_subgoal(action, screen, llm_dec.subgoal)
     )
     can_delegate_to_jev = (
         state.plan.planned_by_llm
@@ -378,7 +379,7 @@ def apply_llm_post_step(
     active_after_update = state.plan.current_step() if state.plan.planned_by_llm else None
     subgoal_candidate = (
         llm_dec.subgoal
-        if (llm_dec.subgoal and not _is_redundant_back_subgoal(action, screen, llm_dec.subgoal))
+        if (llm_dec.subgoal and not _is_redundant_action_subgoal(action, screen, llm_dec.subgoal))
         else (
             active_after_update.intent
             if (

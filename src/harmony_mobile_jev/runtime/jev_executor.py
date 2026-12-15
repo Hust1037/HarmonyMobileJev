@@ -1100,6 +1100,35 @@ def run_jev_step(
         or state.multi_phase_legacy
         or state.dynamic_manager
     )
+    at_tail_boundary = bool(
+        not has_later_plan_steps
+        or (
+            state.plan.planned_by_llm
+            and cur_plan_step is not None
+            and all(
+                s.kind == StepKind.EXTRACT
+                for s in state.plan.steps
+                if s.id > cur_plan_step.id and s.status == "pending"
+            )
+        )
+    )
+    if (
+        not escalate_reasons
+        and done_cue_matched
+        and chosen_act != ActionType.DONE
+        and at_tail_boundary
+        and not in_loop_step
+        and not pre_write_nav
+        and agent.brain in {"hybrid", "ocr_hybrid"}
+        and agent.llm is not None
+        and state.final_verify_count < 2
+        and not (state.steps and state.steps[-1].action.source == "llm")
+    ):
+        state.final_verify_count += 1
+        escalate_reasons.append("done_cue_final_check")
+        if agent.allow_ondemand_screenshots:
+            request_vision = True
+
     if (
         not escalate_reasons
         and chosen_act == ActionType.DONE
