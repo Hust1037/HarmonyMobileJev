@@ -390,7 +390,7 @@ def _screen_matches_completion_cues(
         if txt:
             low = txt.lower()
             body_parts.append(low)
-            if el.checked:
+            if el.checked or el.selected:
                 selected_parts.append(low)
     if not body_parts:
         return False

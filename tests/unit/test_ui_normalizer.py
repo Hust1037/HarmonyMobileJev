@@ -434,6 +434,89 @@ class TestUiNormalizer(unittest.TestCase):
         self.assertNotEqual(scr_a.fingerprint, scr_b.fingerprint)
         self.assertNotEqual(scr_b.fingerprint, scr_c.fingerprint)
 
+    def test_dense_head_mid_tail_card_subtext_selected_and_webview_shell(self) -> None:
+        # 1. >100 elements: head+mid+tail preserves footer confirm button and footer static price text
+        dense_children = [
+            {
+                "attributes": {
+                    "type": "Button",
+                    "text": f"grid_{i}",
+                    "clickable": True,
+                    "bounds": f"[{(i % 5) * 240 + 20},{(i // 5) * 90 + 200}][{(i % 5) * 240 + 220},{(i // 5) * 90 + 270}]",
+                },
+                "children": [],
+            }
+            for i in range(95)
+        ] + [
+            {
+                "attributes": {
+                    "type": "Text",
+                    "text": "合计 ¥389 共1晚",
+                    "clickable": False,
+                    "bounds": "[40,2480][500,2560]",
+                },
+                "children": [],
+            },
+            {
+                "attributes": {
+                    "type": "Button",
+                    "text": "确定提交",
+                    "clickable": True,
+                    "bounds": "[700,2480][1180,2600]",
+                },
+                "children": [],
+            },
+        ]
+        scr_dense = normalize_harmony_layout(
+            {"attributes": {"type": "RootNode", "bounds": "[0,0][1260,2844]"}, "children": dense_children},
+            max_elements=40,
+        )
+        texts_dense = [e.text for e in scr_dense.elements]
+        self.assertLessEqual(len(scr_dense.elements), 40)
+        self.assertIn("确定提交", texts_dense)
+        self.assertIn("合计 ¥389 共1晚", texts_dense)
+
+        # 2. Clickable parent card with own title keeps distinct descendant rating/price + selected flag
+        card_tree = {
+            "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2844]"},
+            "children": [
+                {
+                    "attributes": {
+                        "type": "ListItem",
+                        "text": "全季酒店",
+                        "clickable": True,
+                        "selected": True,
+                        "bounds": "[40,300][1200,560]",
+                    },
+                    "children": [
+                        {"attributes": {"type": "Text", "text": "4.8分", "bounds": "[80,400][200,450]"}, "children": []},
+                        {"attributes": {"type": "Text", "text": "¥298起", "bounds": "[900,450][1150,520]"}, "children": []},
+                    ],
+                }
+            ],
+        }
+        scr_card = normalize_harmony_layout(card_tree)
+        self.assertEqual(len(scr_card.elements), 1)
+        card = scr_card.elements[0]
+        self.assertIn("全季酒店", card.text)
+        self.assertIn("4.8分", card.text)
+        self.assertIn("¥298起", card.text)
+        self.assertTrue(card.selected)
+        self.assertIn("selected", card.to_compact_str())
+        self.assertIn("[sel]", card.to_jev_label())
+
+        # 3. Large WebView with only 2 outer shell buttons preserves visual fallback
+        web_shell = {
+            "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2844]"},
+            "children": [
+                {"attributes": {"type": "Button", "text": "返回", "clickable": True, "bounds": "[40,140][160,220]"}, "children": []},
+                {"attributes": {"type": "Button", "text": "分享", "clickable": True, "bounds": "[1080,140][1200,220]"}, "children": []},
+                {"attributes": {"type": "Web", "bounds": "[0,260][1260,2600]"}, "children": []},
+            ],
+        }
+        scr_web = normalize_harmony_layout(web_shell)
+        self.assertTrue(scr_web.needs_visual_fallback)
+
 
 if __name__ == "__main__":
     unittest.main()

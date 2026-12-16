@@ -46,7 +46,7 @@ def _compute_screen_fingerprint(
 ) -> str:
     """Hash all normalized elements (including lower-screen grids and checked states) into a stable screen fingerprint."""
     fp_parts = [fg_bundle, fg_ability, str(len(elements))] + [
-        f"{e.node_type}:{e.text}:{e.description[:24]}:{e.element_id}:{int(e.clickable)}:{int(e.checked)}:{int(e.enabled)}:{e.bounds.top // 48}"
+        f"{e.node_type}:{e.text}:{e.description[:24]}:{e.element_id}:{int(e.clickable)}:{int(e.checked or e.selected)}:{int(e.enabled)}:{e.bounds.top // 48}"
         for e in elements
     ]
     return hashlib.sha256("|".join(fp_parts).encode("utf-8")).hexdigest()[:16]
@@ -113,6 +113,7 @@ def normalize_portal_state(
                 editable=bool(raw_el.get("editable", False)),
                 enabled=bool(raw_el.get("enabled", True)),
                 checked=bool(raw_el.get("checked", False)),
+                selected=bool(raw_el.get("selected", False)),
                 bundle_name=str(raw_el.get("bundle") or raw_el.get("bundle_name") or fg_bundle),
                 window_id=str(raw_el.get("window_id") or ""),
                 raw_text_sanitized=(san1 or san2),
@@ -251,6 +252,7 @@ def normalize_harmony_layout(
         scrollable = _as_bool(attrs.get("scrollable"), default=False)
         enabled = _as_bool(attrs.get("enabled"), default=True)
         checked = _as_bool(attrs.get("checked"), default=False)
+        selected = _as_bool(attrs.get("selected"), default=False)
         editable = _as_bool(attrs.get("editable"), default=False) or (node_type in EDITABLE_TYPES)
         if node_type in CLICKABLE_HINT_TYPES and enabled:
             clickable = True
@@ -267,15 +269,27 @@ def normalize_harmony_layout(
         is_interactive = enabled and (clickable or long_clickable or editable or scrollable)
         hoisted_from_children = False
         effective_text = own_text or hint
+        has_children = bool(node.get("children"))
 
-        if is_interactive and bounds is not None and not effective_text and not desc:
-            child_texts = _collect_descendant_text(node, limit=7)
-            if child_texts:
-                effective_text = " | ".join(child_texts)
-                hoisted_from_children = True
+        if is_interactive and bounds is not None and has_children:
+            if not effective_text and not desc:
+                child_texts = _collect_descendant_text(node, limit=12)
+                if child_texts:
+                    effective_text = " | ".join(child_texts)
+                    hoisted_from_children = True
+            elif not editable and _count_interactive_descendants(node, max_count=2) < 2:
+                # Parent clickable card already carries a title; keep distinct descendant price/rating/subtitle snippets
+                base_blob = f"{effective_text} {desc}".lower()
+                extra_texts = [
+                    t
+                    for t in _collect_descendant_text(node, limit=12)
+                    if t.lower() not in base_blob
+                ]
+                if extra_texts:
+                    merged = ([effective_text] if effective_text else []) + extra_texts
+                    effective_text = " | ".join(merged[:12])
 
         should_emit = False
-        has_children = bool(node.get("children"))
         node_bundle = str(attrs.get("bundleName") or foreground_bundle)
         # Filter HarmonyOS status bar & top-left "return to previous app" / Live Window pills
         # (center y <= 3.6% height, bottom <= 4.8% height — well above app nav bars at y >= 130px)
@@ -353,8 +367,15 @@ def normalize_harmony_layout(
                 if existing_idx is None:
                     seen_clickable_bounds[bkey] = len(candidates)
                     should_emit = True
-                elif editable and not candidates[existing_idx]["editable"]:
-                    # Inner editable node (e.g. TextInput/Search) overrides non-editable outer wrapper
+                elif (
+                    (editable and not candidates[existing_idx]["editable"])
+                    or (
+                        not candidates[existing_idx]["raw_text"]
+                        and not candidates[existing_idx]["raw_desc"]
+                        and (effective_text or desc)
+                    )
+                ):
+                    # Inner editable or semantic node overrides empty outer wrapper at same bounds
                     replace_idx = existing_idx
             elif (
                 include_non_interactive_text
@@ -375,9 +396,10 @@ def normalize_harmony_layout(
                 "bounds": bounds,
                 "clickable": clickable or long_clickable or prev["clickable"],
                 "scrollable": scrollable or prev["scrollable"],
-                "editable": True,
+                "editable": editable or prev["editable"],
                 "enabled": enabled,
-                "checked": checked,
+                "checked": checked or prev["checked"],
+                "selected": selected or prev.get("selected", False),
                 "bundle_name": node_bundle or prev["bundle_name"],
                 "window_id": host_window_id or prev.get("window_id", ""),
             }
@@ -394,6 +416,7 @@ def normalize_harmony_layout(
                     "editable": editable,
                     "enabled": enabled,
                     "checked": checked,
+                    "selected": selected,
                     "bundle_name": node_bundle,
                     "window_id": host_window_id,
                 }
@@ -502,19 +525,47 @@ def normalize_harmony_layout(
     # Sort deterministically top-to-bottom, left-to-right (reading order)
     candidates.sort(key=lambda c: (c["bounds"].top // 24, c["bounds"].left))
 
-    # Mobilerun-style interactive-first cap: keep actionable controls before static labels
+    # Head + mid + tail sampling keeps top entries, bottom nav/confirm buttons, and footer summaries
     if len(candidates) > max_elements:
+        def _head_mid_tail_idx(pool: list[int], cap: int) -> list[int]:
+            if len(pool) <= cap:
+                return list(pool)
+            if cap <= 2:
+                return list(pool[:cap])
+            tail_n = min(max(2, cap // 4), len(pool) // 3)
+            head_n = min(max(2, cap // 3), len(pool) - tail_n)
+            mid_n = max(0, cap - head_n - tail_n)
+            out = list(pool[:head_n])
+            if mid_n > 0:
+                mid_pool = pool[head_n : len(pool) - tail_n]
+                if len(mid_pool) <= mid_n:
+                    out.extend(mid_pool)
+                else:
+                    step = len(mid_pool) / float(mid_n)
+                    out.extend(mid_pool[int(i * step)] for i in range(mid_n))
+            if tail_n > 0:
+                out.extend(pool[-tail_n:])
+            return out
+
         interactive_pos = [
             i for i, c in enumerate(candidates) if c["clickable"] or c["editable"]
         ]
-        if len(interactive_pos) >= max_elements:
-            chosen_pos = set(interactive_pos[:max_elements])
-        else:
-            chosen_pos = set(interactive_pos)
-            for i in range(len(candidates)):
-                if len(chosen_pos) >= max_elements:
-                    break
-                chosen_pos.add(i)
+        static_pos = [
+            i
+            for i, c in enumerate(candidates)
+            if not (c["clickable"] or c["editable"]) and (c["raw_text"] or c["raw_desc"])
+        ]
+        static_reserve = min(len(static_pos), max(4, max_elements // 6)) if static_pos else 0
+        interactive_cap = max(1, max_elements - static_reserve)
+        chosen_pos = set(_head_mid_tail_idx(interactive_pos, interactive_cap))
+        for i in _head_mid_tail_idx(static_pos, max_elements - len(chosen_pos)):
+            if len(chosen_pos) >= max_elements:
+                break
+            chosen_pos.add(i)
+        for i in range(len(candidates)):
+            if len(chosen_pos) >= max_elements:
+                break
+            chosen_pos.add(i)
         candidates = [candidates[i] for i in sorted(chosen_pos)]
 
     elements: list[UIElement] = []
@@ -536,6 +587,7 @@ def normalize_harmony_layout(
                 editable=cand["editable"],
                 enabled=cand["enabled"],
                 checked=cand["checked"],
+                selected=cand.get("selected", False),
                 bundle_name=cand["bundle_name"],
                 window_id=cand.get("window_id", ""),
                 raw_text_sanitized=(san1 or san2),
@@ -562,7 +614,7 @@ def normalize_harmony_layout(
     interactive_count = sum(1 for e in elements if e.clickable or e.editable)
     if raw_nodes_count > 0 and interactive_count == 0 and not visual_fallback_reasons:
         visual_fallback_reasons.append("No interactive ArkUI elements found in dumpLayout")
-    elif interactive_count >= 2 and visual_fallback_reasons:
+    elif interactive_count >= 4 and visual_fallback_reasons:
         # App already exposes usable Semantics / child controls despite XComponent/Web container
         visual_fallback_reasons = []
 

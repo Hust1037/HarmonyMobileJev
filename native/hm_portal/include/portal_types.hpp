@@ -38,6 +38,7 @@ struct PrunedElement {
     bool editable = false;
     bool scrollable = false;
     bool checked = false;
+    bool selected = false;
     bool enabled = true;
     std::string bundle;
     std::string window_id;
@@ -111,6 +112,7 @@ struct PortalState {
             eo["editable"] = JsonValue(el.editable);
             eo["scrollable"] = JsonValue(el.scrollable);
             eo["checked"] = JsonValue(el.checked);
+            eo["selected"] = JsonValue(el.selected);
             eo["enabled"] = JsonValue(el.enabled);
             eo["bundle"] = JsonValue(el.bundle);
             eo["window_id"] = JsonValue(el.window_id);

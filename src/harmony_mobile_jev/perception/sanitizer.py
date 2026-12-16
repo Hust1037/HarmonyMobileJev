@@ -193,7 +193,7 @@ def _has_interactive_descendant(node: dict[str, Any]) -> bool:
     return _count_interactive_descendants(node, max_count=1) >= 1
 
 
-def _collect_descendant_text(node: dict[str, Any], limit: int = 7) -> list[str]:
+def _collect_descendant_text(node: dict[str, Any], limit: int = 12) -> list[str]:
     """Collect visible semantic text snippets from descendant ArkUI Text nodes."""
     texts: list[str] = []
 

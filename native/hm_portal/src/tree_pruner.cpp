@@ -106,7 +106,7 @@ void infer_screen_size(const JsonValue& tree, int& w, int& h) {
     }
 }
 
-void collect_descendant_text(const JsonValue& node, std::vector<std::string>& out, size_t limit = 7) {
+void collect_descendant_text(const JsonValue& node, std::vector<std::string>& out, size_t limit = 12) {
     if (out.size() >= limit || !node.is_object()) return;
     const JsonValue* attrs = node.get("attributes");
     if (attrs) {
@@ -333,6 +333,7 @@ PortalState prune_arkui_tree(
         bool scrollable = attrs->get_bool("scrollable", false);
         bool enabled = attrs->get_bool("enabled", true);
         bool checked = attrs->get_bool("checked", false);
+        bool selected = attrs->get_bool("selected", false);
         bool editable = attrs->get_bool("editable", false) || is_editable_type(node_type);
         if (is_clickable_hint_type(node_type) && enabled) clickable = true;
 
@@ -344,23 +345,37 @@ PortalState prune_arkui_tree(
         std::string el_id = trim(attrs->get_string("id"));
         if (el_id.empty()) el_id = trim(attrs->get_string("key"));
 
+        const JsonArray* children = node.get("children") ? node.get("children")->as_array() : nullptr;
+        bool has_children = children && !children->empty();
+
         bool is_interactive = enabled && (clickable || long_clickable || editable || scrollable);
         bool hoisted = false;
         std::string eff_text = !own_text.empty() ? own_text : hint;
-        if (is_interactive && has_bounds && eff_text.empty() && desc.empty()) {
-            std::vector<std::string> child_texts;
-            collect_descendant_text(node, child_texts, 7);
-            if (!child_texts.empty()) {
-                for (size_t i = 0; i < child_texts.size(); ++i) {
-                    if (i > 0) eff_text += " | ";
-                    eff_text += child_texts[i];
+        if (is_interactive && has_bounds && has_children) {
+            if (eff_text.empty() && desc.empty()) {
+                std::vector<std::string> child_texts;
+                collect_descendant_text(node, child_texts, 12);
+                if (!child_texts.empty()) {
+                    for (size_t i = 0; i < child_texts.size(); ++i) {
+                        if (i > 0) eff_text += " | ";
+                        eff_text += child_texts[i];
+                    }
+                    hoisted = true;
                 }
-                hoisted = true;
+            } else if (!editable && count_interactive_descendants(node, 2) < 2) {
+                std::vector<std::string> extra_texts;
+                collect_descendant_text(node, extra_texts, 12);
+                std::string base_low = to_lower_ascii(eff_text + " " + desc);
+                size_t seg_count = eff_text.empty() ? 0 : 1;
+                for (const auto& t : extra_texts) {
+                    if (seg_count >= 12) break;
+                    if (base_low.find(to_lower_ascii(t)) != std::string::npos) continue;
+                    if (!eff_text.empty()) eff_text += " | ";
+                    eff_text += t;
+                    ++seg_count;
+                }
             }
         }
-
-        const JsonArray* children = node.get("children") ? node.get("children")->as_array() : nullptr;
-        bool has_children = children && !children->empty();
         std::string node_bundle = !raw_bundle.empty() ? raw_bundle : hint_fg_bundle;
 
         bool in_status_bar = false;
@@ -387,7 +402,9 @@ PortalState prune_arkui_tree(
                 if (it == seen_bounds.end()) {
                     seen_bounds[bk] = candidates.size();
                     should_emit = true;
-                } else if (editable && !candidates[it->second].editable) {
+                } else if ((editable && !candidates[it->second].editable) ||
+                           (candidates[it->second].text.empty() && candidates[it->second].desc.empty() &&
+                            (!eff_text.empty() || !desc.empty()))) {
                     replace_idx = static_cast<int64_t>(it->second);
                 }
             } else if (!inside_clickable_parent && !is_fullscreen && (!eff_text.empty() || !desc.empty()) &&
@@ -405,9 +422,10 @@ PortalState prune_arkui_tree(
             prev.bounds = b;
             prev.clickable = clickable || long_clickable || prev.clickable;
             prev.scrollable = scrollable || prev.scrollable;
-            prev.editable = true;
+            prev.editable = editable || prev.editable;
             prev.enabled = enabled;
-            prev.checked = checked;
+            prev.checked = checked || prev.checked;
+            prev.selected = selected || prev.selected;
             if (!node_bundle.empty()) prev.bundle = node_bundle;
             if (!wid.empty()) prev.window_id = wid;
         } else if (should_emit && has_bounds) {
@@ -421,6 +439,7 @@ PortalState prune_arkui_tree(
             pe.editable = editable;
             pe.scrollable = scrollable;
             pe.checked = checked;
+            pe.selected = selected;
             pe.enabled = enabled;
             pe.bundle = node_bundle;
             pe.window_id = wid;
@@ -518,19 +537,69 @@ PortalState prune_arkui_tree(
         return a.bounds.left < b.bounds.left;
     });
 
-    // Interactive-first cap up to max_elements
+    // Head + mid + tail sampling up to max_elements while reserving static footer summaries
     if (max_elements > 0 && static_cast<int>(candidates.size()) > max_elements) {
+        auto pick_head_mid_tail = [](const std::vector<size_t>& pool, size_t cap,
+                                     std::vector<size_t>& chosen, std::vector<bool>& picked) {
+            if (cap == 0 || pool.empty()) return;
+            auto add_idx = [&](size_t idx) {
+                if (!picked[idx]) {
+                    picked[idx] = true;
+                    chosen.push_back(idx);
+                }
+            };
+            if (pool.size() <= cap) {
+                for (size_t idx : pool) add_idx(idx);
+                return;
+            }
+            if (cap <= 2) {
+                for (size_t i = 0; i < cap; ++i) add_idx(pool[i]);
+                return;
+            }
+            size_t tail_n = std::min(std::max<size_t>(2, cap / 4), pool.size() / 3);
+            size_t head_n = std::min(std::max<size_t>(2, cap / 3), pool.size() - tail_n);
+            size_t mid_n = (cap > head_n + tail_n) ? (cap - head_n - tail_n) : 0;
+            for (size_t i = 0; i < head_n; ++i) add_idx(pool[i]);
+            if (mid_n > 0) {
+                size_t mid_len = pool.size() - tail_n - head_n;
+                if (mid_len <= mid_n) {
+                    for (size_t i = head_n; i < pool.size() - tail_n; ++i) add_idx(pool[i]);
+                } else {
+                    double step = static_cast<double>(mid_len) / static_cast<double>(mid_n);
+                    for (size_t j = 0; j < mid_n; ++j) {
+                        add_idx(pool[head_n + static_cast<size_t>(static_cast<double>(j) * step)]);
+                    }
+                }
+            }
+            for (size_t i = pool.size() - tail_n; i < pool.size(); ++i) add_idx(pool[i]);
+        };
+
+        std::vector<size_t> interactive_pos;
+        std::vector<size_t> static_pos;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (candidates[i].clickable || candidates[i].editable) {
+                interactive_pos.push_back(i);
+            } else if (!candidates[i].text.empty() || !candidates[i].desc.empty()) {
+                static_pos.push_back(i);
+            }
+        }
+        size_t static_reserve = static_pos.empty()
+                                    ? 0
+                                    : std::min(static_pos.size(), static_cast<size_t>(std::max(4, max_elements / 6)));
+        size_t interactive_cap = static_cast<size_t>(std::max(1, max_elements - static_cast<int>(static_reserve)));
+
         std::vector<size_t> chosen;
         chosen.reserve(static_cast<size_t>(max_elements));
         std::vector<bool> picked(candidates.size(), false);
+        pick_head_mid_tail(interactive_pos, interactive_cap, chosen, picked);
+        if (static_cast<int>(chosen.size()) < max_elements) {
+            pick_head_mid_tail(static_pos, static_cast<size_t>(max_elements) - chosen.size(), chosen, picked);
+        }
         for (size_t i = 0; i < candidates.size() && static_cast<int>(chosen.size()) < max_elements; ++i) {
-            if (candidates[i].clickable || candidates[i].editable) {
+            if (!picked[i]) {
                 chosen.push_back(i);
                 picked[i] = true;
             }
-        }
-        for (size_t i = 0; i < candidates.size() && static_cast<int>(chosen.size()) < max_elements; ++i) {
-            if (!picked[i]) chosen.push_back(i);
         }
         std::sort(chosen.begin(), chosen.end());
         std::vector<PrunedElement> capped;
@@ -543,7 +612,7 @@ PortalState prune_arkui_tree(
     for (const auto& el : candidates) {
         if (el.clickable || el.editable) ++interactive_cnt;
     }
-    if (interactive_cnt >= 2 && !state.visual_reasons.empty()) {
+    if (interactive_cnt >= 4 && !state.visual_reasons.empty()) {
         state.visual_reasons.clear();
     } else if (state.raw_nodes > 0 && interactive_cnt == 0 && state.visual_reasons.empty()) {
         state.visual_reasons.push_back("No interactive ArkUI elements found");

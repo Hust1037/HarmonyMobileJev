@@ -109,6 +109,7 @@ class UIElement:
     editable: bool
     enabled: bool = True
     checked: bool = False
+    selected: bool = False
     bundle_name: str = ""
     window_id: str = ""
     raw_text_sanitized: bool = False
@@ -132,6 +133,8 @@ class UIElement:
             flags.append("scroll")
         if self.checked:
             flags.append("checked")
+        if self.selected:
+            flags.append("selected")
         flag_str = ",".join(flags) if flags else "view"
         raw_label = self.text or self.description or self.element_id or "(unnamed)"
         if deduplicate_pipe:
@@ -202,6 +205,8 @@ class UIElement:
                 suffix = " [search]"
         if self.checked and "已选" not in label and "checked" not in label.lower():
             suffix += " [chk]"
+        elif self.selected and "已选" not in label and "selected" not in label.lower():
+            suffix += " [sel]"
         return f"{prefix}{label}{suffix}"
 
     def to_dict(self) -> dict[str, Any]:
@@ -219,6 +224,7 @@ class UIElement:
             "editable": self.editable,
             "enabled": self.enabled,
             "checked": self.checked,
+            "selected": self.selected,
             "raw_text_sanitized": self.raw_text_sanitized,
         }
 

@@ -149,12 +149,73 @@ void test_pruner_and_http_routes() {
     assert(JsonParser::parse(body).get_bool("ok") == true);
 }
 
+void test_pruner_omission_fixes() {
+    // 1. Dense screen preserves footer confirm button and footer static text; preserves card subtext + selected;
+    //    preserves Web blind spot when only 2 outer buttons exist.
+    std::string children = "[";
+    for (int i = 0; i < 60; ++i) {
+        int col = i % 5;
+        int row = i / 5;
+        int l = col * 240 + 20;
+        int t = row * 90 + 200;
+        children += "{\"attributes\":{\"type\":\"Button\",\"text\":\"grid_" + std::to_string(i) +
+                    "\",\"clickable\":true,\"bounds\":\"[" + std::to_string(l) + "," + std::to_string(t) + "][" +
+                    std::to_string(l + 200) + "," + std::to_string(t + 70) + "]\"},\"children\":[]},";
+    }
+    children += R"json({"attributes":{"type":"Text","text":"合计 ¥389 共1晚","clickable":false,"bounds":"[40,2480][500,2560]"},"children":[]},)json";
+    children += R"json({"attributes":{"type":"Button","text":"确定提交","clickable":true,"bounds":"[700,2480][1180,2600]"},"children":[]}])json";
+
+    JsonValue dense_tree = JsonParser::parse(
+        std::string(R"json({"attributes":{"type":"RootNode","bounds":"[0,0][1260,2844]"},"children":)json") + children + "}"
+    );
+    PortalState dense_st = prune_arkui_tree(dense_tree, "com.demo.app", "MainAbility", 30);
+    assert(dense_st.elements.size() <= 30);
+    bool has_confirm = false;
+    bool has_footer_price = false;
+    for (const auto& e : dense_st.elements) {
+        if (e.text == "确定提交") has_confirm = true;
+        if (e.text == "合计 ¥389 共1晚") has_footer_price = true;
+    }
+    assert(has_confirm && has_footer_price);
+
+    JsonValue card_tree = JsonParser::parse(R"json({
+        "attributes": {"type":"RootNode","bounds":"[0,0][1260,2844]"},
+        "children": [
+            {
+                "attributes": {"type":"ListItem","text":"全季酒店","clickable":true,"selected":true,"bounds":"[40,300][1200,560]"},
+                "children": [
+                    {"attributes":{"type":"Text","text":"4.8分","bounds":"[80,400][200,450]"},"children":[]},
+                    {"attributes":{"type":"Text","text":"¥298起","bounds":"[900,450][1150,520]"},"children":[]}
+                ]
+            }
+        ]
+    })json");
+    PortalState card_st = prune_arkui_tree(card_tree, "com.demo.app", "MainAbility", 80);
+    assert(card_st.elements.size() == 1);
+    assert(card_st.elements[0].selected == true);
+    assert(card_st.elements[0].text.find("全季酒店") != std::string::npos);
+    assert(card_st.elements[0].text.find("4.8分") != std::string::npos);
+    assert(card_st.elements[0].text.find("¥298起") != std::string::npos);
+
+    JsonValue web_tree = JsonParser::parse(R"json({
+        "attributes": {"type":"RootNode","bounds":"[0,0][1260,2844]"},
+        "children": [
+            {"attributes":{"type":"Button","text":"返回","clickable":true,"bounds":"[40,140][160,220]"},"children":[]},
+            {"attributes":{"type":"Button","text":"分享","clickable":true,"bounds":"[1080,140][1200,220]"},"children":[]},
+            {"attributes":{"type":"Web","bounds":"[0,260][1260,2600]"},"children":[]}
+        ]
+    })json");
+    PortalState web_st = prune_arkui_tree(web_tree, "com.demo.app", "MainAbility", 80);
+    assert(web_st.visual_blind_spot == true);
+}
+
 }  // namespace
 
 int main() {
     test_json_parser_and_framing();
     test_aa_dump_and_bm_meta();
     test_pruner_and_http_routes();
+    test_pruner_omission_fixes();
     std::cout << "hm_portal C++ smoke tests PASSED!\n";
     return 0;
 }
