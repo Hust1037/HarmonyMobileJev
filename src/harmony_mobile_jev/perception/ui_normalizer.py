@@ -14,20 +14,17 @@ Key responsibilities:
 from __future__ import annotations
 
 import hashlib
-import re
 from typing import Any
 
 from ..core.models import Bounds, NormalizedScreen, SanitizerAlert, UIElement
 from .sanitizer import (
-    BOUNDS_RE,
+    _NOISE_TEXT_VALUES,
     CLICKABLE_HINT_TYPES,
     EDITABLE_TYPES,
-    INJECTION_PATTERNS,
     LAYOUT_CONTAINER_TYPES,
     SYSTEM_OVERLAY_TEXTS,
     SYSTEM_OVERLAY_TYPES,
     VISUAL_FALLBACK_TYPES,
-    _NOISE_TEXT_VALUES,
     _as_bool,
     _collect_descendant_text,
     _count_interactive_descendants,
@@ -37,6 +34,173 @@ from .sanitizer import (
     parse_bounds,
     sanitize_ui_text,
 )
+
+DEFAULT_MAX_ELEMENTS = 120
+
+
+def _most_inside(outer: Bounds, inner: Bounds, *, ratio: float = 0.85) -> bool:
+    if inner.area <= 0:
+        return False
+    ix = max(0, min(outer.right, inner.right) - max(outer.left, inner.left))
+    iy = max(0, min(outer.bottom, inner.bottom) - max(outer.top, inner.top))
+    return ix * iy >= ratio * inner.area
+
+
+def _is_modal_container_type(node_type: str) -> bool:
+    if node_type == "MenuItem":
+        return False
+    low = (node_type or "").lower()
+    return node_type == "Menu" or any(k in low for k in ("dialog", "popup", "modal", "sheet", "alert"))
+
+
+def _max_visible_child_area_ratio(node: dict[str, Any], parent_b: Bounds) -> float:
+    if parent_b.area <= 0:
+        return 0.0
+    max_ch = 0
+    for ch in node.get("children") or []:
+        if not isinstance(ch, dict):
+            continue
+        cattrs = ch.get("attributes") or {}
+        if not _as_bool(cattrs.get("visible"), default=True):
+            continue
+        cb = parse_bounds(cattrs.get("bounds"))
+        if cb is not None and cb.area > max_ch:
+            max_ch = cb.area
+    return max_ch / float(parent_b.area)
+
+
+def _is_5pt_occluded_by(target: Bounds, occ: Bounds) -> bool:
+    if target.width <= 0 or target.height <= 0 or occ.width <= 0 or occ.height <= 0:
+        return False
+    dx = min(8, max(1, target.width // 8)) if target.width > 2 else 0
+    dy = min(8, max(1, target.height // 8)) if target.height > 2 else 0
+    cx, cy = target.center
+    pts = (
+        (target.left + dx, target.top + dy),
+        (target.right - dx, target.top + dy),
+        (target.left + dx, target.bottom - dy),
+        (target.right - dx, target.bottom - dy),
+    )
+
+    def _inside(px: int, py: int) -> bool:
+        return occ.left <= px <= occ.right and occ.top <= py <= occ.bottom
+
+    center_hit = _inside(cx, cy)
+    hits = (1 if center_hit else 0) + sum(1 for px, py in pts if _inside(px, py))
+    return hits == 5 or (center_hit and hits >= 3)
+
+
+def _head_mid_tail_sample(pool: list[int], cap: int) -> list[int]:
+    if cap <= 0 or not pool:
+        return []
+    if len(pool) <= cap:
+        return list(pool)
+    if cap <= 2:
+        return list(pool[:cap])
+    tail_n = min(max(2, cap // 4), len(pool) // 3)
+    head_n = min(max(2, cap // 3), len(pool) - tail_n)
+    mid_n = max(0, cap - head_n - tail_n)
+    out = list(pool[:head_n])
+    if mid_n > 0:
+        mid_pool = pool[head_n : len(pool) - tail_n]
+        if len(mid_pool) <= mid_n:
+            out.extend(mid_pool)
+        else:
+            step = len(mid_pool) / float(mid_n)
+            out.extend(mid_pool[min(len(mid_pool) - 1, int(i * step))] for i in range(mid_n))
+    if tail_n > 0:
+        out.extend(pool[-tail_n:])
+    return out
+
+
+def _sample_candidates(
+    candidates: list[dict[str, Any]],
+    max_elements: int,
+) -> list[dict[str, Any]]:
+    """Cap candidates without dropping semantically labeled actionable controls first."""
+    if max_elements <= 0 or len(candidates) <= max_elements:
+        return list(candidates)
+    semantic_interactive: list[int] = []
+    static_text: list[int] = []
+    other: list[int] = []
+    for i, cand in enumerate(candidates):
+        is_interactive = bool(cand.get("clickable") or cand.get("editable"))
+        has_label = bool(
+            str(cand.get("raw_text") or "").strip() or str(cand.get("raw_desc") or "").strip()
+        )
+        if is_interactive and (has_label or cand.get("editable")):
+            semantic_interactive.append(i)
+        elif is_interactive:
+            other.append(i)
+        elif has_label:
+            static_text.append(i)
+        else:
+            other.append(i)
+    picked: list[int] = []
+    static_reserve = min(len(static_text), max(4, max_elements // 6)) if static_text else 0
+    semantic_cap = max(0, max_elements - static_reserve)
+    picked.extend(
+        semantic_interactive
+        if len(semantic_interactive) <= semantic_cap
+        else _head_mid_tail_sample(semantic_interactive, semantic_cap)
+    )
+    remaining = max_elements - len(picked)
+    if remaining > 0 and static_text:
+        picked.extend(_head_mid_tail_sample(static_text, min(static_reserve, remaining)))
+    remaining = max_elements - len(picked)
+    if remaining > 0 and other:
+        picked.extend(_head_mid_tail_sample(other, remaining))
+    remaining = max_elements - len(picked)
+    if remaining > 0:
+        used = set(picked)
+        picked.extend([i for i in range(len(candidates)) if i not in used][:remaining])
+    return [candidates[i] for i in sorted(set(picked))]
+
+
+def _filter_portal_wrappers(
+    candidates: list[dict[str, Any]],
+    *,
+    screen_w: int,
+    screen_h: int,
+) -> list[dict[str, Any]]:
+    """Best-effort flat-list wrapper removal for pre-pruned portal payloads."""
+    screen_area = max(1, screen_w * screen_h)
+    clickable_pos = [
+        i
+        for i, cand in enumerate(candidates)
+        if (cand["clickable"] or cand["editable"]) and not cand["editable"]
+    ]
+    dropped: set[int] = set()
+    for i, cand in enumerate(candidates):
+        if not (cand["clickable"] or cand["editable"]) or cand["editable"]:
+            continue
+        bounds = cand["bounds"]
+        ratio = bounds.area / float(screen_area)
+        has_label = bool(
+            str(cand.get("raw_text") or "").strip() or str(cand.get("raw_desc") or "").strip()
+        )
+        if not has_label:
+            if ratio >= 0.08 or (
+                bounds.width >= int(screen_w * 0.85) and bounds.height >= int(screen_h * 0.02)
+            ):
+                dropped.add(i)
+                continue
+            contained = [
+                j
+                for j in clickable_pos
+                if j != i and _most_inside(bounds, candidates[j]["bounds"])
+            ]
+            if len(contained) >= 2:
+                dropped.add(i)
+        elif ratio >= 0.35:
+            contained = [
+                j
+                for j in clickable_pos
+                if j != i and _most_inside(bounds, candidates[j]["bounds"])
+            ]
+            if len(contained) >= 2:
+                dropped.add(i)
+    return [cand for idx, cand in enumerate(candidates) if idx not in dropped]
 
 
 def _compute_screen_fingerprint(
@@ -56,7 +220,7 @@ def normalize_portal_state(
     portal_payload: dict[str, Any],
     foreground_bundle: str = "",
     foreground_ability: str = "",
-    max_elements: int = 80,
+    max_elements: int = DEFAULT_MAX_ELEMENTS,
 ) -> NormalizedScreen:
     """Convert pre-pruned multi-window JSON from `hm_portal` into a NormalizedScreen."""
     scr_dims = portal_payload.get("screen") or [1260, 2844]
@@ -83,38 +247,58 @@ def normalize_portal_state(
     all_alerts: list[SanitizerAlert] = []
     elements: list[UIElement] = []
     raw_els = portal_payload.get("elements") or []
-    for raw_el in raw_els[:max_elements]:
+    raw_candidates: list[dict[str, Any]] = []
+    for raw_el in raw_els:
         if not isinstance(raw_el, dict):
             continue
         rb = raw_el.get("bounds")
         if isinstance(rb, (list, tuple)) and len(rb) == 4:
             bounds = Bounds(int(rb[0]), int(rb[1]), int(rb[2]), int(rb[3]))
         else:
-            parsed_b = parse_bounds(rb)
+            parsed_b = parse_bounds(str(rb) if rb is not None else None)
             if parsed_b is None:
                 continue
             bounds = parsed_b
-
+        raw_candidates.append(
+            {
+                "node_type": str(raw_el.get("type") or raw_el.get("node_type") or "Unknown"),
+                "raw_text": str(raw_el.get("text") or ""),
+                "raw_desc": str(raw_el.get("desc") or raw_el.get("description") or ""),
+                "element_id": str(raw_el.get("id") or raw_el.get("element_id") or ""),
+                "bounds": bounds,
+                "clickable": _as_bool(raw_el.get("clickable"), default=False),
+                "scrollable": _as_bool(raw_el.get("scrollable"), default=False),
+                "editable": _as_bool(raw_el.get("editable"), default=False),
+                "enabled": _as_bool(raw_el.get("enabled"), default=True),
+                "checked": _as_bool(raw_el.get("checked"), default=False),
+                "selected": _as_bool(raw_el.get("selected"), default=False),
+                "bundle_name": str(raw_el.get("bundle") or raw_el.get("bundle_name") or fg_bundle),
+                "window_id": str(raw_el.get("window_id") or ""),
+            }
+        )
+    filtered = _filter_portal_wrappers(raw_candidates, screen_w=screen_w, screen_h=screen_h)
+    sampled = _sample_candidates(filtered, max_elements)
+    for raw_el in sampled:
         idx = len(elements)
-        clean_text, san1, alerts1 = sanitize_ui_text(str(raw_el.get("text") or ""), element_index=idx)
-        clean_desc, san2, alerts2 = sanitize_ui_text(str(raw_el.get("desc") or raw_el.get("description") or ""), element_index=idx)
+        clean_text, san1, alerts1 = sanitize_ui_text(str(raw_el.get("raw_text") or ""), element_index=idx)
+        clean_desc, san2, alerts2 = sanitize_ui_text(str(raw_el.get("raw_desc") or ""), element_index=idx)
         all_alerts.extend(alerts1)
         all_alerts.extend(alerts2)
         elements.append(
             UIElement(
                 index=idx,
-                node_type=str(raw_el.get("type") or raw_el.get("node_type") or "Unknown"),
+                node_type=str(raw_el.get("node_type") or "Unknown"),
                 text=clean_text,
-                element_id=str(raw_el.get("id") or raw_el.get("element_id") or ""),
+                element_id=str(raw_el.get("element_id") or ""),
                 description=clean_desc,
-                bounds=bounds,
+                bounds=raw_el["bounds"],
                 clickable=bool(raw_el.get("clickable", False)),
                 scrollable=bool(raw_el.get("scrollable", False)),
                 editable=bool(raw_el.get("editable", False)),
                 enabled=bool(raw_el.get("enabled", True)),
                 checked=bool(raw_el.get("checked", False)),
                 selected=bool(raw_el.get("selected", False)),
-                bundle_name=str(raw_el.get("bundle") or raw_el.get("bundle_name") or fg_bundle),
+                bundle_name=str(raw_el.get("bundle_name") or fg_bundle),
                 window_id=str(raw_el.get("window_id") or ""),
                 raw_text_sanitized=(san1 or san2),
             )
@@ -147,7 +331,7 @@ def normalize_harmony_layout(
     foreground_bundle: str = "",
     foreground_ability: str = "",
     include_non_interactive_text: bool = True,
-    max_elements: int = 80,
+    max_elements: int = DEFAULT_MAX_ELEMENTS,
 ) -> NormalizedScreen:
     """Convert raw HarmonyOS `uitest dumpLayout` JSON (or `hm_portal` state) into NormalizedScreen."""
     if isinstance(layout_tree, dict) and layout_tree.get("portal") is True:
@@ -174,15 +358,20 @@ def normalize_harmony_layout(
     window_min_top: dict[str, int] = {}
     window_ime_hits: set[str] = set()
     window_overlay_bundles: set[str] = set()
+    window_perm_ids: set[str] = set()
+    same_window_occs: list[tuple[Bounds, int, str]] = []
+    dfs_seq = 0
 
     def _is_ime_bundle(b_name: str) -> bool:
         low_b = (b_name or "").lower()
         return any(tok in low_b for tok in ("inputmethod", "keyboard", ".ime"))
 
     def _walk(node: dict[str, Any], inside_clickable_parent: bool = False) -> None:
-        nonlocal raw_nodes_count, inferred_bundle, inferred_ability
+        nonlocal raw_nodes_count, inferred_bundle, inferred_ability, dfs_seq
         if not isinstance(node, dict):
             return
+        dfs_seq += 1
+        pre_seq = dfs_seq
         raw_nodes_count += 1
         attrs = node.get("attributes") or {}
 
@@ -197,6 +386,8 @@ def normalize_harmony_layout(
             window_ime_hits.add(host_window_id or raw_node_bundle)
         elif raw_node_bundle and any(tok in raw_node_bundle.lower() for tok in ("permissionmanager", "shell_assistant")):
             window_overlay_bundles.add(raw_node_bundle)
+            if host_window_id:
+                window_perm_ids.add(host_window_id)
 
         visible = _as_bool(attrs.get("visible"), default=True)
         if not visible:
@@ -214,6 +405,7 @@ def normalize_harmony_layout(
         if (
             raw_node_bundle
             and raw_node_bundle not in {"com.ohos.systemui", "com.huawei.shell_assistant"}
+            and "permissionmanager" not in raw_node_bundle.lower()
             and not _is_ime_bundle(raw_node_bundle)
         ):
             bundle_counts[raw_node_bundle] = bundle_counts.get(raw_node_bundle, 0) + 1
@@ -270,14 +462,71 @@ def normalize_harmony_layout(
         hoisted_from_children = False
         effective_text = own_text or hint
         has_children = bool(node.get("children"))
+        bounds_area_ratio = (bounds.area / screen_area) if bounds is not None else 0.0
+        interactive_desc_count = (
+            _count_interactive_descendants(node, max_count=2) if has_children else 0
+        )
+        own_semantic = bool(own_text or desc)
+        has_descendant_text = bool(
+            _collect_descendant_text(node, limit=1) if has_children and not own_semantic else []
+        )
 
-        if is_interactive and bounds is not None and has_children:
+        # Generic actionable-wrapper rule (app/node-type agnostic):
+        # a node that only wraps other actionable controls must not itself be a click
+        # candidate -- its center would land on an arbitrary descendant control.
+        # Keep true composite leaves (cards/buttons/day cells) that carry their own label.
+        max_child_ratio = (
+            _max_visible_child_area_ratio(node, bounds)
+            if (not editable and not own_semantic and not el_id and has_children and bounds is not None and interactive_desc_count >= 1)
+            else 0.0
+        )
+        is_wrapper_container = bool(
+            is_interactive
+            and not editable
+            and has_children
+            and interactive_desc_count >= 1
+            and (
+                (not own_semantic and (interactive_desc_count >= 2 or bounds_area_ratio >= 0.35 or max_child_ratio >= 0.85))
+                or (interactive_desc_count >= 2 and bounds_area_ratio >= 0.35)
+            )
+        )
+        # Large unlabeled clickable layers (full-width bars / decorative backdrops) with no
+        # text anywhere in their subtree have no stable semantic identity; their center lands
+        # on unrelated content. Cards that merely inherit text from static children are kept.
+        is_decorative_empty_layer = bool(
+            is_interactive
+            and not editable
+            and not own_semantic
+            and not has_descendant_text
+            and bounds is not None
+            and (
+                bounds_area_ratio >= 0.08
+                or (
+                    has_children
+                    and bounds.width >= int(screen_w * 0.85)
+                    and bounds.height >= int(screen_h * 0.02)
+                )
+            )
+        )
+        is_wrapper_container = is_wrapper_container or is_decorative_empty_layer
+        # An unlabeled generic interactive descendant nested inside an already emitted
+        # clickable target is a redundant duplicate hit area (e.g. inner wrappers of a
+        # calendar cell or list card). Explicit ArkUI control types are still kept.
+        is_redundant_nested_target = bool(
+            inside_clickable_parent
+            and not editable
+            and not own_semantic
+            and node_type not in CLICKABLE_HINT_TYPES
+            and node_type not in EDITABLE_TYPES
+        )
+
+        if is_interactive and not is_wrapper_container and bounds is not None and has_children:
             if not effective_text and not desc:
                 child_texts = _collect_descendant_text(node, limit=12)
                 if child_texts:
                     effective_text = " | ".join(child_texts)
                     hoisted_from_children = True
-            elif not editable and _count_interactive_descendants(node, max_count=2) < 2:
+            elif not editable and interactive_desc_count < 2:
                 # Parent clickable card already carries a title; keep distinct descendant price/rating/subtitle snippets
                 base_blob = f"{effective_text} {desc}".lower()
                 extra_texts = [
@@ -330,6 +579,8 @@ def normalize_harmony_layout(
             and not in_status_bar
             and not is_multi_tab_container
             and not is_multi_action_container
+            and not is_wrapper_container
+            and not is_redundant_nested_target
         ):
             # Skip root / full-viewport container wrappers (e.g. SCBDesktop_Flex_Desktop)
             is_fullscreen_wrapper = (
@@ -386,6 +637,7 @@ def normalize_harmony_layout(
             ):
                 should_emit = True
 
+        tracked_idx: int | None = None
         if replace_idx is not None and bounds is not None:
             prev = candidates[replace_idx]
             candidates[replace_idx] = {
@@ -402,8 +654,11 @@ def normalize_harmony_layout(
                 "selected": selected or prev.get("selected", False),
                 "bundle_name": node_bundle or prev["bundle_name"],
                 "window_id": host_window_id or prev.get("window_id", ""),
+                "_post_seq": pre_seq,
             }
+            tracked_idx = replace_idx
         elif should_emit and bounds is not None:
+            tracked_idx = len(candidates)
             candidates.append(
                 {
                     "node_type": node_type,
@@ -419,6 +674,7 @@ def normalize_harmony_layout(
                     "selected": selected,
                     "bundle_name": node_bundle,
                     "window_id": host_window_id,
+                    "_post_seq": pre_seq,
                 }
             )
 
@@ -426,6 +682,7 @@ def normalize_harmony_layout(
         # container already carries text/description on its own node.
         child_inside_clickable = inside_clickable_parent or (
             should_emit
+            and not is_wrapper_container
             and (clickable or long_clickable)
             and (
                 hoisted_from_children
@@ -435,6 +692,22 @@ def normalize_harmony_layout(
         )
         for child in node.get("children") or []:
             _walk(child, inside_clickable_parent=child_inside_clickable)
+        if tracked_idx is not None and tracked_idx < len(candidates):
+            candidates[tracked_idx]["_post_seq"] = dfs_seq
+
+        if bounds is not None and not in_status_bar and node_type not in {"RootNode", "root"}:
+            explicit_modal = _is_modal_container_type(node_type) and bounds.width >= 100 and bounds.height >= 80
+            blocking_scrim = bool(clickable and not editable and node_type in LAYOUT_CONTAINER_TYPES and bounds_area_ratio >= 0.35)
+            solid_floating_panel = bool(
+                node_type in LAYOUT_CONTAINER_TYPES
+                and not scrollable
+                and bounds_area_ratio < 0.72
+                and bounds.width >= int(screen_w * 0.30)
+                and bounds.height >= 60
+                and (clickable or (interactive_desc_count >= 2 and (own_semantic or has_descendant_text)))
+            )
+            if explicit_modal or blocking_scrim or solid_floating_panel:
+                same_window_occs.append((bounds, pre_seq, host_window_id))
 
     _walk(layout_tree, inside_clickable_parent=False)
     candidates = _dedup_nested_same_label_candidates(candidates)
@@ -464,11 +737,26 @@ def normalize_harmony_layout(
 
     # Suppress top heads-up notification banners / foreign-app overlays (e.g. instant messaging
     # toast banners) so they never masquerade as [0] or top search bars inside the active app.
-    primary_wid = (
-        max(window_node_counts, key=lambda wid: window_node_counts[wid])
-        if window_node_counts
-        else ""
-    )
+    def _primary_win_score(wid: str) -> int:
+        if wid in window_ime_hits or wid in window_perm_ids:
+            return -1
+        base = window_node_counts.get(wid, 0)
+        if resolved_fg_bundle and any(
+            str(c.get("window_id") or "") == wid and str(c.get("bundle_name") or "") == resolved_fg_bundle
+            for c in candidates
+        ):
+            base += 100000
+        return base
+
+    non_aux_wids = [wid for wid in window_node_counts if wid not in window_ime_hits and wid not in window_perm_ids]
+    if non_aux_wids:
+        primary_wid = max(non_aux_wids, key=_primary_win_score)
+    else:
+        primary_wid = (
+            max(window_node_counts, key=lambda wid: window_node_counts[wid])
+            if window_node_counts
+            else ""
+        )
     suppressed_top_banner = False
     if (
         resolved_fg_bundle
@@ -522,51 +810,56 @@ def normalize_harmony_layout(
         if kept_candidates:
             candidates = kept_candidates
 
+    # Cross-window & same-window Z-order 5-point occlusion pruning
+    if candidates:
+        win_occs: list[tuple[str, Bounds]] = []
+        for wid in window_ids_seen:
+            is_upper = (wid in window_ime_hits) or (wid in window_perm_ids) or (len(window_ids_seen) >= 2 and wid != primary_wid)
+            if not is_upper:
+                continue
+            owned = [c for c in candidates if str(c.get("window_id") or "") == wid]
+            if not any(c.get("clickable") or c.get("editable") for c in owned):
+                continue
+            box_bounds = [
+                c["bounds"] for c in owned if c["bounds"].area < screen_area * 0.85
+            ] + [
+                ob for ob, _, owid in same_window_occs if owid == wid and ob.area < screen_area * 0.85
+            ]
+            if box_bounds:
+                win_box = Bounds(
+                    left=min(b.left for b in box_bounds),
+                    top=min(b.top for b in box_bounds),
+                    right=max(b.right for b in box_bounds),
+                    bottom=max(b.bottom for b in box_bounds),
+                )
+                if win_box.width > 0 and win_box.height > 0:
+                    win_occs.append((wid, win_box))
+        if same_window_occs or win_occs:
+            visible_cands: list[dict[str, Any]] = []
+            for cand in candidates:
+                cb = cand["bounds"]
+                c_wid = str(cand.get("window_id") or "")
+                post_seq = int(cand.get("_post_seq", 0))
+                occluded = any(
+                    c_wid != u_wid and _is_5pt_occluded_by(cb, u_box)
+                    for u_wid, u_box in win_occs
+                )
+                if not occluded:
+                    for occ_b, occ_pre, occ_wid in same_window_occs:
+                        same_win = (not occ_wid) or (not c_wid) or (occ_wid == c_wid)
+                        if same_win and post_seq < occ_pre and _is_5pt_occluded_by(cb, occ_b):
+                            occluded = True
+                            break
+                if not occluded:
+                    visible_cands.append(cand)
+            if visible_cands and any(c.get("clickable") or c.get("editable") for c in visible_cands):
+                candidates = visible_cands
+
     # Sort deterministically top-to-bottom, left-to-right (reading order)
     candidates.sort(key=lambda c: (c["bounds"].top // 24, c["bounds"].left))
-
-    # Head + mid + tail sampling keeps top entries, bottom nav/confirm buttons, and footer summaries
-    if len(candidates) > max_elements:
-        def _head_mid_tail_idx(pool: list[int], cap: int) -> list[int]:
-            if len(pool) <= cap:
-                return list(pool)
-            if cap <= 2:
-                return list(pool[:cap])
-            tail_n = min(max(2, cap // 4), len(pool) // 3)
-            head_n = min(max(2, cap // 3), len(pool) - tail_n)
-            mid_n = max(0, cap - head_n - tail_n)
-            out = list(pool[:head_n])
-            if mid_n > 0:
-                mid_pool = pool[head_n : len(pool) - tail_n]
-                if len(mid_pool) <= mid_n:
-                    out.extend(mid_pool)
-                else:
-                    step = len(mid_pool) / float(mid_n)
-                    out.extend(mid_pool[int(i * step)] for i in range(mid_n))
-            if tail_n > 0:
-                out.extend(pool[-tail_n:])
-            return out
-
-        interactive_pos = [
-            i for i, c in enumerate(candidates) if c["clickable"] or c["editable"]
-        ]
-        static_pos = [
-            i
-            for i, c in enumerate(candidates)
-            if not (c["clickable"] or c["editable"]) and (c["raw_text"] or c["raw_desc"])
-        ]
-        static_reserve = min(len(static_pos), max(4, max_elements // 6)) if static_pos else 0
-        interactive_cap = max(1, max_elements - static_reserve)
-        chosen_pos = set(_head_mid_tail_idx(interactive_pos, interactive_cap))
-        for i in _head_mid_tail_idx(static_pos, max_elements - len(chosen_pos)):
-            if len(chosen_pos) >= max_elements:
-                break
-            chosen_pos.add(i)
-        for i in range(len(candidates)):
-            if len(chosen_pos) >= max_elements:
-                break
-            chosen_pos.add(i)
-        candidates = [candidates[i] for i in sorted(chosen_pos)]
+    # Semantic actionable candidates are preserved first; static text keeps a reserve for
+    # screen reading; sampling only applies when the screen still exceeds the budget.
+    candidates = _sample_candidates(candidates, max_elements)
 
     elements: list[UIElement] = []
     for idx, cand in enumerate(candidates):

@@ -1,3 +1,4 @@
+#include "backend_uitest.hpp"
 #include "bundle_catalog.hpp"
 #include "http_server.hpp"
 #include "mini_json.hpp"
@@ -209,6 +210,79 @@ void test_pruner_omission_fixes() {
     assert(web_st.visual_blind_spot == true);
 }
 
+void test_rpc_frame_extraction() {
+    std::string plain_buf = "{\"result\":{\"x\":1260,\"y\":2844}}\n{\"next\":1}";
+    std::string frame;
+    bool fatal = false;
+    assert(UitestLoopbackBackend::extract_rpc_frame(plain_buf, frame, fatal));
+    assert(!fatal);
+    assert(JsonParser::parse(frame).get("result")->get_int("x") == 1260);
+    assert(plain_buf == "{\"next\":1}");
+
+    // 32B header + 4B big-endian length + JSON payload + 28B tail
+    std::string payload = R"({"result":"ok"})";
+    uint32_t plen = static_cast<uint32_t>(payload.size());
+    std::string bin_buf(32, '\x5a');
+    bin_buf.push_back(static_cast<char>((plen >> 24) & 0xFF));
+    bin_buf.push_back(static_cast<char>((plen >> 16) & 0xFF));
+    bin_buf.push_back(static_cast<char>((plen >> 8) & 0xFF));
+    bin_buf.push_back(static_cast<char>(plen & 0xFF));
+    bin_buf += payload;
+    bin_buf.append(28, '\x7c');
+    assert(UitestLoopbackBackend::extract_rpc_frame(bin_buf, frame, fatal));
+    assert(!fatal);
+    assert(bin_buf.empty());
+    assert(JsonParser::parse(frame).get_string("result") == "ok");
+}
+
+void test_z_order_occlusion_and_85pct_wrapper() {
+    // 1. Same-window Z-order 5-pt occlusion + corner badge non-occlusion + 85% empty shell stripping
+    JsonValue same_win = JsonParser::parse(R"json({
+        "attributes": {"type":"RootNode","bounds":"[0,0][1260,2844]"},
+        "children": [
+            {"attributes":{"type":"Row","clickable":true,"bounds":"[100,220][500,320]"},"children":[
+                {"attributes":{"type":"Button","text":"顶部按钮","clickable":true,"bounds":"[105,225][495,315]"},"children":[]}
+            ]},
+            {"attributes":{"type":"Button","text":"热卖","clickable":true,"bounds":"[105,225][190,260]"},"children":[]},
+            {"attributes":{"type":"Button","text":"被盖卡片","clickable":true,"bounds":"[80,1200][1180,1450]"},"children":[]},
+            {"attributes":{"type":"Column","clickable":false,"bounds":"[0,1000][1260,2700]"},"children":[
+                {"attributes":{"type":"Text","text":"确认条件","bounds":"[80,1060][400,1140]"},"children":[]},
+                {"attributes":{"type":"Button","text":"弹窗确定","clickable":true,"bounds":"[680,2480][1180,2600]"},"children":[]},
+                {"attributes":{"type":"Button","text":"弹窗取消","clickable":true,"bounds":"[80,2480][580,2600]"},"children":[]}
+            ]}
+        ]
+    })json");
+    PortalState st = prune_arkui_tree(same_win, "com.demo.app", "MainAbility", 80);
+    bool has_top = false, has_occluded = false, has_modal_ok = false, has_empty_shell = false;
+    for (const auto& e : st.elements) {
+        if (e.text == "顶部按钮") has_top = true;
+        if (e.text == "被盖卡片") has_occluded = true;
+        if (e.text == "弹窗确定") has_modal_ok = true;
+        if (e.type == "Row" && e.text.empty()) has_empty_shell = true;
+    }
+    assert(has_top && !has_occluded && has_modal_ok && !has_empty_shell);
+
+    // 2. Cross-window permission modal occludes underlying button inside dialog bounds
+    JsonValue cross_win = JsonParser::parse(R"json({
+        "attributes": {"type":"RootNode","bounds":"[0,0][1260,2844]"},
+        "children": [
+            {"attributes":{"type":"Button","text":"底层顶部","bundleName":"com.demo.app","hostWindowId":"10","clickable":true,"bounds":"[80,240][500,340]"},"children":[]},
+            {"attributes":{"type":"Button","text":"底层被遮","bundleName":"com.demo.app","hostWindowId":"10","clickable":true,"bounds":"[160,2020][1100,2180]"},"children":[]},
+            {"attributes":{"type":"Text","text":"是否允许访问剪贴板","bundleName":"com.huawei.permissionmanager","hostWindowId":"20","bounds":"[120,1850][1140,1960]"},"children":[]},
+            {"attributes":{"type":"Button","text":"拒绝","bundleName":"com.huawei.permissionmanager","hostWindowId":"20","clickable":true,"bounds":"[120,2220][580,2360]"},"children":[]},
+            {"attributes":{"type":"Button","text":"允许","bundleName":"com.huawei.permissionmanager","hostWindowId":"20","clickable":true,"bounds":"[680,2220][1140,2360]"},"children":[]}
+        ]
+    })json");
+    PortalState cw = prune_arkui_tree(cross_win, "com.demo.app", "MainAbility", 80);
+    bool cw_top = false, cw_hidden = false, cw_allow = false;
+    for (const auto& e : cw.elements) {
+        if (e.text == "底层顶部") cw_top = true;
+        if (e.text == "底层被遮") cw_hidden = true;
+        if (e.text == "允许") cw_allow = true;
+    }
+    assert(cw_top && !cw_hidden && cw_allow);
+}
+
 }  // namespace
 
 int main() {
@@ -216,6 +290,8 @@ int main() {
     test_aa_dump_and_bm_meta();
     test_pruner_and_http_routes();
     test_pruner_omission_fixes();
+    test_rpc_frame_extraction();
+    test_z_order_occlusion_and_85pct_wrapper();
     std::cout << "hm_portal C++ smoke tests PASSED!\n";
     return 0;
 }

@@ -260,3 +260,71 @@ class StepBudgetExhaustedEvent(Event):
     type: ClassVar[str] = "step_budget_exhausted"
     step: int = 0
     max_steps: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Checklist mode events (manager checklist + Jev multi-step execution)
+# ---------------------------------------------------------------------------
+@dataclass
+class ChecklistCreatedEvent(Event):
+    type: ClassVar[str] = "checklist_created"
+    step: int = 0
+    items: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class ChecklistUpdatedEvent(Event):
+    type: ClassVar[str] = "checklist_updated"
+    step: int = 0
+    added_ids: list[int] = field(default_factory=list)
+    kept_ids: list[int] = field(default_factory=list)
+    dropped_ids: list[int] = field(default_factory=list)
+    reopened_ids: list[int] = field(default_factory=list)
+
+
+@dataclass
+class ChecklistItemTickedEvent(Event):
+    type: ClassVar[str] = "checklist_item_ticked"
+    step: int = 0
+    item_id: int = 0
+    rule_type: str = ""
+    evidence: str = ""
+
+
+@dataclass
+class ChecklistItemEscalatedEvent(Event):
+    type: ClassVar[str] = "checklist_item_escalated"
+    step: int = 0
+    item_id: int = 0
+    reason: str = ""
+    attempts: int = 0
+    escalations: int = 0
+    owned: bool = False
+
+
+@dataclass
+class TickRuleRejectedEvent(Event):
+    type: ClassVar[str] = "tick_rule_rejected"
+    step: int = 0
+    item_id: int = 0
+    reason: str = ""
+
+
+@dataclass
+class MismatchBlockedEvent(Event):
+    type: ClassVar[str] = "mismatch_blocked"
+    step: int = 0
+    item_id: int = 0
+    chosen_index: int | None = None
+    chosen_label: str = ""
+    matched_candidates: int = 0
+
+
+@dataclass
+class DangerBlockedEvent(Event):
+    type: ClassVar[str] = "danger_blocked"
+    step: int = 0
+    item_id: int = 0
+    policy: str = "block"
+    keyword: str = ""
+    target_label: str = ""

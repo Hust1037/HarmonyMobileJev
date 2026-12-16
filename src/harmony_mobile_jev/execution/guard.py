@@ -16,6 +16,43 @@ from dataclasses import dataclass, field
 from ..core.models import ActionType, AgentAction, NormalizedScreen
 
 
+def parse_danger_keywords(raw: str | None, default: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Parse comma/whitespace separated dangerous-action keywords (falls back to `default`)."""
+    if raw is None or not str(raw).strip():
+        return default
+    words = tuple(w.strip() for w in str(raw).replace("，", ",").replace(",", " ").split() if w.strip())
+    return words or default
+
+
+def match_dangerous_action(
+    action: AgentAction | None,
+    screen: NormalizedScreen,
+    keywords: tuple[str, ...] | list[str] | None,
+) -> tuple[bool, str, str]:
+    """Return `(matched, keyword, target_label)` for potentially destructive Jev actions.
+
+    Only checks `TAP` target labels and `TYPE_TEXT` payloads; substring match, case-insensitive.
+    """
+    if action is None or not keywords:
+        return False, "", ""
+    haystack = ""
+    if action.action == ActionType.TAP and action.target_index is not None:
+        el = screen.find_by_index(action.target_index)
+        if el is None:
+            return False, "", ""
+        haystack = f"{el.text} {el.description} {el.element_id}".strip()
+    elif action.action == ActionType.TYPE_TEXT and action.text:
+        haystack = str(action.text)
+    else:
+        return False, "", ""
+    low = haystack.lower()
+    for kw in keywords:
+        clean = str(kw).strip()
+        if clean and clean.lower() in low:
+            return True, clean, haystack[:60]
+    return False, "", ""
+
+
 @dataclass
 class NavigationGuard:
     """App-agnostic navigation depth tracker & Root-Back safety invariant."""

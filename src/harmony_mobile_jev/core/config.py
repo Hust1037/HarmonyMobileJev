@@ -27,7 +27,23 @@ CONFIG_TO_ENV: dict[str, str] = {
     "context_window": "HMJEV_CONTEXT_WINDOW",
     "execution_arch": "HMJEV_EXECUTION_ARCH",
     "jev_min_confidence": "HMJEV_JEV_MIN_CONF",
+    "checklist_mode": "HMJEV_CHECKLIST_MODE",
+    "danger_keywords": "HMJEV_DANGER_KEYWORDS",
+    "danger_policy": "HMJEV_DANGER_POLICY",
 }
+
+DEFAULT_DANGER_KEYWORDS: tuple[str, ...] = (
+    "支付",
+    "付款",
+    "立即下单",
+    "确认订单",
+    "删除",
+    "注销",
+    "解绑",
+    "恢复出厂",
+    "清除数据",
+)
+DANGER_POLICIES: tuple[str, ...] = ("block", "record_only")
 
 BRAIN_MODE_OPTIONS: tuple[dict[str, str], ...] = (
     {

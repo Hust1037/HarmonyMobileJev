@@ -26,6 +26,7 @@ from ..cognition.criteria import (
 from ..cognition.jev_client import JevClient, JevClientError
 from ..cognition.llm_client import GenerativeLLMClient, LLMClient, LLMDecision
 from ..cognition.router import EscalationRouter, WorkingMemory
+from ..core.config import DANGER_POLICIES, DEFAULT_DANGER_KEYWORDS
 from ..core.intent import (
     BILINGUAL_SYNONYMS,
     GENERIC_NON_APP_TARGETS,
@@ -48,6 +49,7 @@ from ..core.models import (
 )
 from ..execution.drivers.base import HarmonyDriver
 from ..execution.executor import ActionExecutor
+from ..execution.guard import parse_danger_keywords
 from ..perception.grid_overlay import draw_grid_overlay, grid_cell_to_xy
 from ..perception.ocr_extractor import OcrBackend, build_default_ocr_backend, ocr_image_to_screen
 from ..perception.ui_normalizer import normalize_harmony_layout
@@ -93,6 +95,9 @@ class HarmonyMobileJevAgent:
         app_memory_path: Path | None = None,
         execution_arch: str | None = None,
         jev_min_confidence: float = 0.0,
+        checklist_mode: bool | None = None,
+        danger_keywords: str | tuple[str, ...] | None = None,
+        danger_policy: str | None = None,
     ) -> None:
         if brain not in {"jev", "llm", "hybrid", "grid_vlm", "ocr_hybrid"}:
             raise ValueError(f"Unsupported brain mode: {brain}")
@@ -156,6 +161,28 @@ class HarmonyMobileJevAgent:
         else:
             resolved_conf = 0.0
         self.jev_min_confidence = resolved_conf
+        if checklist_mode is None:
+            checklist_env = os.getenv("HMJEV_CHECKLIST_MODE", "").strip().lower()
+            self.checklist_mode = checklist_env in {"1", "true", "yes", "on"}
+        else:
+            self.checklist_mode = bool(checklist_mode)
+        if danger_keywords is None:
+            self.danger_keywords = parse_danger_keywords(
+                os.getenv("HMJEV_DANGER_KEYWORDS"), DEFAULT_DANGER_KEYWORDS
+            )
+        elif isinstance(danger_keywords, str):
+            self.danger_keywords = parse_danger_keywords(danger_keywords, DEFAULT_DANGER_KEYWORDS)
+        else:
+            self.danger_keywords = tuple(
+                str(k).strip() for k in danger_keywords if str(k).strip()
+            ) or DEFAULT_DANGER_KEYWORDS
+        raw_policy = (
+            danger_policy
+            if danger_policy is not None
+            else (os.getenv("HMJEV_DANGER_POLICY") or "block")
+        )
+        resolved_policy = str(raw_policy or "block").strip().lower()
+        self.danger_policy = resolved_policy if resolved_policy in DANGER_POLICIES else "block"
         self.executor = ActionExecutor(driver, default_step_delay_sec=step_delay_sec)
         self._ondemand_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._llm_accepts_var_kw, self._llm_decide_param_names = self._inspect_llm_decide_params(
@@ -481,6 +508,9 @@ class HarmonyMobileJevAgent:
         error_history: list[str] | None = None,
         pending_user_messages: list[str] | None = None,
         backend_note: str = "",
+        checklist_mode: bool = False,
+        checklist_text: str = "",
+        escalation_note: str = "",
     ) -> tuple[AgentAction, LLMDecision]:
         assert self.llm is not None
         ranked_apps = (
@@ -542,6 +572,13 @@ class HarmonyMobileJevAgent:
             kwargs["error_history"] = error_history or []
             kwargs["pending_user_messages"] = pending_user_messages or []
             kwargs["backend_note"] = backend_note
+            if checklist_mode or checklist_text or escalation_note:
+                if accepts_var_kw or "checklist_mode" in params:
+                    kwargs["checklist_mode"] = bool(checklist_mode)
+                if accepts_var_kw or "checklist_text" in params:
+                    kwargs["checklist_text"] = checklist_text
+                if accepts_var_kw or "escalation_note" in params:
+                    kwargs["escalation_note"] = escalation_note
 
         dec = self.llm.decide(**kwargs)
         if working_memory is not None and dec.memory:

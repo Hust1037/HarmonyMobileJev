@@ -184,6 +184,7 @@ def _build_manager_system_prompt(
     mode: str = "goal",
     *,
     backend_note: str = "",
+    checklist_mode: bool = False,
 ) -> str:
     """Mobilerun-aligned Manager protocol: plan + atomic single-action subgoal + finish."""
     extra = f"\nCURRENT EXECUTOR BACKEND: {backend_note}\n" if backend_note else ""
@@ -235,7 +236,31 @@ def _build_manager_system_prompt(
         "6. If the user injected an external message, it overrides prior assumptions; incorporate "
         "it before completing.\n"
         f"{extra}"
-    )
+    ) + (_CHECKLIST_SYSTEM_ADDENDUM if checklist_mode else "")
+
+
+_CHECKLIST_SYSTEM_ADDENDUM = (
+    "\n\nCHECKLIST PROTOCOL (active):\n"
+    "The runtime drives the fast Jev executor from a checklist of atomic items. Each item is ticked ONLY by "
+    "a closed deterministic rule; items whose completion requires semantic judgement must use tick_rule=null "
+    "and are verified by YOU at final_review.\n"
+    "When you create or revise the checklist, output `checklist` as the COMPLETE remaining list (do NOT repeat "
+    "completed items). Keep the original `id` and `tick_rule` for retained items (use ids from RemainingChecklist). "
+    "Omit `checklist` entirely when you do not want to change it. If a completed item was ticked by a wrong rule, "
+    "pass its id in `reopen_ids` (it loses its rule unless you also re-emit it with a new rule). Never pass "
+    "reopen_ids for brand-new items.\n"
+    "Allowed tick_rule primitives (JSON object):\n"
+    "- {\"type\":\"text_visible\",\"text\":\"...\"}: text becomes visible on screen (non-editable). `text` MUST be a literal "
+    "taken from the user goal, the bilingual lexicon, previously observed screen text/memory — NEVER a guess about "
+    "unseen pages; and it must NOT already be visible on the current screen.\n"
+    "- {\"type\":\"state_flag\",\"text\":\"...\",\"flag\":\"checked|selected\"}: control labeled `text` becomes checked/selected.\n"
+    "- {\"type\":\"input_filled\",\"text\":\"...\"}: a text field contains `text` (from goal/memory) or `text` was typed for this item.\n"
+    "- {\"type\":\"app_visited\",\"bundle\":\"...\"}: foreground switches to that installed bundle (not the initial app).\n"
+    "- {\"type\":\"left_screen\"}: current popup/page is left (screen signature changes, keyboard ignored).\n"
+    "If unsure, set tick_rule to null. Invalid rules are silently dropped to null.\n"
+    "Jev executes the first unfinished item alone (bounded steps). You are called at init, final_review, and when "
+    "an item is blocked/budget-exhausted/stalled; then update the checklist, give a direct action, or finish."
+)
 
 
 def _build_manager_user_prompt(
@@ -256,6 +281,8 @@ def _build_manager_user_prompt(
     pending_messages: list[str] | None = None,
     backend_note: str = "",
     max_context_chars: int | None = None,
+    checklist_text: str = "",
+    escalation_note: str = "",
 ) -> str:
     budget_chars = max_context_chars or resolve_context_char_budget()
     compacted = fit_context_to_budget(
@@ -289,6 +316,10 @@ def _build_manager_user_prompt(
         parts.append("Plan:\n" + plan_text[:1200])
     if current_subgoal:
         parts.append(f"CurrentSubgoal (already dispatched last turn): {current_subgoal}")
+    if escalation_note:
+        parts.append(f"Escalation: {escalation_note}")
+    if checklist_text:
+        parts.append("RemainingChecklist:\n" + checklist_text)
     if progress_summary:
         parts.append(f"ProgressSummary: {progress_summary}")
     if compacted["working_memory"]:

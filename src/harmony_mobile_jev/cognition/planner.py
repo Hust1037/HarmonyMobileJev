@@ -123,6 +123,13 @@ class PlanStep:
     extensions_used: int = 0
     status: str = "pending"  # "pending" | "in_progress" | "done" | "skipped"
     result: str = ""
+    # --- Checklist mode (manager_loop checklist) fields ---
+    tick_rule: dict[str, Any] | None = None
+    ticked_at_step: int | None = None
+    tick_evidence: str = ""
+    tick_baseline_fp: str = ""
+    tick_baseline_sig: str = ""
+    activated_at_step: int | None = None
 
     def grant_budget_extension(self, extra: int = 3, max_extensions: int = 2) -> bool:
         """Grant Jev a fresh attempt window after LLM rescue so control does not stay latched."""
@@ -153,6 +160,12 @@ class PlanStep:
             d["done_when"] = self.done_when
         if self.result:
             d["result"] = self.result
+        if self.tick_rule is not None:
+            d["tick_rule"] = self.tick_rule
+        if self.ticked_at_step is not None:
+            d["ticked_at_step"] = self.ticked_at_step
+        if self.tick_evidence:
+            d["tick_evidence"] = self.tick_evidence
         return d
 
     @classmethod

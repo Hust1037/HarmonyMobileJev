@@ -103,6 +103,60 @@ bool UitestLoopbackBackend::ensure_rpc_connected(std::string& err) {
     return true;
 }
 
+bool UitestLoopbackBackend::extract_rpc_frame(
+    std::string& rx_buf,
+    std::string& frame_out,
+    bool& fatal_err
+) {
+    fatal_err = false;
+    frame_out.clear();
+    if (rx_buf.empty()) return false;
+
+    size_t first_non_ws = 0;
+    while (first_non_ws < rx_buf.size() &&
+           std::isspace(static_cast<unsigned char>(rx_buf[first_non_ws]))) {
+        ++first_non_ws;
+    }
+
+    // Standard `uitest start-daemon singleness` framing: newline-delimited or balanced JSON object
+    if (first_non_ws < rx_buf.size() && rx_buf[first_non_ws] == '{') {
+        size_t nl = rx_buf.find('\n', first_non_ws);
+        if (nl != std::string::npos) {
+            frame_out = rx_buf.substr(first_non_ws, nl - first_non_ws);
+            rx_buf.erase(0, nl + 1);
+            return true;
+        }
+        size_t json_len = JsonParser::find_complete_prefix_length(rx_buf, first_non_ws);
+        if (json_len > first_non_ws) {
+            frame_out = rx_buf.substr(first_non_ws, json_len - first_non_ws);
+            rx_buf.erase(0, json_len);
+            return true;
+        }
+        return false;
+    }
+
+    // Fallback: Hypium binary framing (32B header + 4B big-endian payload length + JSON + 28B tail)
+    if (first_non_ws == 0) {
+        if (rx_buf.size() < 36) return false;
+        uint32_t payload_len =
+            (static_cast<uint32_t>(static_cast<unsigned char>(rx_buf[32])) << 24) |
+            (static_cast<uint32_t>(static_cast<unsigned char>(rx_buf[33])) << 16) |
+            (static_cast<uint32_t>(static_cast<unsigned char>(rx_buf[34])) << 8) |
+            static_cast<uint32_t>(static_cast<unsigned char>(rx_buf[35]));
+        if (payload_len == 0 || payload_len > 16U * 1024U * 1024U) {
+            fatal_err = true;
+            return false;
+        }
+        size_t total_len = 36ULL + static_cast<size_t>(payload_len) + 28ULL;
+        if (rx_buf.size() < total_len) return false;
+        frame_out = rx_buf.substr(36, payload_len);
+        rx_buf.erase(0, total_len);
+        return true;
+    }
+
+    return false;
+}
+
 bool UitestLoopbackBackend::call_hypium_rpc(
     const std::string& method,
     const JsonValue& params,
@@ -138,20 +192,21 @@ bool UitestLoopbackBackend::call_hypium_rpc(
             return false;
         }
 
-        // Framed read: split on newline OR complete balanced JSON payload (never truncate on 4KB)
+        // Framed read: newline / balanced JSON, or 32B+4B+JSON+28B binary hypium framing
         std::string frame;
+        bool frame_fatal = false;
         while (true) {
-            size_t nl = rx_buf_.find('\n');
-            if (nl != std::string::npos) {
-                frame = rx_buf_.substr(0, nl);
-                rx_buf_.erase(0, nl + 1);
+            if (extract_rpc_frame(rx_buf_, frame, frame_fatal)) {
                 break;
             }
-            size_t json_len = JsonParser::find_complete_prefix_length(rx_buf_);
-            if (json_len > 0) {
-                frame = rx_buf_.substr(0, json_len);
-                rx_buf_.erase(0, json_len);
-                break;
+            if (frame_fatal) {
+                close_rpc();
+                if (pass == 0) {
+                    frame.clear();
+                    break;
+                }
+                err = "Invalid binary RPC frame header";
+                return false;
             }
             char tmp[65536];
             ssize_t n = ::recv(rpc_sock_, tmp, sizeof(tmp), 0);
@@ -229,40 +284,75 @@ bool UitestLoopbackBackend::call_driver_api(
 }
 
 bool UitestLoopbackBackend::try_socket_layout(JsonValue& layout_out) {
-    if (!capture_supported_) return false;
-    std::vector<std::string> apis;
-    if (!capture_api_.empty()) {
-        apis.push_back(capture_api_);
-    } else {
-        apis = {"dumpLayout", "captureLayout"};
-    }
-    for (const auto& api : apis) {
-        JsonObject params;
-        params["api"] = JsonValue(api);
-        JsonValue res;
-        std::string err;
-        if (call_hypium_rpc("Captures", JsonValue(std::move(params)), res, err)) {
-            if (res.is_string()) {
-                JsonValue parsed;
-                if (JsonParser::try_parse(res.as_string(), parsed) && parsed.is_object()) {
-                    layout_out = std::move(parsed);
-                    capture_api_ = api;
-                    return true;
-                }
-            } else if (res.is_object()) {
-                layout_out = std::move(res);
-                capture_api_ = api;
+    auto parse_layout_result = [&](const JsonValue& res) -> bool {
+        if (res.is_string()) {
+            JsonValue parsed;
+            if (JsonParser::try_parse(res.as_string(), parsed) && parsed.is_object()) {
+                layout_out = std::move(parsed);
                 return true;
             }
+        } else if (res.is_object()) {
+            layout_out = res;
+            return true;
+        }
+        return false;
+    };
+
+    auto try_driver_dump = [&]() -> bool {
+        if (!driver_dump_supported_) return false;
+        JsonValue res;
+        std::string err;
+        if (call_driver_api("Driver.dumpLayout", JsonArray{}, res, err) && parse_layout_result(res)) {
+            prefer_driver_dump_ = true;
+            return true;
         }
         std::string low = err;
         for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (low.find("illegal capture api") == std::string::npos && low.find("not support") == std::string::npos) {
-            return false;
+        if (low.find("not support") != std::string::npos ||
+            low.find("illegal") != std::string::npos ||
+            low.find("undefined") != std::string::npos ||
+            low.find("exception") != std::string::npos) {
+            driver_dump_supported_ = false;
+        }
+        return false;
+    };
+
+    if (prefer_driver_dump_ && try_driver_dump()) {
+        return true;
+    }
+
+    if (capture_supported_) {
+        std::vector<std::string> apis;
+        if (!capture_api_.empty()) {
+            apis.push_back(capture_api_);
+        } else {
+            apis = {"dumpLayout", "captureLayout"};
+        }
+        bool saw_unsupported = false;
+        for (const auto& api : apis) {
+            JsonObject params;
+            params["api"] = JsonValue(api);
+            JsonValue res;
+            std::string err;
+            if (call_hypium_rpc("Captures", JsonValue(std::move(params)), res, err) && parse_layout_result(res)) {
+                capture_api_ = api;
+                return true;
+            }
+            std::string low = err;
+            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (low.find("illegal capture api") == std::string::npos && low.find("not support") == std::string::npos) {
+                saw_unsupported = false;
+                break;
+            }
+            saw_unsupported = true;
+        }
+        if (capture_api_.empty() && saw_unsupported) {
+            capture_supported_ = false;
         }
     }
-    capture_supported_ = false;
-    return false;
+
+    // Inline Driver.dumpLayout fallback (avoids writing/reading disk JSON via `uitest dumpLayout -p`)
+    return try_driver_dump();
 }
 
 bool UitestLoopbackBackend::dump_layout_file(JsonValue& layout_out, std::string& err) {

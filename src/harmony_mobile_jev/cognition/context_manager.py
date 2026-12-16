@@ -339,15 +339,78 @@ def fit_context_to_budget(
     if _estimate_size() > max_chars and len(hist) > 2:
         hist = hist[-2:]
 
-    # Tier 4: bound screen element lines while keeping header + interactive lines
+    # Tier 4: bound screen element lines, but spread the remaining budget across the
+    # whole screen instead of keeping only the top 18 interactive rows. State-bearing
+    # rows (selected/checked/input), numeric/date rows, and short prompt hints are
+    # preserved first so the Manager can still see in-progress form/dialog state.
     if _estimate_size() > max_chars:
         lines = scr.splitlines()
-        if len(lines) > 22:
-            head = lines[:4]
-            body = [ln for ln in lines[4:] if "(click" in ln or "(input" in ln]
-            if len(body) < 12:
-                body = lines[4:]
-            scr = "\n".join(head + body[:18])
+        if len(lines) > 12:
+            header = [ln for ln in lines if not ln.lstrip().startswith("[")]
+            indexed_body = [
+                (idx, ln) for idx, ln in enumerate(lines) if ln.lstrip().startswith("[")
+            ]
+            if len(indexed_body) > 30:
+                def _line_label(ln: str) -> str:
+                    m = re.search(r'"([^"]*)"', ln)
+                    return m.group(1) if m else ln
+
+                def _is_state_hint_row(ln: str) -> bool:
+                    low = ln.lower()
+                    label = _line_label(ln)
+                    return bool(
+                        "selected" in low
+                        or "checked" in low
+                        or "(input" in low
+                        or any(
+                            key in label
+                            for key in (
+                                "请选择", "请确认", "请填写", "请输入",
+                                "已选", "入住", "离店",
+                                "确定", "完成", "取消", "加载", "失败",
+                            )
+                        )
+                    )
+
+                def _sample_rows(rows: list[tuple[int, str]], cap: int) -> list[int]:
+                    if cap <= 0 or not rows:
+                        return []
+                    if len(rows) <= cap:
+                        return [i for i, _ in rows]
+                    tail_n = min(max(1, cap // 4), len(rows) // 3)
+                    head_n = min(max(1, cap // 3), len(rows) - tail_n)
+                    mid_n = max(0, cap - head_n - tail_n)
+                    picked = [i for i, _ in rows[:head_n]]
+                    if mid_n > 0:
+                        mid = rows[head_n : len(rows) - tail_n]
+                        if len(mid) <= mid_n:
+                            picked.extend(i for i, _ in mid)
+                        else:
+                            step_n = len(mid) / float(mid_n)
+                            picked.extend(mid[int(k * step_n)][0] for k in range(mid_n))
+                    if tail_n > 0:
+                        picked.extend(i for i, _ in rows[-tail_n:])
+                    return picked
+
+                state_rows = [(i, ln) for i, ln in indexed_body if _is_state_hint_row(ln)]
+                numeric_rows = [
+                    (i, ln) for i, ln in indexed_body
+                    if not _is_state_hint_row(ln) and re.search(r"\d", _line_label(ln))
+                ]
+                other_rows = [
+                    (i, ln) for i, ln in indexed_body
+                    if not _is_state_hint_row(ln) and not re.search(r"\d", _line_label(ln))
+                ]
+                chosen_idx = _sample_rows(state_rows, min(16, max(4, len(state_rows))))
+                remaining = max(0, 40 - len(chosen_idx))
+                chosen_idx.extend(_sample_rows(numeric_rows, remaining))
+                remaining = max(0, 40 - len(chosen_idx))
+                chosen_idx.extend(_sample_rows(other_rows, remaining))
+                chosen_set = set(chosen_idx)
+                chosen_lines = [
+                    ln for idx, ln in indexed_body if idx in chosen_set
+                ]
+                scr = "\n".join(header + chosen_lines)
 
     # Tier 5: bound WorkingMemory / session summary / app hints as last resort
     if _estimate_size() > max_chars and mem and len(mem) > 6:
@@ -435,10 +498,10 @@ class MobileContextManager:
 
         include_bounds = bool(screen.needs_visual_fallback or mode == "audit")
         screen_state = screen.to_prompt_state(
-            max_elements=60,
+            max_elements=120,
             include_bounds=include_bounds,
-            include_id=True,
-            max_text_len=96,
+            include_id=False,
+            max_text_len=64,
             deduplicate_pipe=True,
             include_zone=not include_bounds,
         )

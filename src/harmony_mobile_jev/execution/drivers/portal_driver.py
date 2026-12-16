@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ...perception.ui_normalizer import DEFAULT_MAX_ELEMENTS
 from .base import resolve_app_bundle_with_lookup
 from .hdc_driver import resolve_hdc_bin
 
@@ -240,7 +241,7 @@ class PortalDriver:
 
         return resolve_app_bundle_with_lookup(q, bundles, label_lookup=_lookup)
 
-    def observe_snapshot(self, max_elements: int = 80) -> tuple[str, str, dict[str, Any]]:
+    def observe_snapshot(self, max_elements: int = DEFAULT_MAX_ELEMENTS) -> tuple[str, str, dict[str, Any]]:
         payload = self._request_json("GET", f"/state?max_elements={int(max_elements)}")
         fg_bundle = str(payload.get("fg_bundle") or "")
         fg_ability = str(payload.get("fg_ability") or "")
@@ -252,7 +253,7 @@ class PortalDriver:
         return fg_bundle, fg_ability
 
     def dump_layout(self) -> dict[str, Any]:
-        _, _, payload = self.observe_snapshot(max_elements=80)
+        _, _, payload = self.observe_snapshot(max_elements=DEFAULT_MAX_ELEMENTS)
         return payload
 
     def start_app(self, bundle_name: str, ability_name: str = "EntryAbility") -> None:

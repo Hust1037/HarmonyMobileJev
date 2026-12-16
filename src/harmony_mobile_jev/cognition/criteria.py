@@ -10,7 +10,9 @@ from ..core.intent import (
     SYSTEM_APP_HINTS,
     extract_goal_terms,
     extract_target_app_names,
+    extract_target_literals,
     goal_relevance_score,
+    literal_matches_text,
 )
 from ..core.models import NormalizedScreen, UIElement
 
@@ -251,6 +253,7 @@ def build_interactive_criteria(
         raw_terms.discard("搜索")
         raw_terms.discard("search")
     terms = _expand_nav_concepts(score_goal, raw_terms, include_search=boost_search_ui) if score_goal else set()
+    literal_tokens = [tok.lower() for tok in extract_target_literals(score_goal)] if score_goal else []
 
     def _is_visited(el: UIElement) -> bool:
         return (
@@ -301,6 +304,8 @@ def build_interactive_criteria(
         sc = goal_relevance_score(meta, raw_terms) * 2
         if sc == 0 and terms:
             sc += goal_relevance_score(meta, terms)
+        if literal_tokens and any(literal_matches_text(tok, meta) for tok in literal_tokens):
+            sc += 6
         if el.editable:
             sc += 5
         elif boost_search_ui and is_top_search_candidate(el, screen):
@@ -419,6 +424,15 @@ def build_interactive_criteria(
         selected = [interactive[pos] for pos in sorted(chosen_pos)]
     else:
         selected = interactive
+    if literal_tokens:
+        selected_ids = {el.index for el in selected}
+        for el in interactive:
+            if el.index in selected_ids:
+                continue
+            meta_low = f"{el.text} {el.description} {el.element_id}"
+            if any(literal_matches_text(tok, meta_low) for tok in literal_tokens):
+                selected.append(el)
+                selected_ids.add(el.index)
 
     criteria: dict[str, str] = {}
     for el in selected:

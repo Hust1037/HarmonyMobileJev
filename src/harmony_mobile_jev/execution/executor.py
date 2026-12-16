@@ -5,8 +5,40 @@ from __future__ import annotations
 import re
 import time
 
-from ..core.models import ActionType, AgentAction, NormalizedScreen
+from ..core.models import ActionType, AgentAction, NormalizedScreen, UIElement
 from .drivers.base import HarmonyDriver
+
+
+def find_tap_conflict(
+    screen: NormalizedScreen,
+    target: UIElement,
+    x: int,
+    y: int,
+) -> UIElement | None:
+    """Return a smaller semantic actionable element covering (x, y), if any.
+
+    Guards against tapping a large/composite target whose center actually lands on
+    an overlaid or nested control (sticky bar, modal sheet, inner button).
+    """
+    target_area = max(1, target.bounds.area)
+    conflict: UIElement | None = None
+    for other in screen.elements:
+        if other.index == target.index or not other.enabled:
+            continue
+        if not (other.clickable or other.editable):
+            continue
+        if other.bounds.area >= int(target_area * 0.75):
+            continue
+        if not (
+            other.bounds.left <= x <= other.bounds.right
+            and other.bounds.top <= y <= other.bounds.bottom
+        ):
+            continue
+        if not (str(other.text or "").strip() or str(other.description or "").strip() or other.editable):
+            continue
+        if conflict is None or other.bounds.area < conflict.bounds.area:
+            conflict = other
+    return conflict
 
 
 class ActionExecutor:
@@ -122,6 +154,15 @@ class ActionExecutor:
                             f"Disabled target_index={action.target_index}",
                         )
                     cx, cy = el.bounds.center
+                    conflict = find_tap_conflict(screen, el, cx, cy)
+                    if conflict is not None:
+                        other_label = (conflict.text or conflict.description or conflict.node_type)[:30]
+                        return (
+                            False,
+                            (time.perf_counter() - t0) * 1000.0,
+                            f"hit_test_conflict: target_index={action.target_index} center=({cx},{cy}) "
+                            f"lands on [{conflict.index}] {other_label}",
+                        )
                 elif action.tap_xy is not None:
                     cx, cy = action.tap_xy
                     if (

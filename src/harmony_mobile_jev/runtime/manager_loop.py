@@ -18,20 +18,44 @@ Key invariants (matching the design discussion):
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..cognition.checklist import (
+    append_observed_texts,
+    apply_manager_checklist_update,
+    checklist_items_payload,
+    format_checklist_for_prompt,
+    rule_summary,
+    should_block_mismatch,
+    tick_due_items,
+    try_build_simple_checklist,
+)
 from ..cognition.llm_client import LLMClientError, LLMDecision
+from ..cognition.planner import PlanStep
 from ..core.intent import extract_input_text_from_goal, extract_target_app_names, resolve_target_app_bundle
-from ..core.models import ActionType, AgentAction, NormalizedScreen, RunResult, StepTrace
-from ..execution.guard import NavigationGuard
+from ..core.models import (
+    ActionType,
+    AgentAction,
+    NormalizedScreen,
+    RunResult,
+    StepTrace,
+    compute_page_signature,
+)
+from ..execution.guard import NavigationGuard, match_dangerous_action
 from ..reporting.console import format_tool_output
 from ..reporting.reporter import write_run_artifacts
 from .events import (
     BackendFallbackEvent,
+    ChecklistCreatedEvent,
+    ChecklistItemEscalatedEvent,
+    ChecklistItemTickedEvent,
+    ChecklistUpdatedEvent,
+    DangerBlockedEvent,
     ErrorEvent,
     ExecutorActionEvent,
     ExecutorActionResultEvent,
@@ -46,10 +70,12 @@ from .events import (
     ManagerPlanDetailsEvent,
     ManagerPlanEvent,
     ManagerResponseEvent,
+    MismatchBlockedEvent,
     ResultEvent,
     RetryEvent,
     StartEvent,
     StepBudgetExhaustedEvent,
+    TickRuleRejectedEvent,
     ToolExecutionEvent,
     UIStateDiffEvent,
 )
@@ -167,6 +193,14 @@ def _init_manager_state(
     state.memory.update(initial_memory or [])
     state.nav_guard = NavigationGuard(launcher_bundles=agent.LAUNCHER_BUNDLES)
     state.active_backend = "jev" if agent.jev is not None and agent.brain != "llm" else "llm"
+    state.checklist_mode = bool(getattr(agent, "checklist_mode", False))
+    try:
+        fg_now, _ = agent.driver.get_foreground_app()
+    except Exception:
+        fg_now = ""
+    state.initial_bundle = str(fg_now or "")
+    if state.checklist_mode:
+        state.metrics = _init_checklist_metrics()
     return state
 
 
@@ -323,10 +357,11 @@ def _run_manager_turn(
     step_num: int,
     shot_path: str | None,
     obs_ms: float,
+    escalation_note: str = "",
+    checklist_mode: bool = False,
+    checklist_text: str = "",
 ) -> tuple[Any, float, float | None, str | None]:
     """Call Manager LLM; returns (decision, decide_ms, server_ms, shot_path_used)."""
-    from ..cognition.llm_client import LLMDecision  # typing/local import
-
     pending_msgs = state.drain_external_messages()
     if pending_msgs:
         _emit_event(
@@ -393,6 +428,9 @@ def _run_manager_turn(
         error_history=error_history,
         pending_user_messages=pending_texts,
         backend_note=backend_note,
+        checklist_mode=checklist_mode,
+        checklist_text=checklist_text,
+        escalation_note=escalation_note,
     )
     decide_ms = float(getattr(dec, "latency_ms", 0.0) or (time.perf_counter() - t0) * 1000.0)
     server_ms = getattr(dec, "server_latency_ms", None)
@@ -771,18 +809,26 @@ def _maybe_trip_circuit_breaker(
         return
     if agent.llm is None or agent.jev is None:
         return
-    should_trip = state.consecutive_jev_failures >= 2 or (
-        decision is not None
-        and decision.abstain
-        and state.consecutive_abstains >= 2
-    )
-    if not should_trip:
-        return
-    reason = (
-        f"jev_errors={state.consecutive_jev_failures}"
-        if state.consecutive_jev_failures >= 2
-        else f"jev_abstains={state.consecutive_abstains}"
-    )
+    if state.checklist_mode:
+        # Checklist mode: only transport-level failures lock the backend for the run;
+        # BLOCKED/abstain escalations stay per-item and hand control back to Jev afterwards.
+        should_trip = state.consecutive_jev_failures >= 3
+        if not should_trip:
+            return
+        reason = f"jev_errors={state.consecutive_jev_failures}"
+    else:
+        should_trip = state.consecutive_jev_failures >= 2 or (
+            decision is not None
+            and decision.abstain
+            and state.consecutive_abstains >= 2
+        )
+        if not should_trip:
+            return
+        reason = (
+            f"jev_errors={state.consecutive_jev_failures}"
+            if state.consecutive_jev_failures >= 2
+            else f"jev_abstains={state.consecutive_abstains}"
+        )
     state.active_backend = "llm"
     state.fallback_locked = True
     state.backend_switches.append({"step": step_num, "from": "jev", "to": "llm", "reason": reason})
@@ -795,6 +841,751 @@ def _maybe_trip_circuit_breaker(
             reason=reason,
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Checklist mode (Manager checklist + Jev multi-step polling)
+# ---------------------------------------------------------------------------
+_MAX_FINAL_REVIEW_CALLS = 4
+_MAX_ITEM_ESCALATIONS = 2
+_MAX_ITEM_MANAGER_TURNS = 4
+
+_CHECKLIST_MATCH_COUNT_RE = re.compile(r"match_candidates=\[([^\]]*)\]")
+
+
+def _init_checklist_metrics() -> dict[str, Any]:
+    return {
+        "mode": "manager_checklist",
+        "steps_total": 0,
+        "observe_ms": 0.0,
+        "jev_ms": 0.0,
+        "llm_ms": 0.0,
+        "jev_steps": 0,
+        "llm_manager_calls": 0,
+        "llm_executor_steps": 0,
+        "items_total": 0,
+        "items_ticked_by_rule": 0,
+        "items_dropped_by_manager": 0,
+        "false_ticks": 0,
+        "missed_ticks": 0,
+        "tick_rule_rejected": 0,
+        "escalations": {},
+        "jev_only_success": False,
+    }
+
+
+@dataclass
+class _ChecklistManagerResult:
+    finished: bool = False
+    success: bool = False
+    stop_reason: str = ""
+    acted: bool = False
+    updated: bool = False
+
+
+def _fingerprint_cycle(state: RunState, screen: NormalizedScreen) -> bool:
+    observations = [s.screen_fingerprint for s in state.steps[-3:]] + [screen.fingerprint]
+    if len(observations) < 4:
+        return False
+    a, b, c, d = observations[-4], observations[-3], observations[-2], observations[-1]
+    return a == c and b == d and a != b
+
+
+def _sleep_after_execution(
+    agent: HarmonyMobileJevAgent,
+    screen: NormalizedScreen,
+    action: AgentAction | None,
+) -> None:
+    if agent.step_delay_sec <= 0 or action is None:
+        return
+    launched = action.action == ActionType.OPEN_APP or (
+        screen.foreground_bundle in agent.LAUNCHER_BUNDLES and action.action == ActionType.TAP
+    )
+    time.sleep(max(agent.step_delay_sec, 1.2) if launched else agent.step_delay_sec)
+
+
+def _checklist_escalation_note(reason: str, item: PlanStep | None, state: RunState) -> str:
+    bits = [f"reason={reason}"]
+    if item is not None:
+        rule_desc = rule_summary(item.tick_rule) or "none (semantic review needed)"
+        bits.append(
+            f"item=#{item.id} intent={item.intent[:80]!r} "
+            f"attempts={item.attempts}/{item.step_budget} rule={rule_desc}"
+        )
+    ledger: list[str] = []
+    for trace in state.steps[-3:]:
+        tgt = f"[{trace.action.target_index}]" if trace.action.target_index is not None else ""
+        status = "ok" if (trace.executed and not trace.error) else f"fail:{(trace.error or 'unknown')[:28]}"
+        ledger.append(f"#{trace.step} {trace.action.action.value}{tgt} {status}")
+    if ledger:
+        bits.append("recent=" + "; ".join(ledger))
+    return " | ".join(bits)[:600]
+
+
+def _direct_action_from_decision(dec: Any) -> AgentAction | None:
+    dec_action_str = str(getattr(dec, "action", "") or "").strip().upper()
+    if dec_action_str and dec_action_str in ActionType._value2member_map_:
+        return AgentAction(
+            action=ActionType(dec_action_str),
+            target_index=getattr(dec, "target_index", None),
+            tap_xy=getattr(dec, "tap_xy", None),
+            text=getattr(dec, "text", None),
+            bundle_name=getattr(dec, "bundle_name", None),
+            submit=bool(getattr(dec, "submit", False)),
+            confidence=0.90,
+            source="llm",
+            note=str(getattr(dec, "reasoning", "") or "")[:80],
+        )
+    return None
+
+
+def _execute_manager_direct_action(
+    agent: HarmonyMobileJevAgent,
+    *,
+    state: RunState,
+    screen: NormalizedScreen,
+    action: AgentAction,
+    step_num: int,
+    obs_ms: float,
+    decide_ms: float,
+    server_ms: float | None,
+    llm_in_tok: int,
+    llm_out_tok: int,
+    shot_path: str | None,
+) -> StepTrace:
+    _emit_event(
+        agent,
+        ExecutorInputEvent(
+            step=step_num,
+            current_subgoal=state.current_subgoal or "(direct action)",
+            backend="manager",
+        ),
+    )
+    trace = _execute_direct_action(
+        agent,
+        state=state,
+        screen=screen,
+        action=action,
+        step_num=step_num,
+        obs_ms=obs_ms,
+        decide_ms=decide_ms,
+        server_ms=server_ms,
+        llm_in_tok=llm_in_tok,
+        llm_out_tok=llm_out_tok,
+        shot_path=shot_path,
+    )
+    _emit_event(
+        agent,
+        ExecutorResultEvent(
+            step=step_num,
+            action=action.to_dict(),
+            outcome=bool(trace.executed and not trace.error),
+            error=str(trace.error or ""),
+            summary=trace.target_label,
+            backend="manager",
+        ),
+    )
+    return trace
+
+
+def _manager_turn_checklist(
+    agent: HarmonyMobileJevAgent,
+    *,
+    state: RunState,
+    screen: NormalizedScreen,
+    shot_path: str | None,
+    step_num: int,
+    obs_ms: float,
+    reason: str,
+    item: PlanStep | None,
+) -> _ChecklistManagerResult:
+    metrics = state.metrics
+    metrics["llm_manager_calls"] = int(metrics.get("llm_manager_calls", 0)) + 1
+    escalation_note = _checklist_escalation_note(reason, item, state)
+    checklist_text = format_checklist_for_prompt(state.steps_plan)
+    if item is not None:
+        state.current_subgoal = item.intent
+    try:
+        dec, decide_ms, server_ms, shot_path = _run_manager_turn(
+            agent,
+            state=state,
+            screen=screen,
+            step_num=step_num,
+            shot_path=shot_path,
+            obs_ms=obs_ms,
+            escalation_note=escalation_note,
+            checklist_mode=True,
+            checklist_text=checklist_text,
+        )
+    except Exception as exc:
+        _emit_event(agent, ErrorEvent(step=step_num, scope="manager", error=str(exc)[:200]))
+        return _ChecklistManagerResult(finished=True, success=False, stop_reason="manager_error")
+
+    metrics["llm_ms"] = float(metrics.get("llm_ms", 0.0)) + float(decide_ms or 0.0)
+    accomplished = bool(getattr(dec, "request_accomplished", False)) or str(
+        getattr(dec, "action", "") or ""
+    ).strip().upper() == "DONE"
+    if accomplished:
+        return _ChecklistManagerResult(finished=True, success=True, stop_reason="goal_completed")
+
+    info = apply_manager_checklist_update(state, dec, screen=screen)
+    if info.get("created"):
+        _emit_event(
+            agent,
+            ChecklistCreatedEvent(step=step_num, items=checklist_items_payload(state.steps_plan)),
+        )
+    if info.get("changed"):
+        _emit_event(
+            agent,
+            ChecklistUpdatedEvent(
+                step=step_num,
+                added_ids=[int(x) for x in info.get("added_ids") or []],
+                kept_ids=[int(x) for x in info.get("kept_ids") or []],
+                dropped_ids=[int(x) for x in info.get("dropped_ids") or []],
+                reopened_ids=[int(x) for x in info.get("reopened_ids") or []],
+            ),
+        )
+    metrics["items_total"] = int(metrics.get("items_total", 0)) + len(info.get("added_ids") or [])
+    metrics["items_dropped_by_manager"] = int(metrics.get("items_dropped_by_manager", 0)) + len(
+        info.get("dropped_ids") or []
+    )
+    metrics["false_ticks"] = int(metrics.get("false_ticks", 0)) + int(info.get("false_ticks", 0))
+    for item_id, reject_reason in info.get("rejected") or []:
+        metrics["tick_rule_rejected"] = int(metrics.get("tick_rule_rejected", 0)) + 1
+        _emit_event(
+            agent,
+            TickRuleRejectedEvent(step=step_num, item_id=int(item_id), reason=str(reject_reason)),
+        )
+
+    action = _direct_action_from_decision(dec)
+    if action is not None:
+        _execute_manager_direct_action(
+            agent,
+            state=state,
+            screen=screen,
+            action=action,
+            step_num=step_num,
+            obs_ms=obs_ms,
+            decide_ms=decide_ms,
+            server_ms=server_ms,
+            llm_in_tok=int(getattr(dec, "input_tokens", 0) or 0),
+            llm_out_tok=int(getattr(dec, "output_tokens", 0) or 0),
+            shot_path=shot_path,
+        )
+        metrics["llm_executor_steps"] = int(metrics.get("llm_executor_steps", 0)) + 1
+        _sleep_after_execution(agent, screen, action)
+        return _ChecklistManagerResult(acted=True, updated=bool(info.get("changed")))
+    return _ChecklistManagerResult(updated=bool(info.get("changed")))
+
+
+def _try_build_simple_checklist_for_agent(
+    agent: HarmonyMobileJevAgent,
+    state: RunState,
+    screen: NormalizedScreen,
+) -> list[PlanStep] | None:
+    names = extract_target_app_names(state.goal)
+    if len(names) != 1 or not state.installed_apps:
+        return None
+    target = resolve_target_app_bundle(
+        agent.driver, names[0], state.installed_apps, allow_device_scan=False
+    )
+    if not target:
+        return None
+    return try_build_simple_checklist(
+        state.goal,
+        screen=screen,
+        installed_apps=state.installed_apps,
+        initial_bundle=state.initial_bundle,
+        target_bundle=target,
+    )
+
+
+def _checklist_input_text(item: PlanStep, state: RunState) -> str | None:
+    rule = item.tick_rule if isinstance(item.tick_rule, dict) else None
+    if rule is not None and rule.get("type") == "input_filled":
+        text = str(rule.get("text") or "").strip()
+        if text:
+            return text
+    return state.pending_input_text or extract_input_text_from_goal(item.intent)
+
+
+def _checklist_gate_reason(
+    agent: HarmonyMobileJevAgent,
+    state: RunState,
+    screen: NormalizedScreen,
+    item: PlanStep,
+) -> str | None:
+    del agent
+    has_interactive = any((el.clickable or el.editable) for el in screen.elements)
+    if screen.needs_visual_fallback or not has_interactive:
+        return "blind_spot"
+    if item.attempts >= item.step_budget:
+        return "item_budget_exhausted"
+    if item.id in state.item_llm_owned:
+        return "item_manager_owned"
+    if state.unchanged_streak >= 2 or _fingerprint_cycle(state, screen):
+        return "no_progress"
+    return None
+
+
+def _note_item_escalation(
+    state: RunState, item: PlanStep | None, reason: str
+) -> tuple[int, int, bool]:
+    metrics = state.metrics
+    esc_map = metrics.setdefault("escalations", {})
+    if isinstance(esc_map, dict):
+        esc_map[reason] = int(esc_map.get(reason, 0)) + 1
+    if item is None:
+        return 0, 0, False
+    e_cnt = int(state.item_escalations.get(item.id, 0)) + 1
+    t_cnt = int(state.item_manager_turns.get(item.id, 0)) + 1
+    state.item_escalations[item.id] = e_cnt
+    state.item_manager_turns[item.id] = t_cnt
+    owned = e_cnt >= _MAX_ITEM_ESCALATIONS or t_cnt >= _MAX_ITEM_MANAGER_TURNS
+    if owned:
+        state.item_llm_owned.add(item.id)
+    return e_cnt, t_cnt, owned
+
+
+def _emit_jev_telemetry(
+    agent: HarmonyMobileJevAgent,
+    state: RunState,
+    screen: NormalizedScreen,
+    decision: BackendDecision,
+    step_num: int,
+    subgoal: str,
+    input_text: str | None,
+) -> None:
+    selected_el = (
+        screen.find_by_index(decision.action.target_index)
+        if decision.action is not None and decision.action.target_index is not None
+        else None
+    )
+    selected_label = (
+        selected_el.to_jev_label(max_text_len=18) if selected_el is not None else decision.selected_label
+    )
+    _emit_event(
+        agent,
+        JevResponseEvent(
+            step=step_num,
+            action=decision.raw_action.get("action", "")
+            if decision.raw_action
+            else (decision.action.action.value if decision.action else ""),
+            target=str(decision.action.target_index)
+            if decision.action is not None and decision.action.target_index is not None
+            else "",
+            confidence=float(decision.confidence),
+            abstain=bool(decision.abstain),
+            abstain_reason=decision.abstain_reason,
+            selected_label=selected_label,
+            latency_ms=float(decision.latency_ms),
+            model="jev",
+            input_tokens=int(decision.jev_tokens),
+            server_latency_ms=decision.server_latency_ms,
+        ),
+    )
+    state.jev_records.append(
+        {
+            "step": step_num,
+            "goal": state.goal,
+            "subgoal": subgoal,
+            "input_text": input_text,
+            "foreground": screen.foreground_bundle,
+            "request_id": uuid.uuid4().hex[:10],
+            "jev_action": decision.raw_action.get("action", "")
+            if decision.raw_action
+            else (decision.action.action.value if decision.action else ""),
+            "jev_target": decision.action.target_index if decision.action else None,
+            "selected_label": selected_label,
+            "confidence": float(decision.confidence),
+            "abstain": bool(decision.abstain),
+            "abstain_reason": decision.abstain_reason,
+            "error": decision.error,
+            "latency_ms": decision.latency_ms,
+            "jev_tokens": decision.jev_tokens,
+        }
+    )
+
+
+def _run_checklist_step(
+    agent: HarmonyMobileJevAgent,
+    *,
+    state: RunState,
+    screen: NormalizedScreen,
+    shot_path: str | None,
+    step_num: int,
+    obs_ms: float,
+) -> tuple[bool, bool, str]:
+    """Run one checklist-mode step. Returns `(finished, success, stop_reason)`."""
+    metrics = state.metrics
+
+    for rec in tick_due_items(state, screen):
+        metrics["items_ticked_by_rule"] = int(metrics.get("items_ticked_by_rule", 0)) + 1
+        _emit_event(
+            agent,
+            ChecklistItemTickedEvent(
+                step=step_num,
+                item_id=int(rec["item_id"]),
+                rule_type=str(rec["rule_type"]),
+                evidence=str(rec["evidence"]),
+            ),
+        )
+    append_observed_texts(state, screen)
+
+    manager_called = False
+
+    # ---- 1. Ensure a checklist exists
+    if not state.steps_plan:
+        built = _try_build_simple_checklist_for_agent(agent, state, screen)
+        if built:
+            state.steps_plan = built
+            metrics["items_total"] = int(metrics.get("items_total", 0)) + len(built)
+            _emit_event(
+                agent,
+                ChecklistCreatedEvent(step=step_num, items=checklist_items_payload(built)),
+            )
+        else:
+            manager_called = True
+            res = _manager_turn_checklist(
+                agent,
+                state=state,
+                screen=screen,
+                shot_path=shot_path,
+                step_num=step_num,
+                obs_ms=obs_ms,
+                reason="init",
+                item=None,
+            )
+            if res.finished:
+                return True, res.success, res.stop_reason
+            if res.acted:
+                return False, False, ""
+            if not state.steps_plan:
+                return True, False, "manager_init_failed"
+
+    while True:
+        unfinished = [it for it in state.steps_plan if it.status not in {"done", "skipped"}]
+        if not unfinished:
+            if (
+                state.final_review_calls == 0
+                and int(metrics.get("llm_manager_calls", 0)) == 0
+                and any(it.status == "done" for it in state.steps_plan)
+                and all(
+                    isinstance(it.tick_rule, dict) and bool(it.tick_rule.get("type"))
+                    for it in state.steps_plan
+                    if it.status == "done"
+                )
+            ):
+                # Pure simple-checklist task: every item ticked by a closed rule and the
+                # Manager was never consulted -> no extra LLM call.
+                return True, True, "goal_completed"
+            if manager_called or state.final_review_calls >= _MAX_FINAL_REVIEW_CALLS:
+                return True, False, "final_review_exhausted"
+            state.final_review_calls += 1
+            manager_called = True
+            res = _manager_turn_checklist(
+                agent,
+                state=state,
+                screen=screen,
+                shot_path=shot_path,
+                step_num=step_num,
+                obs_ms=obs_ms,
+                reason="final_review",
+                item=None,
+            )
+            if res.finished:
+                return True, res.success, res.stop_reason
+            if res.acted:
+                return False, False, ""
+            if any(it.status not in {"done", "skipped"} for it in state.steps_plan):
+                continue
+            return True, False, "manager_review_unresolved"
+
+        current = unfinished[0]
+        if current.status == "pending":
+            current.status = "in_progress"
+            current.activated_at_step = step_num
+            current.tick_baseline_fp = screen.fingerprint
+            current.tick_baseline_sig = compute_page_signature(screen)
+            # The newly activated item may already be satisfied on this screen
+            # (e.g. a later "arrived at page" rule) -> tick it immediately.
+            for rec in tick_due_items(state, screen):
+                metrics["items_ticked_by_rule"] = int(metrics.get("items_ticked_by_rule", 0)) + 1
+                _emit_event(
+                    agent,
+                    ChecklistItemTickedEvent(
+                        step=step_num,
+                        item_id=int(rec["item_id"]),
+                        rule_type=str(rec["rule_type"]),
+                        evidence=str(rec["evidence"]),
+                    ),
+                )
+            if current.status == "done":
+                continue
+        state.current_subgoal = current.intent
+
+        gate_reason = _checklist_gate_reason(agent, state, screen, current)
+        if gate_reason:
+            if manager_called:
+                return False, False, ""
+            manager_called = True
+            e_cnt, _t_cnt, owned = _note_item_escalation(state, current, gate_reason)
+            _emit_event(
+                agent,
+                ChecklistItemEscalatedEvent(
+                    step=step_num,
+                    item_id=current.id,
+                    reason=gate_reason,
+                    attempts=current.attempts,
+                    escalations=e_cnt,
+                    owned=owned,
+                ),
+            )
+            prev_id = current.id
+            res = _manager_turn_checklist(
+                agent,
+                state=state,
+                screen=screen,
+                shot_path=shot_path,
+                step_num=step_num,
+                obs_ms=obs_ms,
+                reason=gate_reason,
+                item=current,
+            )
+            if res.finished:
+                return True, res.success, res.stop_reason
+            if res.acted:
+                return False, False, ""
+            nxt = [it for it in state.steps_plan if it.status not in {"done", "skipped"}]
+            if nxt and nxt[0].id != prev_id and nxt[0].id not in state.item_llm_owned:
+                continue
+            return False, False, ""
+
+        # ---- Jev single-action executor
+        input_text = _checklist_input_text(current, state)
+        _emit_event(
+            agent,
+            ExecutorInputEvent(
+                step=step_num,
+                current_subgoal=current.intent,
+                backend=state.active_backend,
+            ),
+        )
+        decision = _run_executor_backend(
+            agent,
+            state=state,
+            screen=screen,
+            subgoal=current.intent,
+            input_text=input_text,
+            step_num=step_num,
+            shot_path=shot_path,
+        )
+        if decision.backend == "jev":
+            _emit_jev_telemetry(agent, state, screen, decision, step_num, current.intent, input_text)
+            metrics["jev_ms"] = float(metrics.get("jev_ms", 0.0)) + float(decision.latency_ms or 0.0)
+        else:
+            metrics["llm_ms"] = float(metrics.get("llm_ms", 0.0)) + float(decision.latency_ms or 0.0)
+        state.total_jev_tokens += int(decision.jev_tokens)
+        if decision.backend == "llm":
+            state.total_llm_tokens += int(decision.llm_input_tokens) + int(decision.llm_output_tokens)
+
+        escalation_reason: str | None = None
+        action = decision.action
+        if decision.abstain or action is None:
+            escalation_reason = decision.abstain_reason or (
+                "jev_error" if decision.error else "no_action"
+            )
+        if escalation_reason is None and action is not None and decision.backend == "jev":
+            mismatch = should_block_mismatch(current, decision, screen)
+            if mismatch:
+                chosen_el = (
+                    screen.find_by_index(action.target_index)
+                    if action.target_index is not None
+                    else None
+                )
+                chosen_label = chosen_el.to_jev_label(max_text_len=18) if chosen_el is not None else ""
+                m_obj = _CHECKLIST_MATCH_COUNT_RE.search(mismatch)
+                matched_n = (
+                    len([x for x in m_obj.group(1).split(",") if x.strip()]) if m_obj else 0
+                )
+                _emit_event(
+                    agent,
+                    MismatchBlockedEvent(
+                        step=step_num,
+                        item_id=current.id,
+                        chosen_index=action.target_index,
+                        chosen_label=chosen_label,
+                        matched_candidates=matched_n,
+                    ),
+                )
+                escalation_reason = "mismatch_blocked"
+        if escalation_reason is None and action is not None:
+            matched, keyword, target_label = match_dangerous_action(
+                action, screen, getattr(agent, "danger_keywords", ())
+            )
+            if matched:
+                policy = str(getattr(agent, "danger_policy", "block") or "block")
+                _emit_event(
+                    agent,
+                    DangerBlockedEvent(
+                        step=step_num,
+                        item_id=current.id,
+                        policy=policy,
+                        keyword=keyword,
+                        target_label=target_label,
+                    ),
+                )
+                if policy == "block" and decision.backend == "jev":
+                    escalation_reason = "danger_blocked"
+
+        if escalation_reason is not None:
+            current.attempts += 1
+            e_cnt, _t_cnt, owned = _note_item_escalation(state, current, escalation_reason)
+            _emit_event(
+                agent,
+                ChecklistItemEscalatedEvent(
+                    step=step_num,
+                    item_id=current.id,
+                    reason=escalation_reason,
+                    attempts=current.attempts,
+                    escalations=e_cnt,
+                    owned=owned,
+                ),
+            )
+            if manager_called:
+                # This step already used its single Manager turn (e.g. init); the
+                # escalation is recorded and the next step will route it to Manager.
+                return False, False, ""
+            manager_called = True
+            prev_id = current.id
+            res = _manager_turn_checklist(
+                agent,
+                state=state,
+                screen=screen,
+                shot_path=shot_path,
+                step_num=step_num,
+                obs_ms=obs_ms,
+                reason=escalation_reason,
+                item=current,
+            )
+            if res.finished:
+                return True, res.success, res.stop_reason
+            if res.acted:
+                return False, False, ""
+            nxt = [it for it in state.steps_plan if it.status not in {"done", "skipped"}]
+            if nxt and nxt[0].id != prev_id and nxt[0].id not in state.item_llm_owned:
+                continue
+            return False, False, ""
+
+        assert action is not None
+        _emit_event(
+            agent,
+            ExecutorActionEvent(
+                step=step_num,
+                action_json=action.to_dict(),
+                thought=decision.thought,
+                description=decision.description or describe_action_for_ledger(action, screen),
+                backend=decision.backend,
+            ),
+        )
+        trace = _execute_backend_decision(
+            agent,
+            state=state,
+            screen=screen,
+            decision=decision,
+            step_num=step_num,
+            obs_ms=obs_ms,
+            shot_path=shot_path,
+        )
+        if state.jev_records and state.jev_records[-1].get("step") == step_num:
+            state.jev_records[-1]["executed"] = bool(trace.executed)
+            state.jev_records[-1]["exec_result"] = trace.error or (
+                "ok" if trace.executed else "failed"
+            )
+        _emit_event(
+            agent,
+            ExecutorResultEvent(
+                step=step_num,
+                action=action.to_dict(),
+                outcome=bool(trace.executed and not trace.error),
+                error=str(trace.error or decision.error or decision.abstain_reason or ""),
+                summary=trace.target_label or decision.description,
+                backend=decision.backend,
+            ),
+        )
+        if decision.backend == "jev":
+            metrics["jev_steps"] = int(metrics.get("jev_steps", 0)) + 1
+            current.attempts += 1
+        else:
+            metrics["llm_executor_steps"] = int(metrics.get("llm_executor_steps", 0)) + 1
+        _maybe_trip_circuit_breaker(agent, state=state, step_num=step_num, decision=decision)
+        _sleep_after_execution(agent, screen, action)
+        return False, False, ""
+
+
+def _run_checklist_loop(agent: HarmonyMobileJevAgent, *, state: RunState) -> RunResult:
+    """Checklist-driven Manager–Jev loop with Jev multi-step execution between Manager calls."""
+    success = False
+    stop_reason = "max_steps_reached"
+    metrics = state.metrics if state.metrics else _init_checklist_metrics()
+    state.metrics = metrics
+    for step_num in range(1, agent.max_steps + 1):
+        try:
+            screen, shot_path, obs_ms = _observe_screen(agent, step_num)
+        except Exception as exc:
+            _emit_event(agent, ErrorEvent(step=step_num, scope="observe", error=str(exc)[:200]))
+            stop_reason = "observe_error"
+            break
+        state.step_number = step_num
+        metrics["steps_total"] = int(metrics.get("steps_total", 0)) + 1
+        metrics["observe_ms"] = float(metrics.get("observe_ms", 0.0)) + float(obs_ms)
+        state.visited_fps.add(screen.fingerprint)
+        if state.nav_guard is not None:
+            state.nav_guard.observe(screen)
+        if state.steps:
+            state.unchanged_streak = (
+                state.unchanged_streak + 1
+                if state.steps[-1].screen_fingerprint == screen.fingerprint
+                else 0
+            )
+        else:
+            state.unchanged_streak = 0
+        diff = compare_screens(state.current_screen, screen)
+        state.previous_screen = state.current_screen
+        state.current_screen = screen
+        _emit_event(
+            agent,
+            UIStateDiffEvent(
+                step=step_num,
+                bundle=screen.foreground_bundle,
+                fingerprint=screen.fingerprint,
+                added=list(diff.get("added") or []),
+                removed=list(diff.get("removed") or []),
+                changed=list(diff.get("changed") or []),
+            ),
+        )
+        agent._emit("step_start", step=step_num, max_steps=agent.max_steps, screen=screen)
+        if screen.sanitizer_alerts:
+            agent._emit("sanitizer_alert", step=step_num, alerts=screen.sanitizer_alerts)
+
+        finished, ok, reason = _run_checklist_step(
+            agent,
+            state=state,
+            screen=screen,
+            shot_path=shot_path,
+            step_num=step_num,
+            obs_ms=obs_ms,
+        )
+        if finished:
+            success = ok
+            stop_reason = reason
+            break
+    else:
+        _emit_event(
+            agent,
+            StepBudgetExhaustedEvent(step=agent.max_steps, max_steps=agent.max_steps),
+        )
+    return _finalize_result(agent, state=state, success=success, stop_reason=stop_reason)
 
 
 def _finalize_result(
@@ -815,6 +1606,22 @@ def _finalize_result(
         if state.plan
         else []
     )
+    metrics_out: dict[str, Any] = {}
+    if state.metrics:
+        metrics_out = dict(state.metrics)
+        if "escalations" in metrics_out and isinstance(metrics_out["escalations"], dict):
+            metrics_out["escalations"] = dict(metrics_out["escalations"])
+        if state.metrics.get("mode") == "manager_checklist":
+            metrics_out["missed_ticks"] = sum(
+                1
+                for it in state.steps_plan
+                if it.status != "done" and it.id not in state.item_dropped_ids
+            )
+            metrics_out["jev_only_success"] = bool(
+                success
+                and int(metrics_out.get("llm_manager_calls", 0)) == 0
+                and int(metrics_out.get("llm_executor_steps", 0)) == 0
+            )
     result = RunResult(
         mode="goal",
         brain=agent.brain,
@@ -830,6 +1637,7 @@ def _finalize_result(
         plan_events=list(state.plan_events),
         final_plan=final_plan,
         memory_snapshot=state.memory.snapshot(),
+        metrics=metrics_out,
     )
     if agent.trace_dir is not None:
         write_run_artifacts(result, agent.trace_dir)
@@ -895,6 +1703,8 @@ def run_manager_loop(
             execution_arch="manager",
         ),
     )
+    if state.checklist_mode:
+        return _run_checklist_loop(agent, state=state)
 
     success = False
     stop_reason = "max_steps_reached"

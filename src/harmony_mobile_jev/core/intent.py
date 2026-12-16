@@ -492,3 +492,59 @@ def needs_llm_plan(goal: str, target_app_names: list[str] | None = None) -> bool
     if _NEEDS_PLAN_CUE_RE.search(goal):
         return True
     return sum(1 for pat in _CONSTRAINT_GROUPS if pat.search(goal)) >= 2
+
+
+_QUOTED_TARGET_RE = re.compile(r'["“「『]([^"”」』]{1,24})["”」』]')
+_MONTH_DAY_TARGET_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?")
+
+
+def extract_target_literals(text: str) -> list[str]:
+    """Extract explicit literal targets (quoted tokens, or day-of-month from dates) from an instruction.
+
+    Used only as an optional safety guard / candidate-retention aid: quoted fragments take
+    priority; otherwise a `12月25日`-style date yields its day token (`25`). Returns []
+    when the instruction has no explicit literal.
+    """
+    if not text:
+        return []
+    tokens: list[str] = []
+    for match in _QUOTED_TARGET_RE.finditer(text):
+        clean = re.sub(r"\s+", " ", match.group(1)).strip()
+        if clean and clean not in tokens:
+            tokens.append(clean)
+    if tokens:
+        return tokens
+    for match in _MONTH_DAY_TARGET_RE.finditer(text):
+        day = match.group(2).lstrip("0") or "0"
+        if day and day not in tokens:
+            tokens.append(day)
+    return tokens
+
+
+def _literal_fragments(literal: str) -> list[str]:
+    parts = re.findall(r"[a-zA-Z0-9]+|[\u4e00-\u9fff]{2,}", literal.lower())
+    return [p for p in parts if p]
+
+
+def literal_matches_text(literal: str, text: str) -> bool:
+    """Loose, boundary-aware match of an extracted literal against candidate text.
+
+    Examples:
+    - literal `"圣诞节, 25"` matches label `"圣诞节入住, 25"` (fragments `圣诞节` + `25`)
+    - literal `"25"` matches `"圣诞节入住, 25"` / `"12.25"` but NOT `"立减125"`
+    """
+    if not literal or not text:
+        return False
+    hay = text.lower()
+    lit = literal.lower().strip()
+    if lit.isdigit():
+        return bool(re.search(rf"(?<!\d){re.escape(lit)}(?!\d)", hay))
+    if lit and lit in hay:
+        return True
+    for frag in _literal_fragments(lit):
+        if frag.isdigit():
+            if re.search(rf"(?<!\d){re.escape(frag)}(?!\d)", hay):
+                return True
+        elif len(frag) >= 2 and frag in hay:
+            return True
+    return False

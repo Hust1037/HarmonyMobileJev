@@ -80,6 +80,8 @@ class LLMDecision:
     answer: str = ""
     request_accomplished: bool = False
     input_text: str | None = None
+    checklist: list[dict[str, Any]] | None = None
+    reopen_ids: list[int] = field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
     latency_ms: float = 0.0
@@ -116,6 +118,9 @@ class LLMClient(Protocol):
         error_history: list[str] | None = None,
         pending_user_messages: list[str] | None = None,
         backend_note: str = "",
+        checklist_mode: bool = False,
+        checklist_text: str = "",
+        escalation_note: str = "",
     ) -> LLMDecision:
         ...
 
@@ -369,6 +374,9 @@ class GenerativeLLMClient:
         error_history: list[str] | None = None,
         pending_user_messages: list[str] | None = None,
         backend_note: str = "",
+        checklist_mode: bool = False,
+        checklist_text: str = "",
+        escalation_note: str = "",
     ) -> LLMDecision:
         if manager_protocol:
             return self._decide_manager(
@@ -391,6 +399,9 @@ class GenerativeLLMClient:
                 error_history=error_history,
                 pending_user_messages=pending_user_messages,
                 backend_note=backend_note,
+                checklist_mode=checklist_mode,
+                checklist_text=checklist_text,
+                escalation_note=escalation_note,
             )
         has_plan = bool(plan_steps)
         sys_prompt = _build_system_prompt(
@@ -549,9 +560,14 @@ class GenerativeLLMClient:
         error_history: list[str] | None = None,
         pending_user_messages: list[str] | None = None,
         backend_note: str = "",
+        checklist_mode: bool = False,
+        checklist_text: str = "",
+        escalation_note: str = "",
     ) -> LLMDecision:
         """Mobilerun-aligned Manager decision protocol (plan/subgoal/finish/direct action)."""
-        sys_prompt = _build_manager_system_prompt(mode, backend_note=backend_note)
+        sys_prompt = _build_manager_system_prompt(
+            mode, backend_note=backend_note, checklist_mode=checklist_mode
+        )
         user_prompt = _build_manager_user_prompt(
             goal=goal,
             screen_state=screen_state,
@@ -569,6 +585,8 @@ class GenerativeLLMClient:
             pending_messages=pending_user_messages,
             backend_note=backend_note,
             max_context_chars=max_context_chars,
+            checklist_text=checklist_text,
+            escalation_note=escalation_note,
         )
         valid_indices = extract_valid_screen_indices(screen_state)
         max_tokens = 900
@@ -587,7 +605,7 @@ class GenerativeLLMClient:
                 "\n\n[No-Vision] No screenshot attached; do NOT output `tap_xy`. "
                 "Use visible indices or deterministic actions."
             )
-        tool_spec = build_manager_tool()
+        tool_spec = build_manager_tool(checklist_mode=checklist_mode)
         t0 = time.perf_counter()
         raw_text = ""
         total_in_tok = 0
@@ -621,6 +639,7 @@ class GenerativeLLMClient:
                     valid_indices=valid_indices,
                     allow_tap_xy=allow_tap_xy,
                     mode=mode,
+                    checklist_mode=checklist_mode,
                 )
                 break
             except (json.JSONDecodeError, OutputValidationError, ValueError) as exc:
@@ -648,6 +667,8 @@ class GenerativeLLMClient:
             answer=sanitized["answer"],
             request_accomplished=sanitized["request_accomplished"],
             input_text=sanitized["input_text"],
+            checklist=sanitized.get("checklist"),
+            reopen_ids=list(sanitized.get("reopen_ids") or []),
             input_tokens=total_in_tok,
             output_tokens=total_out_tok,
             latency_ms=latency_ms,

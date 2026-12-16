@@ -495,6 +495,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         auto_launch_app=not is_mock,
         context_window=_resolve_context_window(args),
         execution_arch=getattr(args, "arch", None),
+        checklist_mode=getattr(args, "checklist", None),
     )
     session = HarmonyChatSession(agent=agent)
     if getattr(args, "fresh", False):
@@ -629,6 +630,12 @@ def build_parser() -> argparse.ArgumentParser:
             type=float,
             default=_default_hybrid_conf(),
             help="旧 legacy hybrid 模式的 Jev 升级阈值（新 Manager 循环下保留兼容参数）",
+        )
+        p.add_argument(
+            "--checklist",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="启用清单模式：封闭打勾规则 + Jev 多步执行（默认读取 HMJEV_CHECKLIST_MODE）",
         )
         p.add_argument(
             "--context-window",

@@ -23,7 +23,7 @@ from ..cognition.criteria import (
 from ..cognition.jev_client import JevClientError, make_choice
 from ..cognition.llm_client import LLMClientError
 from ..cognition.router import ProgressWatchdog
-from ..core.intent import extract_input_text_from_goal
+from ..core.intent import extract_input_text_from_goal, extract_target_literals, literal_matches_text
 from ..core.models import ActionType, AgentAction, NormalizedScreen
 
 if TYPE_CHECKING:
@@ -131,6 +131,18 @@ class JevBackend:
             compact=True,
             query_subject=input_text or "",
         )
+
+        literal_tokens = extract_target_literals(subgoal)
+        if literal_tokens and interactive_criteria and not need_input:
+            label_blob = " ".join(interactive_criteria.values())
+            if not any(literal_matches_text(tok, label_blob) for tok in literal_tokens):
+                return BackendDecision(
+                    backend=self.name,
+                    abstain=True,
+                    abstain_reason="literal_not_in_candidates",
+                    confidence=0.0,
+                    latency_ms=max(0.0, datetime_ms() - served),
+                )
 
         action_criteria: dict[str, str] = {}
         if interactive_criteria:

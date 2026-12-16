@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..cognition.planner import PlanStep
 from ..cognition.router import WorkingMemory
 from ..core.models import NormalizedScreen, StepTrace
 from ..execution.guard import NavigationGuard
@@ -60,6 +61,17 @@ class RunState:
     # --- External user messages (in-flight intervention) ---
     pending_user_messages: list[dict[str, str]] = field(default_factory=list)
 
+    # --- Checklist mode (Manager checklist + Jev multi-step) state ---
+    checklist_mode: bool = False
+    initial_bundle: str = ""
+    steps_plan: list[PlanStep] = field(default_factory=list)
+    final_review_calls: int = 0
+    item_escalations: dict[int, int] = field(default_factory=dict)
+    item_manager_turns: dict[int, int] = field(default_factory=dict)
+    item_llm_owned: set[int] = field(default_factory=set)
+    item_dropped_ids: set[int] = field(default_factory=set)
+    observed_texts: list[str] = field(default_factory=list)
+
     # --- Telemetry ---
     session_summary: str = ""
     total_jev_tokens: int = 0
@@ -67,6 +79,7 @@ class RunState:
     plan_events: list[dict[str, Any]] = field(default_factory=list)
     jev_records: list[dict[str, Any]] = field(default_factory=list)
     backend_switches: list[dict[str, Any]] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
 
     @property
     def step_count(self) -> int:

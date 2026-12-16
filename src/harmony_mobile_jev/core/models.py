@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -393,7 +393,43 @@ class NormalizedScreen:
             # Reserve slots for top headers and bottom summary text so dense screens stay readable
             static_reserve = min(len(static_ctx), max(0, max_elements // 6)) if static_ctx else 0
             interactive_cap = max(1, max_elements - static_reserve)
-            selected = _pick_head_mid_tail(interactive, interactive_cap)
+
+            def _has_digits(el: UIElement) -> bool:
+                return bool(re.search(r"\d", f"{el.text} {el.description}"))
+
+            def _is_state_control(el: UIElement) -> bool:
+                return bool(el.selected or el.checked or el.editable)
+
+            state_els = [el for el in interactive if _is_state_control(el)]
+            digit_els = [el for el in interactive if not _is_state_control(el) and _has_digits(el)]
+            rest_els = [
+                el for el in interactive
+                if not _is_state_control(el) and not _has_digits(el)
+            ]
+            hard_budget = min(len(state_els), max(1, interactive_cap // 2)) if state_els else 0
+            rest_quota = max(1, interactive_cap // 4) if rest_els else 0
+            digit_budget = (
+                min(len(digit_els), max(0, interactive_cap - hard_budget - rest_quota))
+                if digit_els
+                else 0
+            )
+            selected: list[UIElement] = []
+            if state_els and hard_budget > 0:
+                selected.extend(_pick_head_mid_tail(state_els, hard_budget))
+            if digit_els and digit_budget > 0:
+                selected.extend(_pick_head_mid_tail(digit_els, digit_budget))
+            seen_selected = {el.index for el in selected}
+            remaining = max(0, interactive_cap - len(selected))
+            if remaining > 0:
+                others = [el for el in rest_els if el.index not in seen_selected]
+                selected.extend(_pick_head_mid_tail(others, remaining))
+                if len(selected) < interactive_cap:
+                    extra = [
+                        el for el in interactive
+                        if el.index not in {e.index for e in selected}
+                    ]
+                    selected.extend(_pick_head_mid_tail(extra, interactive_cap - len(selected)))
+            selected = selected[:interactive_cap]
             chosen_ids = {el.index for el in selected}
             for el in _pick_head_mid_tail(static_ctx, max_elements - len(selected)):
                 if len(selected) >= max_elements:
@@ -682,6 +718,7 @@ class RunResult:
     plan_events: list[dict[str, Any]] = field(default_factory=list)
     final_plan: list[dict[str, Any]] = field(default_factory=list)
     memory_snapshot: list[str] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         out = {
@@ -707,6 +744,8 @@ class RunResult:
             out["memory"] = self.memory_snapshot
         if self.plan_events:
             out["plan_events"] = self.plan_events
+        if self.metrics:
+            out["metrics"] = self.metrics
         return out
 
 

@@ -517,6 +517,52 @@ class TestUiNormalizer(unittest.TestCase):
         scr_web = normalize_harmony_layout(web_shell)
         self.assertTrue(scr_web.needs_visual_fallback)
 
+    def test_z_order_5pt_occlusion_cross_window_and_85pct_shell(self) -> None:
+        same_win = {
+            "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2844]"},
+            "children": [
+                {
+                    "attributes": {"type": "Row", "clickable": True, "bounds": "[100,220][500,320]"},
+                    "children": [
+                        {"attributes": {"type": "Button", "text": "顶部按钮", "clickable": True, "bounds": "[105,225][495,315]"}, "children": []}
+                    ],
+                },
+                # Small corner badge later in Z-order should NOT occlude 顶部按钮
+                {"attributes": {"type": "Button", "text": "热卖", "clickable": True, "bounds": "[105,225][190,260]"}, "children": []},
+                {"attributes": {"type": "Button", "text": "被盖卡片", "clickable": True, "bounds": "[80,1200][1180,1450]"}, "children": []},
+                {
+                    "attributes": {"type": "Column", "clickable": False, "bounds": "[0,1000][1260,2700]"},
+                    "children": [
+                        {"attributes": {"type": "Text", "text": "确认条件", "bounds": "[80,1060][400,1140]"}, "children": []},
+                        {"attributes": {"type": "Button", "text": "弹窗确定", "clickable": True, "bounds": "[680,2480][1180,2600]"}, "children": []},
+                        {"attributes": {"type": "Button", "text": "弹窗取消", "clickable": True, "bounds": "[80,2480][580,2600]"}, "children": []},
+                    ],
+                },
+            ],
+        }
+        scr = normalize_harmony_layout(same_win)
+        texts = [e.text for e in scr.elements]
+        self.assertIn("顶部按钮", texts)
+        self.assertIn("弹窗确定", texts)
+        self.assertNotIn("被盖卡片", texts)
+        self.assertFalse(any(e.node_type == "Row" and not e.text for e in scr.elements))
+
+        cross_win = {
+            "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2844]"},
+            "children": [
+                {"attributes": {"type": "Button", "text": "底层顶部", "bundleName": "com.demo.app", "hostWindowId": "10", "clickable": True, "bounds": "[80,240][500,340]"}, "children": []},
+                {"attributes": {"type": "Button", "text": "底层被遮", "bundleName": "com.demo.app", "hostWindowId": "10", "clickable": True, "bounds": "[160,2020][1100,2180]"}, "children": []},
+                {"attributes": {"type": "Text", "text": "是否允许访问剪贴板", "bundleName": "com.huawei.permissionmanager", "hostWindowId": "20", "bounds": "[120,1850][1140,1960]"}, "children": []},
+                {"attributes": {"type": "Button", "text": "拒绝", "bundleName": "com.huawei.permissionmanager", "hostWindowId": "20", "clickable": True, "bounds": "[120,2220][580,2360]"}, "children": []},
+                {"attributes": {"type": "Button", "text": "允许", "bundleName": "com.huawei.permissionmanager", "hostWindowId": "20", "clickable": True, "bounds": "[680,2220][1140,2360]"}, "children": []},
+            ],
+        }
+        cw = normalize_harmony_layout(cross_win)
+        cw_texts = [e.text for e in cw.elements]
+        self.assertIn("底层顶部", cw_texts)
+        self.assertIn("允许", cw_texts)
+        self.assertNotIn("底层被遮", cw_texts)
+
 
 if __name__ == "__main__":
     unittest.main()

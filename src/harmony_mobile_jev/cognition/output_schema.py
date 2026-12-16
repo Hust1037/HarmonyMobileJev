@@ -92,7 +92,7 @@ def extract_valid_screen_indices(screen_state: str) -> set[int]:
     return {int(m.group(1)) for m in _INDEX_LINE_RE.finditer(screen_state)}
 
 
-def build_manager_tool() -> dict[str, Any]:
+def build_manager_tool(checklist_mode: bool = False) -> dict[str, Any]:
     """Build native tool schema for the Mobilerun-aligned Manager protocol.
 
     Manager owns the rolling plan + finish decision and optionally emits a direct action.
@@ -135,6 +135,50 @@ def build_manager_tool() -> dict[str, Any]:
         "request_accomplished": {"type": "boolean"},
         "answer": {"type": "string"},
     }
+    if checklist_mode:
+        props["checklist"] = {
+            "type": "array",
+            "maxItems": 8,
+            "description": (
+                "Full remaining checklist entries (keep id + tick_rule of retained entries; "
+                "omit completed entries). Omit field to leave the checklist unchanged."
+            ),
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": ["integer", "null"]},
+                    "intent": {"type": "string"},
+                    "tick_rule": {
+                        "type": ["object", "null"],
+                        "properties": {
+                            "type": {
+                                "type": "string",
+                                "enum": [
+                                    "text_visible",
+                                    "state_flag",
+                                    "input_filled",
+                                    "app_visited",
+                                    "left_screen",
+                                ],
+                            },
+                            "text": {"type": ["string", "null"]},
+                            "flag": {"type": ["string", "null"]},
+                            "bundle": {"type": ["string", "null"]},
+                        },
+                        "required": ["type"],
+                        "additionalProperties": False,
+                    },
+                },
+                "required": ["intent"],
+                "additionalProperties": False,
+            },
+        }
+        props["reopen_ids"] = {
+            "type": "array",
+            "maxItems": 8,
+            "items": {"type": "integer"},
+            "description": "IDs of done entries whose tick rule was wrong; they are reopened for review.",
+        }
     return {
         "name": "emit_manager_decision",
         "description": (
@@ -156,6 +200,7 @@ def validate_and_sanitize_manager_response(
     valid_indices: set[int] | None = None,
     allow_tap_xy: bool = True,
     mode: str = "goal",
+    checklist_mode: bool = False,
 ) -> dict[str, Any]:
     """Validate the Manager protocol response; returns a normalized dict."""
     if not isinstance(parsed, dict):
@@ -171,6 +216,38 @@ def validate_and_sanitize_manager_response(
         subgoal = first_line[:160]
     input_text = parsed.get("input_text")
     input_text = str(input_text).strip()[:300] if input_text not in (None, "") else None
+
+    checklist: list[dict[str, Any]] | None = None
+    reopen_ids: list[int] = []
+    if checklist_mode:
+        raw_checklist = parsed.get("checklist")
+        if isinstance(raw_checklist, list):
+            checklist = []
+            for entry in raw_checklist[:8]:
+                if not isinstance(entry, dict):
+                    continue
+                cleaned_entry: dict[str, Any] = {}
+                raw_id = entry.get("id")
+                eid: int | None = None
+                if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
+                    eid = raw_id
+                elif isinstance(raw_id, str) and raw_id.strip().isdigit() and int(raw_id.strip()) > 0:
+                    eid = int(raw_id.strip())
+                cleaned_entry["id"] = eid
+                cleaned_entry["intent"] = re.sub(r"\s+", " ", str(entry.get("intent") or "").strip())[:140]
+                raw_rule = entry.get("tick_rule")
+                cleaned_entry["tick_rule"] = dict(raw_rule) if isinstance(raw_rule, dict) else None
+                checklist.append(cleaned_entry)
+        raw_reopen = parsed.get("reopen_ids")
+        if isinstance(raw_reopen, list):
+            for v in raw_reopen[:8]:
+                rid: int | None = None
+                if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                    rid = v
+                elif isinstance(v, str) and v.strip().isdigit() and int(v.strip()) > 0:
+                    rid = int(v.strip())
+                if rid is not None and rid not in reopen_ids:
+                    reopen_ids.append(rid)
 
     raw_act = str(parsed.get("action") or "").strip().upper()
     action: str | None = None
@@ -206,7 +283,8 @@ def validate_and_sanitize_manager_response(
 
     accomplished = bool(parsed.get("request_accomplished", False)) or raw_act == "DONE"
     answer = str(parsed.get("answer") or (reasoning if accomplished else "")).strip()[:800]
-    if not accomplished and action is None and not subgoal:
+    has_checklist_update = bool(checklist) or bool(reopen_ids)
+    if not accomplished and action is None and not subgoal and not (checklist_mode and has_checklist_update):
         raise OutputValidationError(
             "Manager must provide either a plan/current_subgoal for the executor, "
             "a direct action, or request_accomplished=true."
@@ -275,6 +353,8 @@ def validate_and_sanitize_manager_response(
         "request_accomplished": accomplished,
         "answer": answer,
         "audit_findings": findings,
+        "checklist": checklist if checklist_mode else None,
+        "reopen_ids": reopen_ids if checklist_mode else [],
     }
 
 

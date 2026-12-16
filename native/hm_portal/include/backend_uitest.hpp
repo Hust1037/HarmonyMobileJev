@@ -25,6 +25,7 @@ public:
 
     static bool run_local_shell(const std::string& cmd, std::string& out);
     static std::string shell_quote(const std::string& arg);
+    static bool extract_rpc_frame(std::string& rx_buf, std::string& frame_out, bool& fatal_err);
 
 private:
     int uitest_port_;
@@ -36,6 +37,8 @@ private:
     std::string driver_ref_ = "Driver#0";
     std::string capture_api_;  // "dumpLayout" or "captureLayout" if supported
     bool capture_supported_ = true;
+    bool driver_dump_supported_ = true;
+    bool prefer_driver_dump_ = false;
     uint64_t req_seq_ = 0;
     std::mutex mu_;
 

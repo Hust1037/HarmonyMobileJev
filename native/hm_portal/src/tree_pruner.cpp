@@ -153,6 +153,53 @@ bool contains_ci(const std::string& haystack, const char* needle) {
     return to_lower_ascii(haystack).find(needle) != std::string::npos;
 }
 
+bool is_modal_container_type(const std::string& t) {
+    if (t == "MenuItem") return false;
+    return contains_ci(t, "dialog") || contains_ci(t, "popup") ||
+           contains_ci(t, "modal") || contains_ci(t, "sheet") ||
+           contains_ci(t, "alert") || t == "Menu";
+}
+
+double max_visible_child_area_ratio(const JsonValue& node, const Bounds& parent_b) {
+    int64_t p_area = parent_b.area();
+    if (p_area <= 0) return 0.0;
+    const JsonArray* children = node.get("children") ? node.get("children")->as_array() : nullptr;
+    if (!children || children->empty()) return 0.0;
+    int64_t max_ch = 0;
+    for (const auto& ch : *children) {
+        if (!ch.is_object()) continue;
+        const JsonValue* cattrs = ch.get("attributes");
+        if (!cattrs || !cattrs->get_bool("visible", true)) continue;
+        Bounds cb;
+        int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        if (std::sscanf(cattrs->get_string("bounds").c_str(), " [ %d , %d ] [ %d , %d ] ", &x1, &y1, &x2, &y2) == 4) {
+            cb = {x1, y1, x2, y2};
+            if (cb.area() > max_ch) max_ch = cb.area();
+        }
+    }
+    return static_cast<double>(max_ch) / static_cast<double>(p_area);
+}
+
+bool is_5pt_occluded_by(const Bounds& target, const Bounds& occ) {
+    int w = target.width();
+    int h = target.height();
+    if (w <= 0 || h <= 0 || occ.width() <= 0 || occ.height() <= 0) return false;
+    int dx = (w > 2) ? std::min(8, std::max(1, w / 8)) : 0;
+    int dy = (h > 2) ? std::min(8, std::max(1, h / 8)) : 0;
+    int cx = target.center_x();
+    int cy = target.center_y();
+    auto inside = [&](int px, int py) {
+        return px >= occ.left && px <= occ.right && py >= occ.top && py <= occ.bottom;
+    };
+    bool center_hit = inside(cx, cy);
+    int hits = center_hit ? 1 : 0;
+    if (inside(target.left + dx, target.top + dy)) ++hits;
+    if (inside(target.right - dx, target.top + dy)) ++hits;
+    if (inside(target.left + dx, target.bottom - dy)) ++hits;
+    if (inside(target.right - dx, target.bottom - dy)) ++hits;
+    return hits == 5 || (center_hit && hits >= 3);
+}
+
 }  // namespace
 
 bool parse_harmony_bounds(const std::string& raw, Bounds& out) {
@@ -255,7 +302,15 @@ PortalState prune_arkui_tree(
     std::string inferred_ability;
 
     std::vector<PrunedElement> candidates;
+    std::vector<std::pair<int, int>> cand_spans;  // parallel DFS [pre_seq, post_seq]
     std::map<std::string, size_t> seen_bounds;  // "l,t,r,b" -> idx in candidates
+    struct OccBox {
+        Bounds bounds;
+        int pre_seq = 0;
+        std::string window_id;
+    };
+    std::vector<OccBox> same_window_occs;
+    int dfs_seq = 0;
 
     auto make_bkey = [](const Bounds& b) {
         return std::to_string(b.left) + "," + std::to_string(b.top) + "," +
@@ -264,6 +319,7 @@ PortalState prune_arkui_tree(
 
     auto walk = [&](auto& self, const JsonValue& node, bool inside_clickable_parent) -> void {
         if (!node.is_object()) return;
+        int pre_seq = ++dfs_seq;
         state.raw_nodes += 1;
         const JsonValue* attrs = node.get("attributes");
         if (!attrs || !attrs->is_object()) {
@@ -293,7 +349,9 @@ PortalState prune_arkui_tree(
         if (!attrs->get_bool("visible", true)) return;
         if (is_system_overlay_type(node_type)) return;
 
-        if (!raw_bundle.empty() && raw_bundle != "com.ohos.systemui" && raw_bundle != "com.huawei.shell_assistant" && !is_ime_bundle(raw_bundle)) {
+        if (!raw_bundle.empty() && raw_bundle != "com.ohos.systemui" &&
+            raw_bundle != "com.huawei.shell_assistant" &&
+            !contains_ci(raw_bundle, "permissionmanager") && !is_ime_bundle(raw_bundle)) {
             bundle_counts[raw_bundle] += 1;
             if (!raw_ability.empty() && !ability_by_bundle.count(raw_bundle)) {
                 ability_by_bundle[raw_bundle] = raw_ability;
@@ -349,9 +407,31 @@ PortalState prune_arkui_tree(
         bool has_children = children && !children->empty();
 
         bool is_interactive = enabled && (clickable || long_clickable || editable || scrollable);
+        int inter_desc_count = has_children ? count_interactive_descendants(node, 2) : 0;
+        double bounds_area_ratio = has_bounds ? (static_cast<double>(b.area()) / static_cast<double>(screen_area)) : 0.0;
+        bool own_semantic = !own_text.empty() || !desc.empty();
+        bool has_desc_text = false;
+        if (has_children && !own_semantic) {
+            std::vector<std::string> probe;
+            collect_descendant_text(node, probe, 1);
+            has_desc_text = !probe.empty();
+        }
+        // Generic actionable-wrapper rule (app/node-type agnostic) + 85% child-coverage outer shell stripping.
+        bool is_wrapper_container = is_interactive && !editable && has_children && inter_desc_count >= 1 &&
+            ((!own_semantic && (inter_desc_count >= 2 || bounds_area_ratio >= 0.35 ||
+                                (el_id.empty() && has_bounds && max_visible_child_area_ratio(node, b) >= 0.85))) ||
+             (inter_desc_count >= 2 && bounds_area_ratio >= 0.35));
+        if (is_interactive && !editable && !own_semantic && !has_desc_text && has_bounds &&
+            (bounds_area_ratio >= 0.08 ||
+             (has_children && b.width() >= static_cast<int>(state.screen_width * 0.85) &&
+              b.height() >= static_cast<int>(state.screen_height * 0.02)))) {
+            is_wrapper_container = true;
+        }
+        bool is_redundant_nested_target = inside_clickable_parent && !editable && !own_semantic &&
+            !is_clickable_hint_type(node_type) && !is_editable_type(node_type);
         bool hoisted = false;
         std::string eff_text = !own_text.empty() ? own_text : hint;
-        if (is_interactive && has_bounds && has_children) {
+        if (is_interactive && !is_wrapper_container && has_bounds && has_children) {
             if (eff_text.empty() && desc.empty()) {
                 std::vector<std::string> child_texts;
                 collect_descendant_text(node, child_texts, 12);
@@ -391,7 +471,8 @@ PortalState prune_arkui_tree(
 
         bool should_emit = false;
         int64_t replace_idx = -1;
-        if (has_bounds && (editable || (b.width() >= 12 && b.height() >= 12)) && !in_status_bar && !is_multi_tab && !is_multi_action) {
+        if (has_bounds && (editable || (b.width() >= 12 && b.height() >= 12)) && !in_status_bar && !is_multi_tab && !is_multi_action &&
+            !is_wrapper_container && !is_redundant_nested_target) {
             bool is_fullscreen = b.area() >= screen_area * 0.80 && !editable && is_layout_container_type(node_type);
             bool is_redundant_icon = inside_clickable_parent && node_type == "Image" && own_text.empty();
             bool is_unnamed_scroll = scrollable && !(clickable || long_clickable || editable) && eff_text.empty() && desc.empty();
@@ -413,8 +494,11 @@ PortalState prune_arkui_tree(
             }
         }
 
+        size_t emitted_idx = candidates.size();
+        bool tracked_emit = false;
         if (replace_idx >= 0 && has_bounds) {
-            auto& prev = candidates[static_cast<size_t>(replace_idx)];
+            size_t ridx = static_cast<size_t>(replace_idx);
+            auto& prev = candidates[ridx];
             prev.type = node_type;
             if (!eff_text.empty()) prev.text = eff_text;
             if (!desc.empty()) prev.desc = desc;
@@ -428,6 +512,9 @@ PortalState prune_arkui_tree(
             prev.selected = selected || prev.selected;
             if (!node_bundle.empty()) prev.bundle = node_bundle;
             if (!wid.empty()) prev.window_id = wid;
+            cand_spans[ridx] = {pre_seq, pre_seq};
+            emitted_idx = ridx;
+            tracked_emit = true;
         } else if (should_emit && has_bounds) {
             PrunedElement pe;
             pe.type = node_type;
@@ -444,15 +531,33 @@ PortalState prune_arkui_tree(
             pe.bundle = node_bundle;
             pe.window_id = wid;
             candidates.push_back(std::move(pe));
+            cand_spans.push_back({pre_seq, pre_seq});
+            tracked_emit = true;
         }
 
         bool child_inside = inside_clickable_parent ||
-                            (should_emit && (clickable || long_clickable) &&
+                            (should_emit && !is_wrapper_container && (clickable || long_clickable) &&
                              (hoisted || !eff_text.empty() || !desc.empty() ||
                               node_type == "GridItem" || node_type == "ListItem" ||
                               node_type == "Button" || node_type == "MenuItem" || node_type == "TabBar"));
         if (children) {
             for (const auto& ch : *children) self(self, ch, child_inside);
+        }
+        if (tracked_emit) {
+            cand_spans[emitted_idx].second = dfs_seq;
+        }
+
+        // Register Z-later same-window occluders (modals, blocking scrims, solid floating panels)
+        if (has_bounds && !in_status_bar && node_type != "RootNode" && node_type != "root") {
+            bool explicit_modal = is_modal_container_type(node_type) && b.width() >= 100 && b.height() >= 80;
+            bool blocking_scrim = clickable && !editable && is_layout_container_type(node_type) && bounds_area_ratio >= 0.35;
+            bool solid_floating_panel =
+                is_layout_container_type(node_type) && !scrollable && bounds_area_ratio < 0.72 &&
+                b.width() >= static_cast<int>(state.screen_width * 0.30) && b.height() >= 60 &&
+                (clickable || (inter_desc_count >= 2 && (own_semantic || has_desc_text)));
+            if (explicit_modal || blocking_scrim || solid_floating_panel) {
+                same_window_occs.push_back({b, pre_seq, wid});
+            }
         }
     };
 
@@ -478,13 +583,24 @@ PortalState prune_arkui_tree(
         state.fg_ability = !hint_fg_ability.empty() ? hint_fg_ability : inferred_ability;
     }
 
-    // Build window list & detect primary window / IME / overlays
+    // Build window list & detect primary window (prefer foreground app window over IME/permission/overlays)
     std::string primary_wid;
-    int max_wcnt = -1;
+    int max_wscore = -1;
     for (const auto& [wid, wa] : win_map) {
-        if (wa.node_count > max_wcnt) {
-            max_wcnt = wa.node_count;
+        if (wa.has_ime || wa.has_perm) continue;
+        int score = wa.node_count + ((!state.fg_bundle.empty() && wa.bundle == state.fg_bundle) ? 100000 : 0);
+        if (score > max_wscore) {
+            max_wscore = score;
             primary_wid = wid;
+        }
+    }
+    if (primary_wid.empty()) {
+        int max_wcnt = -1;
+        for (const auto& [wid, wa] : win_map) {
+            if (wa.node_count > max_wcnt) {
+                max_wcnt = wa.node_count;
+                primary_wid = wid;
+            }
         }
     }
     for (const auto& [wid, wa] : win_map) {
@@ -513,8 +629,11 @@ PortalState prune_arkui_tree(
         int bot_lim = static_cast<int>(state.screen_height * 0.24);
         int max_h = static_cast<int>(state.screen_height * 0.16);
         std::vector<PrunedElement> filtered;
+        std::vector<std::pair<int, int>> filtered_spans;
         filtered.reserve(candidates.size());
-        for (const auto& c : candidates) {
+        filtered_spans.reserve(candidates.size());
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const auto& c = candidates[i];
             bool perm_or_ime = contains_ci(c.bundle, "permissionmanager") || is_ime_bundle(c.bundle);
             bool foreign_top = c.bounds.top <= top_lim && !c.editable && !c.bundle.empty() && c.bundle != state.fg_bundle && !perm_or_ime;
             bool sec_top_strip = win_map.size() >= 2 && !primary_wid.empty() && !c.window_id.empty() &&
@@ -525,8 +644,90 @@ PortalState prune_arkui_tree(
                 continue;
             }
             filtered.push_back(c);
+            filtered_spans.push_back(cand_spans[i]);
         }
-        if (!filtered.empty()) candidates = std::move(filtered);
+        if (!filtered.empty()) {
+            candidates = std::move(filtered);
+            cand_spans = std::move(filtered_spans);
+        }
+    }
+
+    // Cross-window & same-window Z-order 5-point occlusion pruning
+    if (!candidates.empty()) {
+        struct WinOcc {
+            std::string window_id;
+            Bounds bounds;
+        };
+        std::vector<WinOcc> win_occs;
+        for (const auto& [wid, wa] : win_map) {
+            bool is_upper = wa.has_ime || wa.has_perm || (win_map.size() >= 2 && wid != primary_wid);
+            if (!is_upper) continue;
+            bool has_inter = false;
+            Bounds win_box{999999, 999999, -999999, -999999};
+            for (const auto& c : candidates) {
+                if (c.window_id != wid) continue;
+                if (c.clickable || c.editable) has_inter = true;
+                if (c.bounds.area() < screen_area * 0.85) {
+                    win_box.left = std::min(win_box.left, c.bounds.left);
+                    win_box.top = std::min(win_box.top, c.bounds.top);
+                    win_box.right = std::max(win_box.right, c.bounds.right);
+                    win_box.bottom = std::max(win_box.bottom, c.bounds.bottom);
+                }
+            }
+            for (const auto& occ : same_window_occs) {
+                if (occ.window_id == wid && occ.bounds.area() < screen_area * 0.85) {
+                    win_box.left = std::min(win_box.left, occ.bounds.left);
+                    win_box.top = std::min(win_box.top, occ.bounds.top);
+                    win_box.right = std::max(win_box.right, occ.bounds.right);
+                    win_box.bottom = std::max(win_box.bottom, occ.bounds.bottom);
+                }
+            }
+            if (has_inter && win_box.width() > 0 && win_box.height() > 0) {
+                win_occs.push_back({wid, win_box});
+            }
+        }
+
+        if (!same_window_occs.empty() || !win_occs.empty()) {
+            std::vector<PrunedElement> visible_cands;
+            std::vector<std::pair<int, int>> visible_spans;
+            visible_cands.reserve(candidates.size());
+            visible_spans.reserve(candidates.size());
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                const auto& c = candidates[i];
+                bool occluded = false;
+                for (const auto& wo : win_occs) {
+                    if (c.window_id != wo.window_id && is_5pt_occluded_by(c.bounds, wo.bounds)) {
+                        occluded = true;
+                        break;
+                    }
+                }
+                if (!occluded) {
+                    int post_seq = cand_spans[i].second;
+                    for (const auto& occ : same_window_occs) {
+                        bool same_win = occ.window_id.empty() || c.window_id.empty() || occ.window_id == c.window_id;
+                        if (same_win && post_seq < occ.pre_seq && is_5pt_occluded_by(c.bounds, occ.bounds)) {
+                            occluded = true;
+                            break;
+                        }
+                    }
+                }
+                if (!occluded) {
+                    visible_cands.push_back(c);
+                    visible_spans.push_back(cand_spans[i]);
+                }
+            }
+            bool kept_inter = false;
+            for (const auto& c : visible_cands) {
+                if (c.clickable || c.editable) {
+                    kept_inter = true;
+                    break;
+                }
+            }
+            if (!visible_cands.empty() && kept_inter) {
+                candidates = std::move(visible_cands);
+                cand_spans = std::move(visible_spans);
+            }
+        }
     }
 
     // Sort top-to-bottom (24px row bucket), left-to-right
@@ -574,26 +775,36 @@ PortalState prune_arkui_tree(
             for (size_t i = pool.size() - tail_n; i < pool.size(); ++i) add_idx(pool[i]);
         };
 
-        std::vector<size_t> interactive_pos;
+        std::vector<size_t> semantic_interactive;
         std::vector<size_t> static_pos;
+        std::vector<size_t> other_pos;
         for (size_t i = 0; i < candidates.size(); ++i) {
-            if (candidates[i].clickable || candidates[i].editable) {
-                interactive_pos.push_back(i);
+            bool inter = candidates[i].clickable || candidates[i].editable;
+            bool labeled = !candidates[i].text.empty() || !candidates[i].desc.empty() || candidates[i].editable;
+            if (inter && labeled) {
+                semantic_interactive.push_back(i);
+            } else if (inter) {
+                other_pos.push_back(i);
             } else if (!candidates[i].text.empty() || !candidates[i].desc.empty()) {
                 static_pos.push_back(i);
+            } else {
+                other_pos.push_back(i);
             }
         }
         size_t static_reserve = static_pos.empty()
                                     ? 0
                                     : std::min(static_pos.size(), static_cast<size_t>(std::max(4, max_elements / 6)));
-        size_t interactive_cap = static_cast<size_t>(std::max(1, max_elements - static_cast<int>(static_reserve)));
+        size_t semantic_cap = static_cast<size_t>(std::max(0, max_elements - static_cast<int>(static_reserve)));
 
         std::vector<size_t> chosen;
         chosen.reserve(static_cast<size_t>(max_elements));
         std::vector<bool> picked(candidates.size(), false);
-        pick_head_mid_tail(interactive_pos, interactive_cap, chosen, picked);
+        pick_head_mid_tail(semantic_interactive, semantic_cap, chosen, picked);
         if (static_cast<int>(chosen.size()) < max_elements) {
-            pick_head_mid_tail(static_pos, static_cast<size_t>(max_elements) - chosen.size(), chosen, picked);
+            pick_head_mid_tail(static_pos, std::min(static_reserve, static_cast<size_t>(max_elements) - chosen.size()), chosen, picked);
+        }
+        if (static_cast<int>(chosen.size()) < max_elements) {
+            pick_head_mid_tail(other_pos, static_cast<size_t>(max_elements) - chosen.size(), chosen, picked);
         }
         for (size_t i = 0; i < candidates.size() && static_cast<int>(chosen.size()) < max_elements; ++i) {
             if (!picked[i]) {
