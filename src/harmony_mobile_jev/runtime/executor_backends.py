@@ -10,21 +10,28 @@
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ..cognition.criteria import (
-    build_interactive_criteria,
-    is_top_search_candidate,
-    select_focused_max_items,
+    build_jev_candidates,
+    resolve_jev_max_candidates,
 )
 from ..cognition.jev_client import JevClientError, make_choice
 from ..cognition.llm_client import LLMClientError
 from ..cognition.router import ProgressWatchdog
 from ..core.intent import extract_input_text_from_goal, extract_target_literals, literal_matches_text
-from ..core.models import ActionType, AgentAction, NormalizedScreen
+from ..core.models import (
+    ActionType,
+    AgentAction,
+    NormalizedScreen,
+    UIElement,
+    compact_pipe_text,
+    compute_page_signature,
+)
 
 if TYPE_CHECKING:
     from .agent import HarmonyMobileJevAgent
@@ -53,28 +60,85 @@ class BackendDecision:
     raw_action: dict[str, Any] = field(default_factory=dict)
 
 
+_HEX_PTR_RE = re.compile(r"@0x[0-9a-fA-F]+")
+
+
+def stable_element_identity(el: UIElement, screen: NormalizedScreen) -> str:
+    """Stable target identity surviving minor index shifts across renders.
+
+    Uses `(role, mode, normalized_label_or_id, quantized_pos_cluster)` rather than
+    transient `target_index` or unstable ArkUI `View(...)@0x...` pointer suffixes.
+    """
+    role = (el.node_type or "Node").split(".")[-1]
+    mode = "input" if el.editable else "tap"
+    raw_lbl = (el.text or el.description or "").strip()
+    if raw_lbl:
+        lbl = compact_pipe_text(raw_lbl, max_len=36).lower()
+    else:
+        lbl = _HEX_PTR_RE.sub("", str(el.element_id or "")).strip().lower()[:24] or "(icon)"
+    w = max(1, int(screen.screen_width or 1260))
+    h = max(1, int(screen.screen_height or 2844))
+    cx, cy = el.bounds.center
+    qx = max(0, min(19, (cx * 20) // w))
+    qy = max(0, min(19, (cy * 20) // h))
+    return f"{role}|{mode}|{lbl}|@{qx},{qy}"
+
+
 def _excluded_targets(state: RunState, screen: NormalizedScreen) -> set[int]:
-    """Avoid immediately repeating a TAP that did not change the screen."""
+    """Avoid repeating immediately useless or failed TAP targets by index + stable identity."""
     excluded: set[int] = set()
     if not state.steps:
         return excluded
+
+    ineffective_stable_ids: set[str] = set()
+    hist_by_step = {
+        int(item["step"]): item
+        for item in (state.action_history or [])
+        if isinstance(item, dict) and item.get("step") is not None
+    }
+    cur_sig = compute_page_signature(screen)
+
     last = state.steps[-1]
-    if (
-        last.screen_fingerprint == screen.fingerprint
-        and last.action.action == ActionType.TAP
-        and last.action.target_index is not None
-    ):
-        excluded.add(last.action.target_index)
-    # Exclude repeated identical failed targets within the same screen
-    failed_taps = [
-        s.action.target_index
-        for s in state.steps
-        if s.screen_fingerprint == screen.fingerprint
-        and s.action.action == ActionType.TAP
-        and s.action.target_index is not None
-        and (not s.executed or bool(s.error))
-    ]
-    excluded.update(i for i in failed_taps if i is not None)
+    if last.screen_fingerprint == screen.fingerprint and last.action.action == ActionType.TAP:
+        if last.action.target_index is not None:
+            excluded.add(last.action.target_index)
+        h_last = hist_by_step.get(last.step)
+        if h_last and h_last.get("stable_id"):
+            ineffective_stable_ids.add(str(h_last["stable_id"]))
+
+    # Exclude failed TAPs or non-progress TAPs on the same screen/page signature
+    recent_steps = state.steps[-6:]
+    for offset, st in enumerate(recent_steps):
+        if st.action.action != ActionType.TAP:
+            continue
+        failed = (not st.executed) or bool(st.error)
+        next_same_fp = (
+            offset + 1 < len(recent_steps)
+            and recent_steps[offset + 1].screen_fingerprint == st.screen_fingerprint
+        )
+        same_context = (
+            st.screen_fingerprint == screen.fingerprint
+            or (
+                st.foreground_bundle == screen.foreground_bundle
+                and (
+                    (failed and offset >= len(recent_steps) - 2)
+                    or (cur_sig != "generic" and (hist_by_step.get(st.step) or {}).get("page_sig") == cur_sig)
+                )
+            )
+        )
+        if not same_context:
+            continue
+        if failed or next_same_fp:
+            if st.screen_fingerprint == screen.fingerprint and st.action.target_index is not None:
+                excluded.add(st.action.target_index)
+            h_item = hist_by_step.get(st.step)
+            if h_item and h_item.get("stable_id"):
+                ineffective_stable_ids.add(str(h_item["stable_id"]))
+
+    if ineffective_stable_ids:
+        for el in screen.elements:
+            if (el.clickable or el.editable) and stable_element_identity(el, screen) in ineffective_stable_ids:
+                excluded.add(el.index)
     return excluded
 
 
@@ -106,43 +170,28 @@ class JevBackend:
         input_text = input_text or extract_input_text_from_goal(subgoal)
         excluded = _excluded_targets(state, screen)
         visited_targets = [s.target_label for s in state.steps if s.target_label]
-        boost_search = any(
-            kw in (subgoal or "").lower()
-            for kw in ("搜索", "检索", "搜索框", "搜索栏", "输入框", "输入", "search", "type", "query")
-        )
         editable_els = [e for e in screen.elements if e.editable and e.index not in excluded]
         need_input = bool(input_text and editable_els)
 
-        max_items = select_focused_max_items(
-            screen,
-            subgoal,
-            base_max=32,
-            excluded_indices=excluded,
-            need_input=need_input,
-            boost_search_ui=boost_search,
-        )
-        interactive_criteria = build_interactive_criteria(
+        # Option A: clean structural leaves up to JEV_MAX_CANDIDATES (default 50), no heuristic shrinkage/scoring.
+        # On >50 screens, literal matches are prioritized in this single batch; BLOCKED escalates to Manager.
+        max_items = resolve_jev_max_candidates()
+        interactive_criteria = build_jev_candidates(
             screen,
             max_items=max_items,
             goal=subgoal,
             visited_targets=visited_targets,
             excluded_indices=excluded,
-            boost_search_ui=boost_search,
             compact=True,
-            query_subject=input_text or "",
+            max_text_len=36,
         )
 
+        # Diagnostic only: do NOT hard-abstain Jev before asking it; let Jev return TAP/SCROLL/BACK/BLOCKED.
         literal_tokens = extract_target_literals(subgoal)
+        literal_missing_diag = False
         if literal_tokens and interactive_criteria and not need_input:
             label_blob = " ".join(interactive_criteria.values())
-            if not any(literal_matches_text(tok, label_blob) for tok in literal_tokens):
-                return BackendDecision(
-                    backend=self.name,
-                    abstain=True,
-                    abstain_reason="literal_not_in_candidates",
-                    confidence=0.0,
-                    latency_ms=max(0.0, datetime_ms() - served),
-                )
+            literal_missing_diag = not any(literal_matches_text(tok, label_blob) for tok in literal_tokens)
 
         action_criteria: dict[str, str] = {}
         if interactive_criteria:
@@ -169,11 +218,13 @@ class JevBackend:
             "goal": subgoal[:180],
             "screen": screen.to_jev_state(
                 max_elements=8 if has_target_q else 12,
-                max_text_len=18,
+                max_text_len=24,
                 priority_indices=None if has_target_q else prio_indices,
                 exclude_indices=prio_indices if has_target_q else None,
             ),
         }
+        if literal_missing_diag:
+            state_payload["candidate_note"] = "literal_not_in_batch"
         recent = agent._compact_recent_actions_for_jev(
             state.steps,
             limit=2,
@@ -451,5 +502,4 @@ __all__ = [
     "describe_action_for_ledger",
     "format_screen_diff",
     "ProgressWatchdog",
-    "is_top_search_candidate",
 ]

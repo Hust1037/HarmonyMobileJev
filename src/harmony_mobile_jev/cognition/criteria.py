@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -174,6 +175,120 @@ def compute_body_ordinals(
 
     members.sort(key=lambda el: (el.bounds.top, el.bounds.left))
     return {el.index: i + 1 for i, el in enumerate(members[:max_ordinal])}
+
+
+JEV_MAX_CANDIDATES: int = 50
+
+
+def resolve_jev_max_candidates(override: int | None = None) -> int:
+    """Return Jev single-batch candidate cap (default 50, env `HMJEV_JEV_MAX_CANDIDATES`)."""
+    if override is not None:
+        return max(1, min(int(override), 120))
+    raw = (os.getenv("HMJEV_JEV_MAX_CANDIDATES") or "").strip()
+    if raw:
+        try:
+            return max(1, min(int(raw), 120))
+        except ValueError:
+            pass
+    return JEV_MAX_CANDIDATES
+
+
+def _format_jev_candidate_label(
+    el: UIElement,
+    screen: NormalizedScreen,
+    *,
+    ordinals: dict[int, int],
+    visited_set: set[str],
+    max_text_len: int = 36,
+    compact: bool = True,
+) -> str:
+    label = (
+        el.to_jev_label(max_text_len=max_text_len)
+        if compact
+        else el.to_brief_label(max_text_len=max_text_len)
+    )
+    if el.index in ordinals:
+        label = f"{label} [#{ordinals[el.index]}]"
+    is_vis = (
+        el.to_brief_label(max_text_len=24) in visited_set
+        or el.to_jev_label(max_text_len=16) in visited_set
+        or el.to_jev_label(max_text_len=22) in visited_set
+        or el.to_jev_label(max_text_len=max_text_len) in visited_set
+    )
+    if is_vis:
+        label = f"{label} [visited]"
+    if compact and screen.screen_height > 0:
+        ztag = screen.element_zone_tag(el, compact_for_jev=True)
+        if ztag and ztag not in label:
+            label = f"{label} {ztag}"
+    return label
+
+
+def build_jev_candidates(
+    screen: NormalizedScreen,
+    *,
+    goal: str = "",
+    max_items: int | None = None,
+    excluded_indices: set[int] | None = None,
+    visited_targets: list[str] | None = None,
+    compact: bool = True,
+    max_text_len: int = 36,
+) -> dict[str, str]:
+    """Non-heuristic Jev candidate builder (Option A: full clean leaves up to 50).
+
+    - When clean interactive leaves <= max_items (default 50): includes ALL leaves in reading order.
+    - When > max_items: preserves exact goal literal matches first, then fills remaining slots
+      in pure reading order (no keyword scoring, negative penalties, or spatial zone quotas).
+    """
+    cap = resolve_jev_max_candidates(max_items)
+    excl = excluded_indices or set()
+    interactive = [
+        el for el in screen.elements
+        if (el.clickable or el.editable) and el.index not in excl
+    ]
+    if not interactive:
+        return {}
+
+    goal_ordinal = extract_goal_ordinal(goal)
+    ordinals = compute_body_ordinals(
+        screen,
+        min_items=2 if goal_ordinal is not None else 3,
+    )
+    visited_set = set(visited_targets or ())
+
+    if len(interactive) <= cap:
+        selected = interactive
+    else:
+        literal_tokens = [tok.lower() for tok in extract_target_literals(goal)] if goal else []
+        picked: list[UIElement] = []
+        picked_ids: set[int] = set()
+        if literal_tokens:
+            for el in interactive:
+                meta = f"{el.text} {el.description} {el.element_id}"
+                if any(literal_matches_text(tok, meta) for tok in literal_tokens):
+                    picked.append(el)
+                    picked_ids.add(el.index)
+                    if len(picked) >= cap:
+                        break
+        for el in interactive:
+            if len(picked) >= cap:
+                break
+            if el.index not in picked_ids:
+                picked.append(el)
+                picked_ids.add(el.index)
+        selected = sorted(picked, key=lambda el: el.index)
+
+    return {
+        str(el.index): _format_jev_candidate_label(
+            el,
+            screen,
+            ordinals=ordinals,
+            visited_set=visited_set,
+            max_text_len=max_text_len,
+            compact=compact,
+        )
+        for el in selected
+    }
 
 
 def select_focused_max_items(

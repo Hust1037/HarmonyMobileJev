@@ -27,7 +27,13 @@ def find_tap_conflict(
             continue
         if not (other.clickable or other.editable):
             continue
-        if other.bounds.area >= int(target_area * 0.75):
+        cross_upper_window = bool(
+            other.window_id
+            and target.window_id
+            and other.window_id != target.window_id
+            and other.index > target.index
+        )
+        if not cross_upper_window and other.bounds.area >= int(target_area * 0.75):
             continue
         if not (
             other.bounds.left <= x <= other.bounds.right

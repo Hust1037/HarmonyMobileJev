@@ -12,7 +12,7 @@ from harmony_mobile_jev.cognition.context_manager import (
     MobileContextManager,
     fit_context_to_budget,
 )
-from harmony_mobile_jev.cognition.criteria import build_interactive_criteria
+from harmony_mobile_jev.cognition.criteria import build_interactive_criteria, build_jev_candidates
 from harmony_mobile_jev.cognition.jev_client import MockJevClient
 from harmony_mobile_jev.cognition.llm_client import MockLLMClient
 from harmony_mobile_jev.core.intent import extract_target_literals, literal_matches_text
@@ -21,7 +21,9 @@ from harmony_mobile_jev.core.models import (
     AgentAction,
     Bounds,
     NormalizedScreen,
+    StepTrace,
     UIElement,
+    compute_page_signature,
 )
 from harmony_mobile_jev.execution.drivers.mock_driver import MockHarmonyDriver
 from harmony_mobile_jev.execution.executor import ActionExecutor, find_tap_conflict
@@ -30,7 +32,11 @@ from harmony_mobile_jev.perception.ui_normalizer import (
     normalize_portal_state,
 )
 from harmony_mobile_jev.runtime.agent import HarmonyMobileJevAgent
-from harmony_mobile_jev.runtime.executor_backends import JevBackend
+from harmony_mobile_jev.runtime.executor_backends import (
+    JevBackend,
+    _excluded_targets,
+    stable_element_identity,
+)
 from harmony_mobile_jev.runtime.run_state import RunState
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "meituan_date_picker_dump.json.gz"
@@ -284,7 +290,24 @@ class TestTapConflictGuard(unittest.TestCase):
         )
         self.assertIn("12", criteria)
 
-        # When the literal target truly isn't in candidates, Jev abstains before guessing.
+        # Option A: when clean leaves <= 50, ALL clean leaves go to Jev without heuristic dropping;
+        # on > 50 (e.g. 70 items), literal match survives inside the single 50-item batch.
+        dense_elements = [
+            _el(i, f"条目{i}", (100, 200 + (i % 20) * 100, 500, 280 + (i % 20) * 100))
+            for i in range(69)
+        ] + [_el(69, "确认选择 25 日", (900, 2300, 1200, 2420))]
+        dense_screen = NormalizedScreen(
+            elements=dense_elements,
+            fingerprint="fp_70",
+            foreground_bundle="com.demo",
+            screen_width=1260,
+            screen_height=2844,
+        )
+        crit50 = build_jev_candidates(dense_screen, max_items=50, goal='点击日历中的"25"')
+        self.assertEqual(len(crit50), 50)
+        self.assertIn("69", crit50)
+
+        # JevBackend no longer hard-abstains on literal_not_in_candidates; it asks Jev directly.
         no_target = NormalizedScreen(
             elements=[_el(0, "设置", (100, 400, 400, 500)), _el(1, "地图", (500, 400, 800, 500))],
             fingerprint="fp2",
@@ -308,9 +331,71 @@ class TestTapConflictGuard(unittest.TestCase):
             step_num=1,
             shot_path=None,
         )
-        self.assertTrue(dec.abstain)
-        self.assertEqual(dec.abstain_reason, "literal_not_in_candidates")
-        self.assertEqual(jev.call_count, 0)
+        self.assertEqual(jev.call_count, 1)
+        self.assertNotEqual(dec.abstain_reason, "literal_not_in_candidates")
+
+    def test_stable_identity_dedup_and_cross_window_hit_test(self) -> None:
+        el_card1 = _el(1, "全季酒店", (100, 600, 900, 740))
+        el_card2 = _el(2, "全季酒店", (100, 1200, 900, 1340))
+        scr1 = NormalizedScreen(
+            elements=[_el(0, "返回", (40, 120, 160, 200)), el_card1, el_card2],
+            fingerprint="fp_list_1",
+            foreground_bundle="com.hotel",
+            screen_width=1260,
+            screen_height=2844,
+        )
+        # Re-rendered screen shifts card1 from index 1 -> index 2, and card2 -> index 3
+        scr2 = NormalizedScreen(
+            elements=[
+                _el(0, "返回", (40, 120, 160, 200)),
+                _el(1, "排序", (200, 120, 360, 200)),
+                _el(2, "全季酒店", (100, 600, 900, 740)),
+                _el(3, "全季酒店", (100, 1200, 900, 1340)),
+            ],
+            fingerprint="fp_list_2",
+            foreground_bundle="com.hotel",
+            screen_width=1260,
+            screen_height=2844,
+        )
+        sid_card1 = stable_element_identity(el_card1, scr1)
+        state = RunState(goal="选全季酒店")
+        state.steps.append(
+            StepTrace(
+                step=1,
+                timestamp="2026-12-16T00:00:00Z",
+                screen_fingerprint="fp_list_1",
+                foreground_bundle="com.hotel",
+                element_count=3,
+                action=AgentAction(action=ActionType.TAP, target_index=1),
+                executed=False,
+                observe_ms=10.0,
+                decide_ms=10.0,
+                execute_ms=0.0,
+                error="hit_test_conflict",
+            )
+        )
+        state.action_history.append(
+            {
+                "step": 1,
+                "act": "TAP",
+                "idx": 1,
+                "ok": False,
+                "stable_id": sid_card1,
+                "page_sig": compute_page_signature(scr1),
+            }
+        )
+        excl = _excluded_targets(state, scr2)
+        self.assertIn(2, excl)      # shifted card1 excluded by stable identity
+        self.assertNotIn(3, excl)   # distinct card2 at different Y row preserved
+
+        # Cross-window larger overlay covering target center triggers hit_test conflict
+        bg = UIElement(0, "Button", "提交", "", "", Bounds(200, 1800, 800, 1950), True, False, False, window_id="10")
+        upper = UIElement(1, "Column", "弹窗蒙层", "", "", Bounds(0, 1000, 1260, 2600), True, False, False, window_id="20")
+        cw_scr = NormalizedScreen(elements=[bg, upper], fingerprint="fp_cw", foreground_bundle="com.hotel")
+        cw_conflict = find_tap_conflict(cw_scr, bg, *bg.bounds.center)
+        self.assertIsNotNone(cw_conflict)
+        assert cw_conflict is not None
+        self.assertEqual(cw_conflict.index, 1)
 
     def test_extract_target_literals(self) -> None:
         self.assertEqual(extract_target_literals('点击日历面板中的「25」（12月25日 周五）'), ["25"])

@@ -85,6 +85,7 @@ from .executor_backends import (
     LlmBackend,
     compare_screens,
     describe_action_for_ledger,
+    stable_element_identity,
 )
 from .run_state import RunState
 
@@ -228,6 +229,12 @@ def _record_state_outcome(
 ) -> bool:
     target_label = trace.target_label or ""
     ok = bool(executed and not error)
+    el_ref = (
+        screen.find_by_index(action.target_index)
+        if action.target_index is not None
+        else None
+    )
+    stable_id = stable_element_identity(el_ref, screen) if el_ref is not None else ""
     state.action_history.append(
         {
             "step": step_num,
@@ -240,6 +247,8 @@ def _record_state_outcome(
             "ok": ok,
             "err": str(error)[:120] if error else None,
             "note": action.note[:80] if action.note else "",
+            "stable_id": stable_id,
+            "page_sig": compute_page_signature(screen),
         }
     )
     if len(state.action_history) > 24:
