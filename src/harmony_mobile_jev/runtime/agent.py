@@ -58,6 +58,30 @@ from .audit_runner import find_privacy_buttons, run_security_audit_loop
 from .goal_runner import run_goal_loop
 
 
+def _env_flag(name: str) -> bool:
+    return (os.getenv(name, "") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int, *, lo: int, hi: int) -> int:
+    raw = (os.getenv(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(lo, min(int(raw), hi))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, *, lo: float, hi: float) -> float:
+    raw = (os.getenv(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(lo, min(float(raw), hi))
+    except ValueError:
+        return default
+
+
 class HarmonyMobileJevAgent:
     """HarmonyOS NEXT GUI agent & dynamic privacy/security compliance auditor."""
 
@@ -183,6 +207,20 @@ class HarmonyMobileJevAgent:
         )
         resolved_policy = str(raw_policy or "block").strip().lower()
         self.danger_policy = resolved_policy if resolved_policy in DANGER_POLICIES else "block"
+        # Latency-experiment switches: all default off so an unconfigured run behaves as before.
+        self.jev_mismatch_fallback = _env_flag("HMJEV_JEV_MISMATCH_FALLBACK")
+        self.jev_reuse = _env_flag("HMJEV_JEV_REUSE")
+        # Both consumers read target probabilities out of `raw_action`, which is only populated
+        # when the ranking data is on — so a single flag must be enough to run the experiment.
+        self.jev_ranking_cache = (
+            _env_flag("HMJEV_JEV_RANKING_CACHE")
+            or self.jev_mismatch_fallback
+            or self.jev_reuse
+        )
+        self.jev_reuse_max = _env_int("HMJEV_JEV_REUSE_MAX", 2, lo=1, hi=6)
+        self.router_enabled = _env_flag("HMJEV_ROUTER")
+        self.router_literal_direct = _env_flag("HMJEV_ROUTER_LITERAL_DIRECT")
+        self.settle_reobserve_sec = _env_float("HMJEV_SETTLE_REOBSERVE_SEC", 0.0, lo=0.0, hi=5.0)
         self.executor = ActionExecutor(driver, default_step_delay_sec=step_delay_sec)
         self._ondemand_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._llm_accepts_var_kw, self._llm_decide_param_names = self._inspect_llm_decide_params(
@@ -281,7 +319,11 @@ class HarmonyMobileJevAgent:
             return True
         return isinstance(self.llm, GenerativeLLMClient)
 
-    def _observe(self) -> tuple[NormalizedScreen, float]:
+    def _observe_timed(self) -> tuple[NormalizedScreen, float, float, float]:
+        """Observe with device-dump and normalization timed separately.
+
+        Returns `(screen, total_ms, dump_ms, normalize_ms)`.
+        """
         t0 = time.perf_counter()
         observe_fn = getattr(self.driver, "observe_snapshot", None)
         if callable(observe_fn):
@@ -289,12 +331,18 @@ class HarmonyMobileJevAgent:
         else:
             fg_bundle, fg_ability = self.driver.get_foreground_app()
             raw_layout = self.driver.dump_layout()
+        t1 = time.perf_counter()
         screen = normalize_harmony_layout(
             raw_layout,
             foreground_bundle=fg_bundle,
             foreground_ability=fg_ability,
         )
-        return screen, (time.perf_counter() - t0) * 1000.0
+        t2 = time.perf_counter()
+        return screen, (t2 - t0) * 1000.0, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0
+
+    def _observe(self) -> tuple[NormalizedScreen, float]:
+        screen, total_ms, _dump_ms, _normalize_ms = self._observe_timed()
+        return screen, total_ms
 
     def _observe_ocr_only(self, step: int) -> tuple[NormalizedScreen, str, float]:
         t0 = time.perf_counter()

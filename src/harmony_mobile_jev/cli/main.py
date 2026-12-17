@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ..cognition.context_manager import DEFAULT_CONTEXT_WINDOW_TOKENS, resolve_context_char_budget
-from ..cognition.jev_client import JevClient, MockJevClient, TypeSafeJevClient
+from ..cognition.jev_client import JevClient, MockJevClient, TypeSafeJevClient, resolve_jev_api_key
 from ..cognition.llm_client import GenerativeLLMClient, LLMClient, MockLLMClient, load_claude_settings_env
 from ..core.config import (
     apply_runtime_config,
@@ -79,7 +79,8 @@ def _resolve_brain(args: argparse.Namespace) -> str:
 
     jev_url = getattr(args, "jev_url", None) or os.getenv("JEV_BASE_URL", "")
     has_custom_jev_url = bool(jev_url and "api.typesafe.ai" not in jev_url)
-    has_jev_key = bool(os.getenv("TYPESAFE_API_KEY")) and not os.getenv("TYPESAFE_API_KEY", "").startswith("your_")
+    jev_key = resolve_jev_api_key(base_url=jev_url or None)
+    has_jev_key = bool(jev_key) and not jev_key.startswith("your_")
     has_jev = has_jev_key or has_custom_jev_url
     has_llm = _has_llm_credentials()
 
@@ -285,9 +286,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("  Session state : clean (将在每次 hmjev run 时自动跨轮记忆与滚动压缩)")
 
     print("\n🧠 Models & Credentials")
-    print(f"  Jev URL       : {os.getenv('JEV_BASE_URL', 'https://api.typesafe.ai/v1/systemone')}")
-    print(f"  Jev Model     : {os.getenv('JEV_MODEL', 'jev-1.14.0')}")
-    print(f"  TYPESAFE_KEY  : {mask_secret(os.getenv('TYPESAFE_API_KEY'))}")
+    jev_url = os.getenv("JEV_BASE_URL", "https://api.typesafe.ai/v1/systemone")
+    jev_model = os.getenv("JEV_MODEL") or ("bocha-jev-v1" if "bocha" in jev_url else "jev-1.14.0")
+    jev_key = resolve_jev_api_key(base_url=jev_url)
+    print(f"  Jev URL       : {jev_url}")
+    print(f"  Jev Model     : {jev_model}")
+    print(f"  Jev API Key   : {mask_secret(jev_key)}")
     llm_key = (
         os.getenv("LLM_API_KEY")
         or os.getenv("ANTHROPIC_AUTH_TOKEN")
@@ -559,6 +563,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
         on_event=console.handle_event,
         auto_launch_app=not is_mock,
         context_window=_resolve_context_window(args),
+        # Auditing needs to reach destructive states (pay / delete / unbind) to observe them,
+        # so dangerous taps are recorded rather than blocked. Goal/checklist runs keep `block`.
+        danger_policy="record_only",
     )
     res = agent.run_security_audit(bundle_name=bundle, ability_name=args.ability)
     console.print_summary(res)

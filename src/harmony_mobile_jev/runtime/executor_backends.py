@@ -84,6 +84,103 @@ def stable_element_identity(el: UIElement, screen: NormalizedScreen) -> str:
     return f"{role}|{mode}|{lbl}|@{qx},{qy}"
 
 
+@dataclass
+class JevRanking:
+    """One Jev response's full candidate ranking, stored by stable element identity.
+
+    Jev returns calibrated probabilities over every candidate for free; keeping them
+    lets a later step (or a same-step mismatch fallback) pick the next-best candidate
+    without paying another Jev round-trip.
+    """
+
+    fingerprint: str
+    page_sig: str
+    item_key: str
+    ranked: list[tuple[str, float]] = field(default_factory=list)
+    action_probs: dict[str, float] = field(default_factory=dict)
+    created_step: int = 0
+    tried_stable_ids: set[str] = field(default_factory=set)
+    reuses: int = 0
+
+
+def build_jev_ranking(
+    *,
+    screen: NormalizedScreen,
+    item_key: str,
+    step_num: int,
+    target_probs: dict[str, float],
+    action_probs: dict[str, float],
+    chosen_target_index: int | None = None,
+) -> JevRanking | None:
+    """Convert a `target` question's probability map into a stable-id ranking.
+
+    `chosen_target_index` is the target this same response is about to execute; it is
+    recorded as already tried so a later reuse walks past it instead of re-picking
+    `ranked[0]`. Returns None when the response carried no usable probabilities (e.g. the
+    API omitted them, or the token-budget retry shrank the candidate set to a subset).
+    """
+    if not target_probs:
+        return None
+    by_index = {el.index: el for el in screen.elements if el.clickable or el.editable}
+    best: dict[str, float] = {}
+    for key, prob in target_probs.items():
+        if not str(key).isdigit():
+            continue
+        el = by_index.get(int(key))
+        if el is None:
+            continue
+        sid = stable_element_identity(el, screen)
+        best[sid] = max(best.get(sid, 0.0), float(prob))
+    if not best:
+        return None
+    ranked = sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))
+    tried: set[str] = set()
+    chosen = by_index.get(chosen_target_index) if chosen_target_index is not None else None
+    if chosen is not None:
+        tried.add(stable_element_identity(chosen, screen))
+    return JevRanking(
+        fingerprint=screen.fingerprint,
+        page_sig=compute_page_signature(screen),
+        item_key=item_key,
+        ranked=ranked,
+        action_probs=dict(action_probs),
+        created_step=step_num,
+        tried_stable_ids=tried,
+    )
+
+
+def resolve_ranked_pick(
+    ranking: JevRanking,
+    *,
+    screen: NormalizedScreen,
+    excluded: set[int],
+    extra_tried: set[str],
+    require_non_editable: bool = True,
+) -> tuple[int, float] | None:
+    """Return `(element_index, probability)` for the best untried candidate still on screen.
+
+    An identity that matches more than one element is skipped rather than guessed: two
+    rows sharing a label and a quantized position bucket cannot be told apart safely.
+    """
+    buckets: dict[str, list[UIElement]] = {}
+    for el in screen.elements:
+        if el.clickable or el.editable:
+            buckets.setdefault(stable_element_identity(el, screen), []).append(el)
+    for sid, prob in ranking.ranked:
+        if sid in extra_tried:
+            continue
+        hits = buckets.get(sid) or []
+        if len(hits) != 1:
+            continue
+        el = hits[0]
+        if el.index in excluded:
+            continue
+        if require_non_editable and el.editable:
+            continue
+        return el.index, prob
+    return None
+
+
 def _excluded_targets(state: RunState, screen: NormalizedScreen) -> set[int]:
     """Avoid repeating immediately useless or failed TAP targets by index + stable identity."""
     excluded: set[int] = set()
@@ -186,6 +283,60 @@ class JevBackend:
             max_text_len=36,
         )
 
+        cache_key = (
+            subgoal,
+            screen.fingerprint,
+            compute_page_signature(screen),
+            input_text or "",
+        )
+        if (
+            getattr(agent, "jev_reuse", False)
+            and getattr(agent, "jev_ranking_cache", False)
+            and not need_input
+        ):
+            entry = state.jev_ranking_cache.get(cache_key)
+            if entry is not None and entry.reuses < int(getattr(agent, "jev_reuse_max", 2)):
+                pick = resolve_ranked_pick(
+                    entry,
+                    screen=screen,
+                    excluded=excluded,
+                    extra_tried=entry.tried_stable_ids,
+                )
+                if pick is not None:
+                    idx, prob = pick
+                    el = screen.find_by_index(idx)
+                    if el is not None:
+                        entry.reuses += 1
+                        entry.tried_stable_ids.add(stable_element_identity(el, screen))
+                        state.metrics["jev_reused_steps"] = (
+                            int(state.metrics.get("jev_reused_steps", 0)) + 1
+                        )
+                        state.last_decision_source = "jev_reused"
+                        return BackendDecision(
+                            action=AgentAction(
+                                action=ActionType.TAP,
+                                target_index=idx,
+                                confidence=prob,
+                                source="jev",
+                                note=f"jev_reuse:{subgoal[:32]}"[:80],
+                            ),
+                            backend=self.name,
+                            abstain=False,
+                            confidence=prob,
+                            confidence_raw=prob,
+                            selected_label=el.to_jev_label(max_text_len=18),
+                            latency_ms=0.0,
+                            jev_tokens=0,
+                            description=f"Jev ranking reused (#{entry.reuses}) target={idx}",
+                            raw_action={
+                                "action": ActionType.TAP.value,
+                                "target_index": idx,
+                                "confidence": prob,
+                                "reused": True,
+                                "reuse_of_step": entry.created_step,
+                            },
+                        )
+
         # Diagnostic only: do NOT hard-abstain Jev before asking it; let Jev return TAP/SCROLL/BACK/BLOCKED.
         literal_tokens = extract_target_literals(subgoal)
         literal_missing_diag = False
@@ -252,6 +403,7 @@ class JevBackend:
             request_id=req_id,
         )
 
+        state.metrics["jev_calls"] = int(state.metrics.get("jev_calls", 0)) + 1
         try:
             jev_resp = agent._call_jev(state_payload, questions, shot_path)
         except JevClientError as exc:
@@ -275,6 +427,11 @@ class JevBackend:
         chosen_act = act_res.choice if act_res else ""
         confidence = act_res.confidence if act_res else 0.0
 
+        t_res = jev_resp.choices.get("target")
+        target_probs = dict(t_res.probabilities) if t_res is not None else {}
+        action_probs = dict(act_res.probabilities) if act_res is not None else {}
+        ranking_on = bool(getattr(agent, "jev_ranking_cache", False))
+
         def _abstain(reason: str) -> BackendDecision:
             return BackendDecision(
                 backend=self.name,
@@ -285,6 +442,19 @@ class JevBackend:
                 latency_ms=jev_resp.latency_ms,
                 server_latency_ms=jev_resp.server_latency_ms,
                 jev_tokens=jev_resp.input_tokens,
+                # Gated: _emit_jev_telemetry reads raw_action, so an always-populated
+                # abstain payload would change the emitted event on a default run.
+                raw_action=(
+                    {
+                        "action": chosen_act,
+                        "target_index": None,
+                        "confidence": confidence,
+                        "target_probs": target_probs,
+                        "action_probs": action_probs,
+                    }
+                    if ranking_on
+                    else {}
+                ),
             )
 
         if chosen_act == "BLOCKED":
@@ -327,6 +497,20 @@ class JevBackend:
         if min_conf > 0.0 and confidence < min_conf:
             return _abstain("low_confidence")
 
+        # Cached only once the executed target is known, so reuse can skip past it. Abstain
+        # paths above return first: they escalate to the Manager, which clears the cache.
+        if ranking_on:
+            ranking = build_jev_ranking(
+                screen=screen,
+                item_key=f"{subgoal}|{input_text or ''}",
+                step_num=step_num,
+                target_probs=target_probs,
+                action_probs=action_probs,
+                chosen_target_index=target_idx,
+            )
+            if ranking is not None:
+                state.jev_ranking_cache[cache_key] = ranking
+
         action = AgentAction(
             action=ActionType(chosen_act),
             target_index=target_idx,
@@ -347,7 +531,17 @@ class JevBackend:
             jev_tokens=jev_resp.input_tokens,
             description=f"Jev chose {chosen_act}"
             + (f" target={target_idx}" if target_idx is not None else ""),
-            raw_action={"action": chosen_act, "target_index": target_idx, "confidence": confidence},
+            raw_action=(
+                {
+                    "action": chosen_act,
+                    "target_index": target_idx,
+                    "confidence": confidence,
+                    "target_probs": target_probs,
+                    "action_probs": action_probs,
+                }
+                if ranking_on
+                else {"action": chosen_act, "target_index": target_idx, "confidence": confidence}
+            ),
         )
         return decision
 

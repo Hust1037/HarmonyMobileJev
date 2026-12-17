@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from ..cognition.jev_client import JevClientError, TypeSafeJevClient, make_choice
+from ..cognition.jev_client import JevClientError, TypeSafeJevClient, make_choice, resolve_jev_api_key
 from ..cognition.llm_client import GenerativeLLMClient, LLMClientError, load_claude_settings_env
 from ..core.config import (
     BRAIN_MODE_OPTIONS,
@@ -38,6 +38,11 @@ def get_setup_snapshot(config_path: Path | None = None) -> dict[str, Any]:
     claude_env = load_claude_settings_env()
 
     raw_jev_key = str(saved.get("typesafe_api_key") or os.getenv("TYPESAFE_API_KEY") or "").strip()
+    if not raw_jev_key:
+        jev_url_hint = str(
+            saved.get("jev_base_url") or os.getenv("JEV_BASE_URL") or "https://jev.bocha.cn/v1/systemone"
+        )
+        raw_jev_key = resolve_jev_api_key(base_url=jev_url_hint)
     if raw_jev_key.startswith("your_"):
         raw_jev_key = ""
 
@@ -262,6 +267,11 @@ def probe_jev_connection(
     effective_key = (api_key or "").strip()
     if not effective_key or "..." in effective_key or effective_key == "****":
         effective_key = str(saved.get("typesafe_api_key") or os.getenv("TYPESAFE_API_KEY") or "").strip()
+    if (not effective_key or "..." in effective_key or effective_key == "****"):
+        effective_key = resolve_jev_api_key(
+            base_url=base_url.strip()
+            or str(saved.get("jev_base_url") or os.getenv("JEV_BASE_URL") or "https://jev.bocha.cn/v1/systemone")
+        )
 
     try:
         client = TypeSafeJevClient(

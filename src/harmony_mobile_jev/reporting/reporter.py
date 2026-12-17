@@ -4,9 +4,31 @@ from __future__ import annotations
 
 import html
 import json
+import shutil
 from pathlib import Path
 
 from ..core.models import RunResult
+
+_RUN_ARTIFACT_FILES = ("trace.jsonl", "summary.json", "report.html", "jev_records.jsonl")
+_RUN_ARTIFACT_DIRS = ("screenshots",)
+
+
+def reset_run_artifacts(trace_dir: Path) -> None:
+    """Drop artifacts left by a previous run so a reused `--trace-dir` cannot mix two runs.
+
+    `summary.json` / `report.html` / `jev_records.jsonl` / `screenshots/` are only written when
+    a run finishes, so a run that dies mid-way leaves the previous run's summary sitting next
+    to its own `trace.jsonl`.
+    """
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    for name in _RUN_ARTIFACT_FILES:
+        path = trace_dir / name
+        if path.is_file():
+            path.unlink()
+    for name in _RUN_ARTIFACT_DIRS:
+        path = trace_dir / name
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def write_run_artifacts(result: RunResult, trace_dir: Path) -> None:

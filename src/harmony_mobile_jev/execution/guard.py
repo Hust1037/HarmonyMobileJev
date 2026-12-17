@@ -11,6 +11,7 @@ Enforces structural runtime invariants that hold across ALL HarmonyOS apps:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from ..core.models import ActionType, AgentAction, NormalizedScreen
@@ -51,6 +52,42 @@ def match_dangerous_action(
         if clean and clean.lower() in low:
             return True, clean, haystack[:60]
     return False, "", ""
+
+
+_BACK_AFFORDANCE_WORDS = ("back", "navigateup", "navigate_up", "arrow_left")
+_BACK_AFFORDANCE_PHRASES = ("返回", "上一页")
+
+
+def _mentions_back_word(haystack: str) -> bool:
+    """Whole-word match so `img_background` / `feedback_btn` / `callback_x` do not count.
+
+    Boundaries are anything outside `[a-z0-9]`, which keeps `img_back`, `btn-back` and
+    `arrow_left` matching while rejecting words that merely contain `back`.
+    """
+    return any(
+        re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", haystack) is not None
+        for word in _BACK_AFFORDANCE_WORDS
+    )
+
+
+def _has_back_affordance(screen: NormalizedScreen) -> bool:
+    """True when the screen itself exposes a top-left back affordance.
+
+    `observe()` anchors the first screen it sees in an app as that app's root, but an app
+    launched or restored into a sub-page (e.g. Settings -> account center) is not at its
+    root. A visible back chevron is structural proof that BACK is safe here.
+    """
+    if screen.screen_width <= 0 or screen.screen_height <= 0:
+        return False
+    max_x = screen.screen_width * 0.25
+    max_y = screen.screen_height * 0.15
+    for el in screen.elements:
+        if not el.clickable or el.bounds.left > max_x or el.bounds.top > max_y:
+            continue
+        haystack = f"{el.element_id} {el.description} {el.text}".lower()
+        if _mentions_back_word(haystack) or any(p in haystack for p in _BACK_AFFORDANCE_PHRASES):
+            return True
+    return False
 
 
 @dataclass
@@ -120,6 +157,8 @@ class NavigationGuard:
     def is_at_app_root(self, screen: NormalizedScreen) -> bool:
         fg = screen.foreground_bundle or ""
         if not fg or fg in self.launcher_bundles:
+            return False
+        if _has_back_affordance(screen):
             return False
         root_fp = self.app_root_fps.get(fg)
         depth = self.in_app_depth.get(fg, 0)

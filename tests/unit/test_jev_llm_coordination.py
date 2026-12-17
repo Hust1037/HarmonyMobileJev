@@ -1884,6 +1884,77 @@ class TestUniversalJevLlmCoordination(unittest.TestCase):
             {},
         )
 
+    def test_guard_allows_back_on_first_screen_when_it_shows_a_back_affordance(self) -> None:
+        from harmony_mobile_jev.execution.guard import NavigationGuard
+
+        def _screen(elements: list[UIElement], fp: str) -> NormalizedScreen:
+            return NormalizedScreen(
+                elements=elements,
+                fingerprint=fp,
+                foreground_bundle="com.huawei.hmos.settings",
+                screen_width=1260,
+                screen_height=2720,
+            )
+
+        def _el(index: int, element_id: str, *, clickable: bool = True, left: int = 40, top: int = 200) -> UIElement:
+            return UIElement(
+                index=index, node_type="Image", text="", element_id=element_id, description="",
+                bounds=Bounds(left, top, left + 120, top + 120),
+                clickable=clickable, scrollable=False, editable=False,
+            )
+
+        back = AgentAction(action=ActionType.BACK)
+
+        # App restored into a sub-page: first screen is anchored as "root" by observe(), but the
+        # visible back chevron proves BACK is safe. Reproduces the T1 account-center deadlock.
+        guard = NavigationGuard()
+        account_center = _screen([_el(0, "img_hwid_accountcenter_back")], "fp_account_center")
+        guard.observe(account_center)
+        self.assertFalse(guard.is_at_app_root(account_center))
+        self.assertFalse(
+            guard.would_exit_expected_app(
+                back, account_center, expected_app_bundles={"com.huawei.hmos.settings"}
+            )
+        )
+
+        # Genuine root with no back affordance in the top-left region must still block BACK.
+        guard_root = NavigationGuard()
+        settings_home = _screen([_el(0, "settings_search_entry", top=200)], "fp_home")
+        guard_root.observe(settings_home)
+        self.assertTrue(guard_root.is_at_app_root(settings_home))
+        self.assertTrue(
+            guard_root.would_exit_expected_app(
+                back, settings_home, expected_app_bundles={"com.huawei.hmos.settings"}
+            )
+        )
+
+        # A back-looking element outside the top-left header region does not count.
+        guard_low = NavigationGuard()
+        low_back = _screen([_el(0, "btn_back", top=2000)], "fp_low")
+        guard_low.observe(low_back)
+        self.assertTrue(guard_low.is_at_app_root(low_back))
+
+        # Non-clickable back element does not count.
+        guard_static = NavigationGuard()
+        static_back = _screen([_el(0, "img_back", clickable=False)], "fp_static")
+        guard_static.observe(static_back)
+        self.assertTrue(guard_static.is_at_app_root(static_back))
+
+        # Words that merely contain "back" are not a back chevron; treating them as one would
+        # let BACK through on a genuine root screen and pop the app off the task stack.
+        for decoy in ("img_background", "feedback_btn", "callback_submit", "backdrop_layer"):
+            guard_decoy = NavigationGuard()
+            decoy_screen = _screen([_el(0, decoy)], f"fp_{decoy}")
+            guard_decoy.observe(decoy_screen)
+            self.assertTrue(guard_decoy.is_at_app_root(decoy_screen), decoy)
+
+        # Separated and standalone forms still count.
+        for real in ("img_back", "btn-back", "back", "ic_arrow_left"):
+            guard_real = NavigationGuard()
+            real_screen = _screen([_el(0, real)], f"fp_{real}")
+            guard_real.observe(real_screen)
+            self.assertFalse(guard_real.is_at_app_root(real_screen), real)
+
     def test_app_switch_subgoal_pre_escalates_instead_of_tapping_inside_old_app(self) -> None:
         class CrossAppLegacyDriver(MockHarmonyDriver):
             def __init__(self) -> None:

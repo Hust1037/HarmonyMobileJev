@@ -28,7 +28,7 @@ from ..core.models import (
     compute_page_signature,
 )
 from ..execution.guard import NavigationGuard
-from ..reporting.reporter import write_run_artifacts
+from ..reporting.reporter import reset_run_artifacts, write_run_artifacts
 from .jev_executor import run_jev_step
 from .loop_state import (
     LoopState,
@@ -566,8 +566,7 @@ def run_goal_loop(
     stop_reason = "max_steps_reached"
 
     if agent.trace_dir is not None:
-        agent.trace_dir.mkdir(parents=True, exist_ok=True)
-        (agent.trace_dir / "trace.jsonl").write_text("", encoding="utf-8")
+        reset_run_artifacts(agent.trace_dir)
 
     for step_num in range(1, agent.max_steps + 1):
         screen, shot_path, obs_ms = _observe_step_screen(agent, step_num)

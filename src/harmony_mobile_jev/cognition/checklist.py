@@ -644,8 +644,15 @@ def _mismatch_wordset(item: PlanStep) -> tuple[set[str], str]:
     return {_norm(t) for t in extract_goal_terms(item.intent or "") if len(_norm(t)) >= 2}, "goal_terms"
 
 
-def should_block_mismatch(item: PlanStep, decision: Any, screen: NormalizedScreen) -> str | None:
-    """Return a reason when Jev picked an unrelated element although a matching candidate existed."""
+def evaluate_mismatch(
+    item: PlanStep, decision: Any, screen: NormalizedScreen
+) -> tuple[str | None, list[int]]:
+    """Return `(reason, matched_indices)` when Jev picked an unrelated element although a
+    matching candidate existed.
+
+    `matched_indices` is the untruncated list of other interactive elements whose label
+    contains a word of the item's wordset; it is what a local fallback may re-pick from.
+    """
     raw_action = getattr(decision, "action", None)
     if isinstance(raw_action, AgentAction):
         act_type = raw_action.action
@@ -654,26 +661,26 @@ def should_block_mismatch(item: PlanStep, decision: Any, screen: NormalizedScree
         try:
             act_type = ActionType(raw_action)
         except ValueError:
-            return None
+            return None, []
         target_index = getattr(decision, "target_index", None)
     else:
-        return None
+        return None, []
     if act_type != ActionType.TAP or target_index is None:
-        return None
+        return None, []
     selected = screen.find_by_index(target_index)
     if selected is None:
-        return None
+        return None, []
     if getattr(selected, "editable", False) or is_top_search_candidate(selected, screen):
-        return None
+        return None, []
     selected_label = _norm(f"{selected.text} {selected.description} {selected.element_id}")
     if any(word.lower() in selected_label for word in PROGRESS_WORDS):
-        return None
+        return None, []
     words, _source = _mismatch_wordset(item)
     words = {w for w in words if w}
     if not words:
-        return None
+        return None, []
     if any(w in selected_label for w in words):
-        return None
+        return None, []
     matched_indices = [
         el.index
         for el in screen.elements
@@ -682,5 +689,13 @@ def should_block_mismatch(item: PlanStep, decision: Any, screen: NormalizedScree
         and any(w in _element_label(el) for w in words)
     ]
     if not matched_indices:
-        return None
-    return f"mismatch_blocked(chosen=#{selected.index}, match_candidates={matched_indices[:5]})"
+        return None, []
+    return (
+        f"mismatch_blocked(chosen=#{selected.index}, match_candidates={matched_indices[:5]})",
+        matched_indices,
+    )
+
+
+def should_block_mismatch(item: PlanStep, decision: Any, screen: NormalizedScreen) -> str | None:
+    """Return a reason when Jev picked an unrelated element although a matching candidate existed."""
+    return evaluate_mismatch(item, decision, screen)[0]

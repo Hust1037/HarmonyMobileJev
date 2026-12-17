@@ -19,7 +19,7 @@ from ..core.models import (
     StepTrace,
     UIElement,
 )
-from ..reporting.reporter import write_run_artifacts
+from ..reporting.reporter import reset_run_artifacts, write_run_artifacts
 from .goal_runner import _compute_avg_latencies
 
 if TYPE_CHECKING:
@@ -85,8 +85,7 @@ def run_security_audit_loop(
             agent._emit("finding", step=f.step, finding=f)
 
     if agent.trace_dir is not None:
-        agent.trace_dir.mkdir(parents=True, exist_ok=True)
-        (agent.trace_dir / "trace.jsonl").write_text("", encoding="utf-8")
+        reset_run_artifacts(agent.trace_dir)
 
     for step_num in range(1, agent.max_steps + 1):
         if agent.brain == "ocr_hybrid":

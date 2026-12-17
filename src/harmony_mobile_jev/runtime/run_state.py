@@ -80,6 +80,10 @@ class RunState:
     jev_records: list[dict[str, Any]] = field(default_factory=list)
     backend_switches: list[dict[str, Any]] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
+    last_decision_source: str = ""
+    # Keyed by (intent, fingerprint, page_sig, input_text); values are executor_backends.JevRanking.
+    # Typed loosely to avoid a run_state <-> executor_backends import cycle.
+    jev_ranking_cache: dict[tuple[str, str, str, str], Any] = field(default_factory=dict)
 
     @property
     def step_count(self) -> int:

@@ -237,5 +237,39 @@ class TestManagerJevLoop(unittest.TestCase):
         self.assertTrue(all(s.action.source == "llm" for s in res.steps))
 
 
+class TestTraceDirReset(unittest.TestCase):
+    def test_reset_drops_previous_run_artifacts(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from harmony_mobile_jev.reporting.reporter import reset_run_artifacts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_dir = Path(tmp) / "run"
+            (trace_dir / "screenshots").mkdir(parents=True)
+            for name in ("trace.jsonl", "summary.json", "report.html", "jev_records.jsonl"):
+                (trace_dir / name).write_text("stale", encoding="utf-8")
+            (trace_dir / "screenshots" / "step_20_fallback.png").write_bytes(b"stale")
+            (trace_dir / "notes.txt").write_text("keep me", encoding="utf-8")
+
+            reset_run_artifacts(trace_dir)
+
+            for name in ("trace.jsonl", "summary.json", "report.html", "jev_records.jsonl"):
+                self.assertFalse((trace_dir / name).exists(), name)
+            self.assertFalse((trace_dir / "screenshots").exists())
+            self.assertTrue((trace_dir / "notes.txt").exists())
+
+    def test_reset_creates_missing_dir(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from harmony_mobile_jev.reporting.reporter import reset_run_artifacts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_dir = Path(tmp) / "never" / "used"
+            reset_run_artifacts(trace_dir)
+            self.assertTrue(trace_dir.is_dir())
+
+
 if __name__ == "__main__":
     unittest.main()

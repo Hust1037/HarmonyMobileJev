@@ -29,15 +29,22 @@ from ..cognition.checklist import (
     append_observed_texts,
     apply_manager_checklist_update,
     checklist_items_payload,
+    evaluate_mismatch,
     format_checklist_for_prompt,
     rule_summary,
-    should_block_mismatch,
     tick_due_items,
     try_build_simple_checklist,
 )
 from ..cognition.llm_client import LLMClientError, LLMDecision
 from ..cognition.planner import PlanStep
-from ..core.intent import extract_input_text_from_goal, extract_target_app_names, resolve_target_app_bundle
+from ..core.intent import (
+    _NEEDS_PLAN_CUE_RE,
+    extract_input_text_from_goal,
+    extract_target_app_names,
+    extract_target_literals,
+    literal_matches_text,
+    resolve_target_app_bundle,
+)
 from ..core.models import (
     ActionType,
     AgentAction,
@@ -48,7 +55,7 @@ from ..core.models import (
 )
 from ..execution.guard import NavigationGuard, match_dangerous_action
 from ..reporting.console import format_tool_output
-from ..reporting.reporter import write_run_artifacts
+from ..reporting.reporter import reset_run_artifacts, write_run_artifacts
 from .events import (
     BackendFallbackEvent,
     ChecklistCreatedEvent,
@@ -71,10 +78,12 @@ from .events import (
     ManagerPlanEvent,
     ManagerResponseEvent,
     MismatchBlockedEvent,
+    MismatchFallbackEvent,
     ResultEvent,
     RetryEvent,
     StartEvent,
     StepBudgetExhaustedEvent,
+    StepLatencyEvent,
     TickRuleRejectedEvent,
     ToolExecutionEvent,
     UIStateDiffEvent,
@@ -83,6 +92,7 @@ from .executor_backends import (
     BackendDecision,
     JevBackend,
     LlmBackend,
+    _excluded_targets,
     compare_screens,
     describe_action_for_ledger,
     stable_element_identity,
@@ -99,10 +109,12 @@ def _emit_event(agent: HarmonyMobileJevAgent, event: Any) -> None:
     agent._emit(str(etype), **payload)
 
 
-def _observe_screen(agent: HarmonyMobileJevAgent, step_num: int) -> tuple[NormalizedScreen, str | None, float]:
-    screen, obs_ms = agent._observe()
+def _observe_screen(
+    agent: HarmonyMobileJevAgent, step_num: int
+) -> tuple[NormalizedScreen, str | None, float, float, float]:
+    screen, obs_ms, dump_ms, normalize_ms = agent._observe_timed()
     shot_path = agent._save_step_screenshot(step_num)
-    return screen, shot_path, obs_ms
+    return screen, shot_path, obs_ms, dump_ms, normalize_ms
 
 
 def _format_previous_screen(prev: NormalizedScreen | None) -> str:
@@ -867,7 +879,15 @@ def _init_checklist_metrics() -> dict[str, Any]:
         "mode": "manager_checklist",
         "steps_total": 0,
         "observe_ms": 0.0,
+        "observe_dump_ms": 0.0,
+        "observe_normalize_ms": 0.0,
+        "observe_count": 0,
+        "sleep_ms": 0.0,
+        "sleep_count": 0,
+        "execute_ms": 0.0,
+        "wall_ms": 0.0,
         "jev_ms": 0.0,
+        "jev_calls": 0,
         "llm_ms": 0.0,
         "jev_steps": 0,
         "llm_manager_calls": 0,
@@ -904,13 +924,24 @@ def _sleep_after_execution(
     agent: HarmonyMobileJevAgent,
     screen: NormalizedScreen,
     action: AgentAction | None,
-) -> None:
+) -> float:
+    """Settle after an action; returns the milliseconds actually slept."""
     if agent.step_delay_sec <= 0 or action is None:
-        return
+        return 0.0
     launched = action.action == ActionType.OPEN_APP or (
         screen.foreground_bundle in agent.LAUNCHER_BUNDLES and action.action == ActionType.TAP
     )
-    time.sleep(max(agent.step_delay_sec, 1.2) if launched else agent.step_delay_sec)
+    delay = max(agent.step_delay_sec, 1.2) if launched else agent.step_delay_sec
+    t0 = time.perf_counter()
+    time.sleep(delay)
+    return (time.perf_counter() - t0) * 1000.0
+
+
+def _accumulate_sleep(metrics: dict[str, Any], slept_ms: float) -> None:
+    if slept_ms <= 0:
+        return
+    metrics["sleep_ms"] = float(metrics.get("sleep_ms", 0.0)) + slept_ms
+    metrics["sleep_count"] = int(metrics.get("sleep_count", 0)) + 1
 
 
 def _checklist_escalation_note(reason: str, item: PlanStep | None, state: RunState) -> str:
@@ -1010,6 +1041,8 @@ def _manager_turn_checklist(
 ) -> _ChecklistManagerResult:
     metrics = state.metrics
     metrics["llm_manager_calls"] = int(metrics.get("llm_manager_calls", 0)) + 1
+    # The Manager may change semantics without changing the screen; drop cached rankings.
+    state.jev_ranking_cache.clear()
     escalation_note = _checklist_escalation_note(reason, item, state)
     checklist_text = format_checklist_for_prompt(state.steps_plan)
     if item is not None:
@@ -1082,7 +1115,7 @@ def _manager_turn_checklist(
             shot_path=shot_path,
         )
         metrics["llm_executor_steps"] = int(metrics.get("llm_executor_steps", 0)) + 1
-        _sleep_after_execution(agent, screen, action)
+        _accumulate_sleep(metrics, _sleep_after_execution(agent, screen, action))
         return _ChecklistManagerResult(acted=True, updated=bool(info.get("changed")))
     return _ChecklistManagerResult(updated=bool(info.get("changed")))
 
@@ -1154,6 +1187,104 @@ def _note_item_escalation(
     if owned:
         state.item_llm_owned.add(item.id)
     return e_cnt, t_cnt, owned
+
+
+def _free_router_reason(state: RunState, item: PlanStep) -> str | None:
+    """Escalate straight to the Manager for items a choice model structurally cannot do.
+
+    Only free, already-available signals are used. Extraction / comparison / counting
+    intents cannot be answered by picking one screen element, so the Jev round-trip
+    would be wasted.
+    """
+    if _NEEDS_PLAN_CUE_RE.search(item.intent or ""):
+        counts = state.metrics.setdefault("router_decisions", {})
+        if isinstance(counts, dict):
+            counts["needs_llm"] = int(counts.get("needs_llm", 0)) + 1
+        return "router_needs_llm"
+    return None
+
+
+def _router_direct_action(
+    *,
+    state: RunState,
+    screen: NormalizedScreen,
+    item: PlanStep,
+    input_text: str | None,
+) -> AgentAction | None:
+    """Tap a uniquely literal-matched element without asking Jev.
+
+    Returns None on zero or multiple hits: ambiguity must still go through Jev.
+    """
+    if input_text:
+        return None
+    literals = extract_target_literals(item.intent or "")
+    if not literals:
+        return None
+    excluded = _excluded_targets(state, screen)
+    hits = [
+        el
+        for el in screen.elements
+        if el.clickable
+        and not el.editable
+        and el.index not in excluded
+        and any(
+            literal_matches_text(tok, f"{el.text} {el.description} {el.element_id}")
+            for tok in literals
+        )
+    ]
+    if len(hits) != 1:
+        return None
+    cand = AgentAction(
+        action=ActionType.TAP,
+        target_index=hits[0].index,
+        confidence=1.0,
+        source="rule",
+        note=f"router_literal:{item.id}"[:80],
+    )
+    if evaluate_mismatch(item, BackendDecision(action=cand), screen)[0]:
+        return None
+    return cand
+
+
+def _pick_mismatch_fallback(
+    agent: HarmonyMobileJevAgent,
+    *,
+    state: RunState,
+    screen: NormalizedScreen,
+    item: PlanStep,
+    matched_indices: list[int],
+    decision: BackendDecision,
+) -> AgentAction | None:
+    """Re-pick the best word-matching candidate using Jev's own probability ranking.
+
+    Costs no extra Jev call and no extra observation; the caller executes the returned
+    action in the same step instead of escalating to the Manager LLM. Returns None when
+    the response carried no ranking, or when no matching candidate survives the filters.
+    """
+    del agent
+    raw_probs = decision.raw_action.get("target_probs") or {}
+    probs = {int(k): float(v) for k, v in raw_probs.items() if str(k).isdigit()}
+    if not probs:
+        return None
+    excluded = _excluded_targets(state, screen)
+    for idx in sorted(
+        (i for i in matched_indices if i in probs and i not in excluded),
+        key=lambda i: (-probs[i], i),
+    ):
+        el = screen.find_by_index(idx)
+        if el is None or not el.clickable or el.editable:
+            continue
+        cand = AgentAction(
+            action=ActionType.TAP,
+            target_index=idx,
+            confidence=probs[idx],
+            source="jev",
+            note=f"mismatch_fallback:{item.id}"[:80],
+        )
+        if evaluate_mismatch(item, BackendDecision(action=cand), screen)[0]:
+            continue
+        return cand
+    return None
 
 
 def _emit_jev_telemetry(
@@ -1334,6 +1465,8 @@ def _run_checklist_step(
         state.current_subgoal = current.intent
 
         gate_reason = _checklist_gate_reason(agent, state, screen, current)
+        if gate_reason is None and getattr(agent, "router_enabled", False):
+            gate_reason = _free_router_reason(state, current)
         if gate_reason:
             if manager_called:
                 return False, False, ""
@@ -1372,28 +1505,59 @@ def _run_checklist_step(
 
         # ---- Jev single-action executor
         input_text = _checklist_input_text(current, state)
+        direct_action = (
+            _router_direct_action(
+                state=state, screen=screen, item=current, input_text=input_text
+            )
+            if getattr(agent, "router_literal_direct", False)
+            else None
+        )
         _emit_event(
             agent,
             ExecutorInputEvent(
                 step=step_num,
                 current_subgoal=current.intent,
-                backend=state.active_backend,
+                backend="rule" if direct_action is not None else state.active_backend,
             ),
         )
-        decision = _run_executor_backend(
-            agent,
-            state=state,
-            screen=screen,
-            subgoal=current.intent,
-            input_text=input_text,
-            step_num=step_num,
-            shot_path=shot_path,
-        )
+        state.last_decision_source = ""
+        if direct_action is not None:
+            decision = BackendDecision(
+                action=direct_action,
+                backend="rule",
+                abstain=False,
+                confidence=1.0,
+                latency_ms=0.0,
+                description=f"router literal direct -> #{direct_action.target_index}",
+                raw_action={
+                    "action": ActionType.TAP.value,
+                    "target_index": direct_action.target_index,
+                    "confidence": 1.0,
+                    "router": "literal_direct",
+                },
+            )
+            state.last_decision_source = "router_rule"
+            counts = metrics.setdefault("router_decisions", {})
+            if isinstance(counts, dict):
+                counts["literal_direct"] = int(counts.get("literal_direct", 0)) + 1
+            metrics["router_rule_steps"] = int(metrics.get("router_rule_steps", 0)) + 1
+        else:
+            decision = _run_executor_backend(
+                agent,
+                state=state,
+                screen=screen,
+                subgoal=current.intent,
+                input_text=input_text,
+                step_num=step_num,
+                shot_path=shot_path,
+            )
         if decision.backend == "jev":
             _emit_jev_telemetry(agent, state, screen, decision, step_num, current.intent, input_text)
             metrics["jev_ms"] = float(metrics.get("jev_ms", 0.0)) + float(decision.latency_ms or 0.0)
-        else:
+        elif decision.backend == "llm":
             metrics["llm_ms"] = float(metrics.get("llm_ms", 0.0)) + float(decision.latency_ms or 0.0)
+        if not state.last_decision_source:
+            state.last_decision_source = decision.backend
         state.total_jev_tokens += int(decision.jev_tokens)
         if decision.backend == "llm":
             state.total_llm_tokens += int(decision.llm_input_tokens) + int(decision.llm_output_tokens)
@@ -1405,7 +1569,7 @@ def _run_checklist_step(
                 "jev_error" if decision.error else "no_action"
             )
         if escalation_reason is None and action is not None and decision.backend == "jev":
-            mismatch = should_block_mismatch(current, decision, screen)
+            mismatch, matched_indices = evaluate_mismatch(current, decision, screen)
             if mismatch:
                 chosen_el = (
                     screen.find_by_index(action.target_index)
@@ -1427,7 +1591,55 @@ def _run_checklist_step(
                         matched_candidates=matched_n,
                     ),
                 )
-                escalation_reason = "mismatch_blocked"
+                fallback_action = (
+                    _pick_mismatch_fallback(
+                        agent,
+                        state=state,
+                        screen=screen,
+                        item=current,
+                        matched_indices=matched_indices,
+                        decision=decision,
+                    )
+                    if getattr(agent, "jev_mismatch_fallback", False)
+                    else None
+                )
+                if fallback_action is not None:
+                    fb_el = screen.find_by_index(fallback_action.target_index)
+                    original_index = action.target_index
+                    decision.action = fallback_action
+                    decision.confidence = fallback_action.confidence
+                    decision.confidence_raw = fallback_action.confidence
+                    decision.selected_label = (
+                        fb_el.to_jev_label(max_text_len=18) if fb_el is not None else ""
+                    )
+                    decision.description = (
+                        f"mismatch fallback -> #{fallback_action.target_index} "
+                        f"(p={fallback_action.confidence:.2f})"
+                    )
+                    action = fallback_action
+                    state.last_decision_source = "jev_fallback"
+                    metrics["jev_fallback_picks"] = (
+                        int(metrics.get("jev_fallback_picks", 0)) + 1
+                    )
+                    # `_emit_jev_telemetry` already reported Jev's original pick, so this event is
+                    # what tells an event consumer which target actually gets executed.
+                    _emit_event(
+                        agent,
+                        MismatchFallbackEvent(
+                            step=step_num,
+                            item_id=current.id,
+                            from_index=original_index,
+                            to_index=fallback_action.target_index,
+                            to_label=decision.selected_label,
+                            probability=fallback_action.confidence,
+                        ),
+                    )
+                    if state.jev_records and state.jev_records[-1].get("step") == step_num:
+                        state.jev_records[-1]["mismatch_fallback_target"] = (
+                            fallback_action.target_index
+                        )
+                else:
+                    escalation_reason = "mismatch_blocked"
         if escalation_reason is None and action is not None:
             matched, keyword, target_label = match_dangerous_action(
                 action, screen, getattr(agent, "danger_keywords", ())
@@ -1444,8 +1656,20 @@ def _run_checklist_step(
                         target_label=target_label,
                     ),
                 )
-                if policy == "block" and decision.backend == "jev":
+                if policy == "block" and decision.backend in {"jev", "rule"}:
                     escalation_reason = "danger_blocked"
+
+        if escalation_reason is not None and state.last_decision_source == "jev_reused":
+            # A reused pick was vetoed: stop walking this ranking and ask Jev again next step.
+            state.jev_ranking_cache.pop(
+                (
+                    current.intent,
+                    screen.fingerprint,
+                    compute_page_signature(screen),
+                    input_text or "",
+                ),
+                None,
+            )
 
         if escalation_reason is not None:
             current.attempts += 1
@@ -1525,10 +1749,12 @@ def _run_checklist_step(
         if decision.backend == "jev":
             metrics["jev_steps"] = int(metrics.get("jev_steps", 0)) + 1
             current.attempts += 1
+        elif decision.backend == "rule":
+            current.attempts += 1
         else:
             metrics["llm_executor_steps"] = int(metrics.get("llm_executor_steps", 0)) + 1
         _maybe_trip_circuit_breaker(agent, state=state, step_num=step_num, decision=decision)
-        _sleep_after_execution(agent, screen, action)
+        _accumulate_sleep(metrics, _sleep_after_execution(agent, screen, action))
         return False, False, ""
 
 
@@ -1538,16 +1764,47 @@ def _run_checklist_loop(agent: HarmonyMobileJevAgent, *, state: RunState) -> Run
     stop_reason = "max_steps_reached"
     metrics = state.metrics if state.metrics else _init_checklist_metrics()
     state.metrics = metrics
+    t_loop0 = time.perf_counter()
     for step_num in range(1, agent.max_steps + 1):
         try:
-            screen, shot_path, obs_ms = _observe_screen(agent, step_num)
+            screen, shot_path, obs_ms, dump_ms, normalize_ms = _observe_screen(agent, step_num)
         except Exception as exc:
             _emit_event(agent, ErrorEvent(step=step_num, scope="observe", error=str(exc)[:200]))
             stop_reason = "observe_error"
             break
+
+        settle_sec = float(getattr(agent, "settle_reobserve_sec", 0.0) or 0.0)
+        if (
+            settle_sec > 0
+            and state.steps
+            and state.steps[-1].screen_fingerprint == screen.fingerprint
+        ):
+            t_settle = time.perf_counter()
+            time.sleep(settle_sec)
+            try:
+                screen2, shot2, obs2, dump2, norm2 = _observe_screen(agent, step_num)
+            except Exception:
+                screen2 = None
+            metrics["settle_ms"] = (
+                float(metrics.get("settle_ms", 0.0)) + (time.perf_counter() - t_settle) * 1000.0
+            )
+            metrics["settle_reobserves"] = int(metrics.get("settle_reobserves", 0)) + 1
+            if screen2 is not None:
+                obs_ms += obs2
+                dump_ms += dump2
+                normalize_ms += norm2
+                if screen2.fingerprint != screen.fingerprint:
+                    metrics["settle_recoveries"] = int(metrics.get("settle_recoveries", 0)) + 1
+                    screen, shot_path = screen2, shot2
+
         state.step_number = step_num
         metrics["steps_total"] = int(metrics.get("steps_total", 0)) + 1
         metrics["observe_ms"] = float(metrics.get("observe_ms", 0.0)) + float(obs_ms)
+        metrics["observe_dump_ms"] = float(metrics.get("observe_dump_ms", 0.0)) + float(dump_ms)
+        metrics["observe_normalize_ms"] = (
+            float(metrics.get("observe_normalize_ms", 0.0)) + float(normalize_ms)
+        )
+        metrics["observe_count"] = int(metrics.get("observe_count", 0)) + 1
         state.visited_fps.add(screen.fingerprint)
         if state.nav_guard is not None:
             state.nav_guard.observe(screen)
@@ -1577,6 +1834,8 @@ def _run_checklist_loop(agent: HarmonyMobileJevAgent, *, state: RunState) -> Run
         if screen.sanitizer_alerts:
             agent._emit("sanitizer_alert", step=step_num, alerts=screen.sanitizer_alerts)
 
+        esc_before = dict(metrics.get("escalations") or {})
+        sleep_before = float(metrics.get("sleep_ms", 0.0))
         finished, ok, reason = _run_checklist_step(
             agent,
             state=state,
@@ -1584,6 +1843,16 @@ def _run_checklist_loop(agent: HarmonyMobileJevAgent, *, state: RunState) -> Run
             shot_path=shot_path,
             step_num=step_num,
             obs_ms=obs_ms,
+        )
+        _emit_step_latency(
+            agent,
+            state=state,
+            step_num=step_num,
+            obs_ms=obs_ms,
+            dump_ms=dump_ms,
+            normalize_ms=normalize_ms,
+            slept_ms=float(metrics.get("sleep_ms", 0.0)) - sleep_before,
+            escalations_before=esc_before,
         )
         if finished:
             success = ok
@@ -1594,7 +1863,46 @@ def _run_checklist_loop(agent: HarmonyMobileJevAgent, *, state: RunState) -> Run
             agent,
             StepBudgetExhaustedEvent(step=agent.max_steps, max_steps=agent.max_steps),
         )
+    metrics["wall_ms"] = (time.perf_counter() - t_loop0) * 1000.0
+    metrics["execute_ms"] = sum(float(s.execute_ms or 0.0) for s in state.steps)
     return _finalize_result(agent, state=state, success=success, stop_reason=stop_reason)
+
+
+def _emit_step_latency(
+    agent: HarmonyMobileJevAgent,
+    *,
+    state: RunState,
+    step_num: int,
+    obs_ms: float,
+    dump_ms: float,
+    normalize_ms: float,
+    slept_ms: float,
+    escalations_before: dict[str, Any],
+) -> None:
+    """Emit one per-step latency attribution event (measurement only, no control flow)."""
+    trace = state.steps[-1] if state.steps and state.steps[-1].step == step_num else None
+    escalation = ""
+    esc_after = state.metrics.get("escalations") or {}
+    if isinstance(esc_after, dict):
+        for reason, count in esc_after.items():
+            if int(count) > int(escalations_before.get(reason, 0)):
+                escalation = str(reason)
+                break
+    _emit_event(
+        agent,
+        StepLatencyEvent(
+            step=step_num,
+            observe_ms=float(obs_ms),
+            dump_ms=float(dump_ms),
+            normalize_ms=float(normalize_ms),
+            decide_ms=float(trace.decide_ms) if trace else 0.0,
+            execute_ms=float(trace.execute_ms) if trace else 0.0,
+            sleep_ms=float(slept_ms),
+            backend=str(trace.action.source) if trace else "",
+            decision_source=state.last_decision_source,
+            escalation=escalation,
+        ),
+    )
 
 
 def _finalize_result(
@@ -1693,8 +2001,7 @@ def run_manager_loop(
         )
 
     if agent.trace_dir is not None:
-        agent.trace_dir.mkdir(parents=True, exist_ok=True)
-        (agent.trace_dir / "trace.jsonl").write_text("", encoding="utf-8")
+        reset_run_artifacts(agent.trace_dir)
 
     state = _init_manager_state(
         agent,
@@ -1719,13 +2026,21 @@ def run_manager_loop(
     stop_reason = "max_steps_reached"
     for step_num in range(1, agent.max_steps + 1):
         try:
-            screen, shot_path, obs_ms = _observe_screen(agent, step_num)
+            screen, shot_path, obs_ms, dump_ms, normalize_ms = _observe_screen(agent, step_num)
         except Exception as exc:
             _emit_event(agent, ErrorEvent(step=step_num, scope="observe", error=str(exc)[:200]))
             stop_reason = "observe_error"
             break
 
         state.step_number = step_num
+        state.metrics["observe_ms"] = float(state.metrics.get("observe_ms", 0.0)) + float(obs_ms)
+        state.metrics["observe_dump_ms"] = (
+            float(state.metrics.get("observe_dump_ms", 0.0)) + float(dump_ms)
+        )
+        state.metrics["observe_normalize_ms"] = (
+            float(state.metrics.get("observe_normalize_ms", 0.0)) + float(normalize_ms)
+        )
+        state.metrics["observe_count"] = int(state.metrics.get("observe_count", 0)) + 1
         state.visited_fps.add(screen.fingerprint)
         if state.nav_guard is not None:
             state.nav_guard.observe(screen)
@@ -1973,7 +2288,9 @@ def run_manager_loop(
                 screen.foreground_bundle in agent.LAUNCHER_BUNDLES
                 and decision.action.action == ActionType.TAP
             )
+            t_sleep = time.perf_counter()
             time.sleep(max(agent.step_delay_sec, 1.2) if launched else agent.step_delay_sec)
+            _accumulate_sleep(state.metrics, (time.perf_counter() - t_sleep) * 1000.0)
     else:
         _emit_event(
             agent,

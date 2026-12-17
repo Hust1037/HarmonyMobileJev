@@ -321,6 +321,19 @@ class MismatchBlockedEvent(Event):
 
 
 @dataclass
+class MismatchFallbackEvent(Event):
+    """Jev's own ranking re-picked a word-matching target; no Manager escalation happened."""
+
+    type: ClassVar[str] = "mismatch_fallback"
+    step: int = 0
+    item_id: int = 0
+    from_index: int | None = None
+    to_index: int | None = None
+    to_label: str = ""
+    probability: float = 0.0
+
+
+@dataclass
 class DangerBlockedEvent(Event):
     type: ClassVar[str] = "danger_blocked"
     step: int = 0
@@ -328,3 +341,18 @@ class DangerBlockedEvent(Event):
     policy: str = "block"
     keyword: str = ""
     target_label: str = ""
+
+
+@dataclass
+class StepLatencyEvent(Event):
+    type: ClassVar[str] = "step_latency"
+    step: int = 0
+    observe_ms: float = 0.0
+    dump_ms: float = 0.0
+    normalize_ms: float = 0.0
+    decide_ms: float = 0.0
+    execute_ms: float = 0.0
+    sleep_ms: float = 0.0
+    backend: str = ""
+    decision_source: str = ""
+    escalation: str = ""

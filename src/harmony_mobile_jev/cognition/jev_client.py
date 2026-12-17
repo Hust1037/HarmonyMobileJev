@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any, Protocol
 
 from ..core.models import (
@@ -24,6 +25,49 @@ from ..core.models import (
 
 class JevClientError(RuntimeError):
     """Raised when TypeSafe Jev API call fails."""
+
+
+def _read_claude_settings_env() -> dict[str, str]:
+    """Read the `env` block from `~/.claude/settings.json` if present."""
+    cfg_path = Path.home() / ".claude" / "settings.json"
+    try:
+        if not cfg_path.is_file():
+            return {}
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        env = data.get("env")
+        if isinstance(env, dict):
+            return {str(k): str(v) for k, v in env.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _is_bocha_endpoint(base_url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    except Exception:
+        host = base_url.lower()
+    return "bocha" in host
+
+
+def resolve_jev_api_key(api_key: str | None = None, base_url: str | None = None) -> str:
+    """Resolve Jev API key for the target endpoint (Bocha or TypeSafe).
+
+    Precedence for Bocha endpoints: explicit arg -> `BOCHA_JEV_API_KEY` env ->
+    `env.BOCHA_JEV_API_KEY` in `~/.claude/settings.json` -> `TYPESAFE_API_KEY` env.
+    For other endpoints: explicit arg -> `TYPESAFE_API_KEY` env.
+    """
+    if api_key and str(api_key).strip():
+        return str(api_key).strip()
+    resolved_url = base_url or os.getenv("JEV_BASE_URL", TypeSafeJevClient.DEFAULT_URL)
+    if _is_bocha_endpoint(resolved_url):
+        env_key = os.getenv("BOCHA_JEV_API_KEY", "").strip()
+        if env_key:
+            return env_key
+        claude_key = _read_claude_settings_env().get("BOCHA_JEV_API_KEY", "").strip()
+        if claude_key:
+            return claude_key
+    return os.getenv("TYPESAFE_API_KEY", "").strip()
 
 
 class JevClient(Protocol):
@@ -152,13 +196,21 @@ class TypeSafeJevClient:
     ) -> None:
         self.base_url = base_url or os.getenv("JEV_BASE_URL", self.DEFAULT_URL)
         is_local = any(h in self.base_url for h in ("127.0.0.1", "localhost", "0.0.0.0"))
-        self.api_key = api_key or os.getenv("TYPESAFE_API_KEY", "")
+        self.api_key = resolve_jev_api_key(api_key, self.base_url)
         if not self.api_key and not is_local:
             raise JevClientError(
-                "Missing TYPESAFE_API_KEY. Set it in `.env.local` / environment, "
+                "Missing Jev API key. Set BOCHA_JEV_API_KEY (for Bocha Jev) or "
+                "TYPESAFE_API_KEY in environment / `~/.claude/settings.json`, "
                 "point `--jev-url` to a local Jev server, or run with `--mock`."
             )
-        self.model = model or os.getenv("JEV_MODEL", "." if is_local else "jev-1.14.0")
+        if model:
+            self.model = model
+        elif os.getenv("JEV_MODEL"):
+            self.model = os.getenv("JEV_MODEL", "")
+        elif _is_bocha_endpoint(self.base_url):
+            self.model = "bocha-jev-v1"
+        else:
+            self.model = "." if is_local else "jev-1.14.0"
         self.timeout_sec = timeout_sec
         self.max_retries = max_retries
         self._parsed_url = urllib.parse.urlsplit(self.base_url)

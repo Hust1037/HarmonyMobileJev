@@ -30,6 +30,14 @@ CONFIG_TO_ENV: dict[str, str] = {
     "checklist_mode": "HMJEV_CHECKLIST_MODE",
     "danger_keywords": "HMJEV_DANGER_KEYWORDS",
     "danger_policy": "HMJEV_DANGER_POLICY",
+    # Latency-experiment switches (all default off; see runtime/executor_backends.py)
+    "jev_ranking_cache": "HMJEV_JEV_RANKING_CACHE",
+    "jev_mismatch_fallback": "HMJEV_JEV_MISMATCH_FALLBACK",
+    "jev_reuse": "HMJEV_JEV_REUSE",
+    "jev_reuse_max": "HMJEV_JEV_REUSE_MAX",
+    "router": "HMJEV_ROUTER",
+    "router_literal_direct": "HMJEV_ROUTER_LITERAL_DIRECT",
+    "settle_reobserve_sec": "HMJEV_SETTLE_REOBSERVE_SEC",
 }
 
 DEFAULT_DANGER_KEYWORDS: tuple[str, ...] = (
