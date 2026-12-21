@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -48,6 +49,31 @@ def _is_bocha_endpoint(base_url: str) -> bool:
     except Exception:
         host = base_url.lower()
     return "bocha" in host
+
+
+def _is_private_or_local_host(base_url_or_host: str) -> bool:
+    """Return True for localhost, RFC1918/ULA private IPs, bare hostnames, or internal TLDs."""
+    raw = (base_url_or_host or "").strip()
+    if not raw:
+        return False
+    if "://" in raw:
+        host = (urllib.parse.urlsplit(raw).hostname or "").strip().lower()
+    else:
+        host = raw.strip("[]").split(":", 1)[0].strip().lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".local", ".internal", ".lan", ".corp", ".intranet")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+    except ValueError:
+        # Single-label hostnames (e.g. Docker/k8s/VPN internal service names) never require public TLS/API keys.
+        return "." not in host
+
+
+def _env_truthy(name: str) -> bool:
+    return (os.getenv(name) or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def resolve_jev_api_key(api_key: str | None = None, base_url: str | None = None) -> str:
@@ -195,13 +221,18 @@ class TypeSafeJevClient:
         max_retries: int = 2,
     ) -> None:
         self.base_url = base_url or os.getenv("JEV_BASE_URL", self.DEFAULT_URL)
-        is_local = any(h in self.base_url for h in ("127.0.0.1", "localhost", "0.0.0.0"))
+        is_local = _is_private_or_local_host(self.base_url)
+        if _env_truthy("HMJEV_JEV_NO_PUBLIC") and not is_local:
+            raise JevClientError(
+                f"Public Jev endpoint blocked by HMJEV_JEV_NO_PUBLIC=1 ({self.base_url}). "
+                "Point `JEV_BASE_URL` / `--jev-url` to your intranet or localhost Jev service."
+            )
         self.api_key = resolve_jev_api_key(api_key, self.base_url)
         if not self.api_key and not is_local:
             raise JevClientError(
                 "Missing Jev API key. Set BOCHA_JEV_API_KEY (for Bocha Jev) or "
                 "TYPESAFE_API_KEY in environment / `~/.claude/settings.json`, "
-                "point `--jev-url` to a local Jev server, or run with `--mock`."
+                "point `--jev-url` to a local/intranet Jev server, or run with `--mock`."
             )
         if model:
             self.model = model
@@ -235,6 +266,8 @@ class TypeSafeJevClient:
 
     def _uses_proxy(self) -> bool:
         host = self._parsed_url.hostname or ""
+        if _is_private_or_local_host(host):
+            return False
         scheme = (self._parsed_url.scheme or "https").lower()
         if host and urllib.request.proxy_bypass(host):
             return False

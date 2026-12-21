@@ -184,7 +184,21 @@ class HmDriver2Adapter:
 
     def list_installed_apps(self) -> list[str]:
         if hasattr(self._driver, "list_apps"):
-            return sorted(set(str(b) for b in (self._driver.list_apps() or [])))
+            fn = self._driver.list_apps
+            apps: Any = None
+            try:
+                # hmdriver2 defaults to include_system_apps=False and filters out
+                # `com.huawei*` system bundles such as Settings; request all apps.
+                apps = fn(include_system_apps=True)
+            except TypeError:
+                try:
+                    apps = fn(True)
+                except TypeError:
+                    apps = fn()
+            except Exception:
+                apps = None
+            if apps:
+                return sorted(set(str(b) for b in apps if str(b).strip()))
         return self._get_hdc_helper().list_installed_apps()
 
     def get_foreground_app(self) -> tuple[str, str]:

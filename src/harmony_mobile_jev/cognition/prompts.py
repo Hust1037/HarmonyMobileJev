@@ -258,6 +258,8 @@ _CHECKLIST_SYSTEM_ADDENDUM = (
     "- {\"type\":\"app_visited\",\"bundle\":\"...\"}: foreground switches to that installed bundle (not the initial app).\n"
     "- {\"type\":\"left_screen\"}: current popup/page is left (screen signature changes, keyboard ignored).\n"
     "If unsure, set tick_rule to null. Invalid rules are silently dropped to null.\n"
+    "Split UI navigation (`click/open` = fast Jev item) cleanly from `long_press`/`copy`/clipboard or extraction steps; "
+    "prefer `app_visited`/`left_screen`/`input_filled` or visible grounded labels over guessing unseen `text_visible` strings.\n"
     "Jev executes the first unfinished item alone (bounded steps). You are called at init, final_review, and when "
     "an item is blocked/budget-exhausted/stalled; then update the checklist, give a direct action, or finish."
 )

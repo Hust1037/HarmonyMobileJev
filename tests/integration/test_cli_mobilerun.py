@@ -18,6 +18,20 @@ from harmony_mobile_jev.cognition.jev_client import MockJevClient
 
 
 class TestMobilerunCli(unittest.TestCase):
+    def setUp(self) -> None:
+        # Keep developer `.env.local` and `~/.hmjev/config.json` from leaking into the test process.
+        self._old_env = os.environ.copy()
+        self._tmp_cfg_dir = tempfile.TemporaryDirectory()
+        os.environ["HMJEV_CONFIG_PATH"] = str(Path(self._tmp_cfg_dir.name) / "config.json")
+        self._dotenv_patch = patch("harmony_mobile_jev.core.config.load_dotenv_into_env", return_value=[])
+        self._dotenv_patch.start()
+
+    def tearDown(self) -> None:
+        self._dotenv_patch.stop()
+        self._tmp_cfg_dir.cleanup()
+        os.environ.clear()
+        os.environ.update(self._old_env)
+
     def test_positional_goal_streams_mobilerun_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             buf = io.StringIO()

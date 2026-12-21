@@ -1,9 +1,13 @@
 """Unit tests for TypeSafe Jev response parsing and MockJevClient."""
 
+import os
 import unittest
+from unittest.mock import patch
 
 from harmony_mobile_jev.cognition.jev_client import (
+    JevClientError,
     MockJevClient,
+    TypeSafeJevClient,
     make_choice,
     make_noul,
     parse_jev_response,
@@ -66,6 +70,32 @@ class TestJevClient(unittest.TestCase):
             enable_images=True,
         )
         self.assertEqual(resp.choices["action"].choice, "TAP")
+
+    def test_intranet_host_skips_api_key_and_bypasses_system_proxy(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "TYPESAFE_API_KEY": "",
+                "BOCHA_JEV_API_KEY": "",
+                "JEV_MODEL": "",
+                "HTTP_PROXY": "http://proxy.corp.example:8080",
+                "HTTPS_PROXY": "http://proxy.corp.example:8080",
+                "HMJEV_JEV_NO_PUBLIC": "1",
+            },
+            clear=False,
+        ):
+            client = TypeSafeJevClient(base_url="http://10.20.30.40:8090/v1/systemone")
+            self.assertEqual(client.model, ".")
+            self.assertFalse(client._uses_proxy())
+
+    def test_no_public_guard_blocks_public_endpoints_when_enabled(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"TYPESAFE_API_KEY": "sk-test", "HMJEV_JEV_NO_PUBLIC": "1"},
+            clear=False,
+        ):
+            with self.assertRaises(JevClientError):
+                TypeSafeJevClient(base_url="https://jev.bocha.cn/v1/systemone")
 
 
 if __name__ == "__main__":

@@ -538,6 +538,110 @@ class TestChecklistLoop(unittest.TestCase):
         self.assertEqual(state.active_backend, "llm")
         self.assertTrue(state.fallback_locked)
 
+    def test_guard_blocked_escalates_immediately_without_wait_loop(self) -> None:
+        driver = ChecklistDriver()
+        driver.start_app("com.huawei.hmos.settings")
+        # Return BACK so NavigationGuard blocks at settings root; it should escalate after 1 blocked step.
+        jev = ScriptedJev(pick="BACK")
+
+        def choose_back(state: Any, questions: dict[str, Any], **kwargs: Any) -> JevResponse:
+            jev.calls.append({"state": state, "questions": questions})
+            return JevResponse(
+                model="jev",
+                choices={
+                    "action": JevChoiceResult(choice="BACK", probabilities={"BACK": 0.9}, confidence=0.9)
+                },
+                input_tokens=10,
+                latency_ms=10.0,
+            )
+
+        jev.system_one = choose_back  # type: ignore[method-assign]
+        calls: list[dict[str, Any]] = []
+
+        def mgr_fn(turn_no: int, kwargs: dict[str, Any]) -> LLMDecision:
+            calls.append(kwargs)
+            if turn_no == 1:
+                return LLMDecision(
+                    action="",
+                    reasoning="init",
+                    checklist=[{"intent": "进入蓝牙页", "tick_rule": {"type": "left_screen"}}],
+                    input_tokens=5,
+                    output_tokens=2,
+                )
+            return LLMDecision(
+                action="",
+                reasoning="abort after guard_blocked",
+                request_accomplished=True,
+                answer="done",
+                input_tokens=5,
+                output_tokens=2,
+            )
+
+        agent = _make_agent(driver, jev, ScriptedManager(mgr_fn), max_steps=6)
+        res = agent.run_goal("打开设置并记录当前蓝牙连接设备")
+        self.assertTrue(res.success)
+        # Step 1 triggers NavigationGuard block; step 2 escalates immediately instead of calling Jev again.
+        self.assertEqual(len(jev.calls), 1)
+        self.assertEqual(res.metrics["escalations"].get("guard_blocked"), 1)
+        self.assertEqual(len(calls), 2)
+
+    def test_audit_runner_honors_256_candidate_and_focus_env_overrides(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        class DenseAuditDriver(MockHarmonyDriver):
+            def dump_layout(self) -> dict[str, Any]:
+                items = [
+                    _node(
+                        "ListItem",
+                        f"[{20 + (i % 3) * 400},{240 + (i // 3) * 70}][{400 + (i % 3) * 400},{300 + (i // 3) * 70}]",
+                        el_id=f"item_{i}",
+                        clickable=True,
+                        children=[
+                            _node(
+                                "Text",
+                                f"[{30 + (i % 3) * 400},{245 + (i // 3) * 70}][{390 + (i % 3) * 400},{295 + (i // 3) * 70}]",
+                                text=f"入口{i}",
+                            )
+                        ],
+                    )
+                    for i in range(90)
+                ]
+                return _node("RootNode", "[0,0][1260,2720]", bundle="com.demo.harmonyshop", children=items)
+
+        seen_target_counts: list[int] = []
+        seen_goals: list[str] = []
+
+        class CaptureAuditJev(ScriptedJev):
+            def system_one(self, state: Any, questions: dict[str, Any], **kwargs: Any) -> JevResponse:
+                seen_target_counts.append(len((questions.get("target") or {}).get("criteria") or {}))
+                seen_goals.append(str((questions.get("action") or {}).get("instructions") or ""))
+                return JevResponse(
+                    model="jev",
+                    choices={
+                        "action": JevChoiceResult(choice="BACK", probabilities={"BACK": 0.9}, confidence=0.9)
+                    },
+                    input_tokens=10,
+                    latency_ms=10.0,
+                )
+
+        with patch.dict(
+            os.environ,
+            {"HMJEV_JEV_MAX_CANDIDATES": "256", "HMJEV_JEV_MAX_ELEMENTS": "80", "HMJEV_AUDIT_FOCUS": "剪贴板 搜索"},
+            clear=False,
+        ):
+            agent = HarmonyMobileJevAgent(
+                driver=DenseAuditDriver(scenario="compliant"),
+                jev_client=CaptureAuditJev(),
+                brain="jev",
+                max_steps=1,
+                step_delay_sec=0.0,
+            )
+            res = agent.run_security_audit(bundle_name="com.demo.harmonyshop")
+        self.assertEqual(len(res.steps), 1)
+        self.assertGreater(seen_target_counts[0], 50)
+        self.assertIn("剪贴板", seen_goals[0])
+
 
 class TestChecklistSwitchOff(unittest.TestCase):
     def test_default_agent_keeps_old_behavior_without_flag(self) -> None:

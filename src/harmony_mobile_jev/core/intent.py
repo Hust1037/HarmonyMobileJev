@@ -459,6 +459,12 @@ def is_multi_phase_goal(goal: str) -> bool:
     return zh_multi or en_multi
 
 
+_SYS2_CAPABILITY_RE = re.compile(
+    r"(?:长按|全选|复制|剪切板|剪贴板|粘贴|拖拽|"
+    r"long[_\s-]*press|select\s+all|copy|paste|clipboard|drag)",
+    re.IGNORECASE,
+)
+
 _NEEDS_PLAN_CUE_RE = re.compile(
     r"(?:提取|记录|读取|对比|汇总|统计|计算|复制|粘贴|剪切板|剪贴板|长按|全选|写进|写入|新建|创建|"
     r"查看.{0,12}(?:名称|电量|版本|股价|价格|余额|状态|详情|内容|信息)|"

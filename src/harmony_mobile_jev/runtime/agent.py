@@ -21,6 +21,8 @@ from ..cognition.criteria import (
     build_interactive_criteria,
     is_top_search_candidate,
     rank_installed_apps_for_llm,
+    resolve_jev_max_candidates,
+    resolve_jev_max_elements,
     shrink_for_token_budget,
 )
 from ..cognition.jev_client import JevClient, JevClientError
@@ -52,7 +54,7 @@ from ..execution.executor import ActionExecutor
 from ..execution.guard import parse_danger_keywords
 from ..perception.grid_overlay import draw_grid_overlay, grid_cell_to_xy
 from ..perception.ocr_extractor import OcrBackend, build_default_ocr_backend, ocr_image_to_screen
-from ..perception.ui_normalizer import normalize_harmony_layout
+from ..perception.ui_normalizer import DEFAULT_MAX_ELEMENTS, normalize_harmony_layout
 from ..reporting.console import format_tool_output
 from .audit_runner import find_privacy_buttons, run_security_audit_loop
 from .goal_runner import run_goal_loop
@@ -332,10 +334,16 @@ class HarmonyMobileJevAgent:
             fg_bundle, fg_ability = self.driver.get_foreground_app()
             raw_layout = self.driver.dump_layout()
         t1 = time.perf_counter()
+        norm_max_elements = max(
+            DEFAULT_MAX_ELEMENTS,
+            resolve_jev_max_candidates(),
+            resolve_jev_max_elements(),
+        )
         screen = normalize_harmony_layout(
             raw_layout,
             foreground_bundle=fg_bundle,
             foreground_ability=fg_ability,
+            max_elements=norm_max_elements,
         )
         t2 = time.perf_counter()
         return screen, (t2 - t0) * 1000.0, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0

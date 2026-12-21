@@ -13,6 +13,8 @@ from .criteria import (
     build_interactive_criteria,
     is_top_search_candidate,
     rank_installed_apps_for_llm,
+    resolve_jev_max_candidates,
+    resolve_jev_max_elements,
     shrink_for_token_budget,
 )
 from .jev_client import (
@@ -77,6 +79,8 @@ __all__ = [
     "parse_jev_response",
     "rank_installed_apps_for_llm",
     "resolve_context_char_budget",
+    "resolve_jev_max_candidates",
+    "resolve_jev_max_elements",
     "resolve_output_token_budget",
     "shrink_for_token_budget",
     "validate_and_sanitize_decision",

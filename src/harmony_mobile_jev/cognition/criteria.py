@@ -178,19 +178,42 @@ def compute_body_ordinals(
 
 
 JEV_MAX_CANDIDATES: int = 50
+JEV_MAX_CANDIDATES_CEILING: int = 256
+JEV_MAX_ELEMENTS_CEILING: int = 256
 
 
-def resolve_jev_max_candidates(override: int | None = None) -> int:
-    """Return Jev single-batch candidate cap (default 50, env `HMJEV_JEV_MAX_CANDIDATES`)."""
+def resolve_jev_max_candidates(
+    override: int | None = None,
+    *,
+    default: int = JEV_MAX_CANDIDATES,
+) -> int:
+    """Return Jev single-batch candidate cap (default 50, env `HMJEV_JEV_MAX_CANDIDATES`, max 256)."""
     if override is not None:
-        return max(1, min(int(override), 120))
+        return max(1, min(int(override), JEV_MAX_CANDIDATES_CEILING))
     raw = (os.getenv("HMJEV_JEV_MAX_CANDIDATES") or "").strip()
     if raw:
         try:
-            return max(1, min(int(raw), 120))
+            return max(1, min(int(raw), JEV_MAX_CANDIDATES_CEILING))
         except ValueError:
             pass
-    return JEV_MAX_CANDIDATES
+    return max(1, min(int(default), JEV_MAX_CANDIDATES_CEILING))
+
+
+def resolve_jev_max_elements(
+    override: int | None = None,
+    *,
+    default: int = 12,
+) -> int:
+    """Return Jev `to_jev_state` screen element cap (env `HMJEV_JEV_MAX_ELEMENTS`, max 256)."""
+    if override is not None:
+        return max(1, min(int(override), JEV_MAX_ELEMENTS_CEILING))
+    raw = (os.getenv("HMJEV_JEV_MAX_ELEMENTS") or "").strip()
+    if raw:
+        try:
+            return max(1, min(int(raw), JEV_MAX_ELEMENTS_CEILING))
+        except ValueError:
+            pass
+    return max(1, min(int(default), JEV_MAX_ELEMENTS_CEILING))
 
 
 def _format_jev_candidate_label(

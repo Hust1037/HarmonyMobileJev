@@ -133,14 +133,17 @@ class TestJevPruningAndDrivers(unittest.TestCase):
                 self.shell_calls: list[str] = []
                 self.started: list[tuple[str, ...]] = []
 
-            def list_apps(self):
-                return [
-                    "com.atomicservice.001",
-                    "com.huawei.hmos.settings",
-                    "com.placeholder.resapp",
-                    "com.niche.hiddenapp",
-                    "com.demo.ledger",
-                ]
+            def list_apps(self, include_system_apps: bool = False):
+                self.include_system_apps_requested = include_system_apps
+                if include_system_apps:
+                    return [
+                        "com.atomicservice.001",
+                        "com.huawei.hmos.settings",
+                        "com.placeholder.resapp",
+                        "com.niche.hiddenapp",
+                        "com.demo.ledger",
+                    ]
+                return ["com.atomicservice.001", "com.niche.hiddenapp", "com.demo.ledger"]
 
             def get_app_info(self, bundle_name: str):
                 if bundle_name == "com.demo.ledger":
@@ -172,6 +175,10 @@ class TestJevPruningAndDrivers(unittest.TestCase):
         fake = FakeHmDriver()
         adapter = HmDriver2Adapter(driver_instance=fake)
 
+        # 0. System apps must be included in list_installed_apps()
+        installed = adapter.list_installed_apps()
+        self.assertTrue(fake.include_system_apps_requested)
+        self.assertIn("com.huawei.hmos.settings", installed)
         # 1. Native get_app_info lookup
         self.assertEqual(adapter.find_app_bundle("随手记账本"), "com.demo.ledger")
         # 2. Cached bm dump -n label lookup (and skip redundant shell bm dump when get_app_info returned $string:...)
@@ -239,6 +246,7 @@ class TestJevPruningAndDrivers(unittest.TestCase):
     def test_cli_and_setup_default_driver_is_auto(self) -> None:
         import os
         import tempfile
+
         from harmony_mobile_jev.cli.setup_service import get_setup_snapshot
 
         old_env = os.environ.copy()

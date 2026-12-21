@@ -13,6 +13,11 @@ from typing import Any
 from unittest import mock
 
 from harmony_mobile_jev.cognition.checklist import evaluate_mismatch, should_block_mismatch
+from harmony_mobile_jev.cognition.criteria import (
+    build_jev_candidates,
+    resolve_jev_max_candidates,
+    resolve_jev_max_elements,
+)
 from harmony_mobile_jev.cognition.llm_client import LLMDecision
 from harmony_mobile_jev.cognition.planner import PlanStep, StepKind
 from harmony_mobile_jev.core.models import (
@@ -504,6 +509,48 @@ class TestSwitchDependencies(unittest.TestCase):
         self.assertFalse(agent.jev_ranking_cache)
         self.assertFalse(agent.jev_mismatch_fallback)
         self.assertFalse(agent.jev_reuse)
+
+    def test_256_candidate_and_expanded_screen_budget_envs(self) -> None:
+        elements = [
+            UIElement(
+                index=i,
+                node_type="Text" if i < 10 else "Button",
+                text=f"控件_{i}",
+                element_id="",
+                description="",
+                bounds=Bounds(40, 200 + (i % 20) * 60, 400, 250 + (i % 20) * 60),
+                clickable=(i >= 10),
+                scrollable=False,
+                editable=False,
+            )
+            for i in range(210)
+        ]
+        screen = NormalizedScreen(
+            elements=elements,
+            fingerprint="fp_210",
+            foreground_bundle="com.demo.audit",
+            screen_width=1260,
+            screen_height=2720,
+        )
+        with _env(HMJEV_JEV_MAX_CANDIDATES="256", HMJEV_JEV_MAX_ELEMENTS="80"):
+            self.assertEqual(resolve_jev_max_candidates(), 256)
+            self.assertEqual(resolve_jev_max_elements(), 80)
+            cands = build_jev_candidates(screen, goal="点进隐私设置")
+            self.assertEqual(len(cands), 200)
+            jev_state = screen.to_jev_state(max_elements=resolve_jev_max_elements())
+            self.assertGreaterEqual(len(jev_state.splitlines()), 70)
+
+    def test_router_routes_notes_clipboard_copy_gesture_straight_to_llm(self) -> None:
+        jev = RankingJev(["备忘录正文"])
+        item = {
+            "intent": "长按备忘录正文并全选复制到剪切板",
+            "tick_rule": {"type": "left_screen"},
+        }
+        with _env(HMJEV_ROUTER="1"):
+            agent = _make_agent(ChecklistDriver(), jev, _checklist_manager([item]), max_steps=2)
+            res = agent.run_goal("打开备忘录复制预留数据并审计")
+        self.assertEqual(len(jev.calls), 0)
+        self.assertEqual(res.metrics["escalations"].get("router_needs_llm"), 1)
 
 
 if __name__ == "__main__":

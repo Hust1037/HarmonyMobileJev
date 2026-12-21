@@ -513,8 +513,12 @@ class NormalizedScreen:
                 chosen_ids.add(el.index)
                 chosen.append(el)
 
-        # 1. Preserve up to 4 informative static context texts (page titles, values, states)
-        static_budget = min(4, max(1, max_elements // 3))
+        # 1. Preserve informative static context texts (page titles, values, states)
+        static_budget = (
+            min(16, max(4, max_elements // 5))
+            if max_elements > 20
+            else min(4, max(1, max_elements // 3))
+        )
         static_added = 0
         for el in self.elements:
             if static_added >= static_budget:

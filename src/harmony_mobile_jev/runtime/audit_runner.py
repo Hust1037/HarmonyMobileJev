@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from typing import TYPE_CHECKING, Any
 
-from ..cognition.criteria import build_interactive_criteria
+from ..cognition.criteria import (
+    build_interactive_criteria,
+    resolve_jev_max_candidates,
+    resolve_jev_max_elements,
+)
 from ..cognition.jev_client import JevClientError, make_choice, make_noul
 from ..cognition.llm_client import LLMClientError, LLMDecision
 from ..cognition.router import SystemTwoLease, WorkingMemory
@@ -54,9 +59,15 @@ def run_security_audit_loop(
     *,
     bundle_name: str,
     ability_name: str = "EntryAbility",
+    focus: str | None = None,
 ) -> RunResult:
     """Dynamic compliance exploration combining scripted probes + parallel Jev Noul + LLM audit."""
-    goal = f"动态隐私与安全合规遍历审计：{bundle_name}"
+    audit_focus = (focus if focus is not None else os.getenv("HMJEV_AUDIT_FOCUS", "")).strip()
+    goal = (
+        f"动态隐私与安全合规遍历审计：{bundle_name}（触发焦点：{audit_focus}）"
+        if audit_focus
+        else f"动态隐私与安全合规遍历审计：{bundle_name}"
+    )
     agent.driver.force_stop_app(bundle_name)
     agent.driver.start_app(bundle_name, ability_name)
     if agent.step_delay_sec > 0:
@@ -342,10 +353,17 @@ def run_security_audit_loop(
         else:
             assert agent.jev is not None
             excluded_idxs = ineffective_by_fp.get(screen.fingerprint, set())
+            audit_max_items = resolve_jev_max_candidates(default=11)
+            audit_max_elements = resolve_jev_max_elements(default=14)
+            criteria_goal = (
+                f"隐私 安全 权限 账号 通知 设置 {audit_focus}".strip()
+                if audit_focus
+                else "隐私 安全 权限 账号 通知 设置"
+            )
             interactive_criteria = build_interactive_criteria(
                 screen,
-                max_items=11,
-                goal="隐私 安全 权限 账号 通知 设置",
+                max_items=audit_max_items,
+                goal=criteria_goal,
                 visited_targets=visited_targets,
                 excluded_indices=excluded_idxs,
                 compact=True,
@@ -382,10 +400,10 @@ def run_security_audit_loop(
 
             prio_indices = {int(k) for k in interactive_criteria if k.isdigit()}
             state_payload: dict[str, Any] = {
-                "goal": goal[:72],
+                "goal": goal[:96],
                 "screen": screen.to_jev_state(
-                    max_elements=14,
-                    max_text_len=18,
+                    max_elements=audit_max_elements,
+                    max_text_len=24 if audit_max_elements > 20 else 18,
                     priority_indices=prio_indices,
                 ),
             }

@@ -39,6 +39,7 @@ from ..cognition.llm_client import LLMClientError, LLMDecision
 from ..cognition.planner import PlanStep
 from ..core.intent import (
     _NEEDS_PLAN_CUE_RE,
+    _SYS2_CAPABILITY_RE,
     extract_input_text_from_goal,
     extract_target_app_names,
     extract_target_literals,
@@ -1165,6 +1166,13 @@ def _checklist_gate_reason(
         return "item_budget_exhausted"
     if item.id in state.item_llm_owned:
         return "item_manager_owned"
+    if (
+        item.attempts >= 1
+        and state.steps
+        and state.steps[-1].screen_fingerprint == screen.fingerprint
+        and "guard_blocked:" in str(state.steps[-1].error or "")
+    ):
+        return "guard_blocked"
     if state.unchanged_streak >= 2 or _fingerprint_cycle(state, screen):
         return "no_progress"
     return None
@@ -1192,11 +1200,12 @@ def _note_item_escalation(
 def _free_router_reason(state: RunState, item: PlanStep) -> str | None:
     """Escalate straight to the Manager for items a choice model structurally cannot do.
 
-    Only free, already-available signals are used. Extraction / comparison / counting
-    intents cannot be answered by picking one screen element, so the Jev round-trip
-    would be wasted.
+    Only free, already-available signals are used. Extraction / comparison / counting and
+    clipboard / long-press gestures cannot be solved by picking one click element, so the
+    Jev round-trip would be wasted.
     """
-    if _NEEDS_PLAN_CUE_RE.search(item.intent or ""):
+    intent = item.intent or ""
+    if _SYS2_CAPABILITY_RE.search(intent) or _NEEDS_PLAN_CUE_RE.search(intent):
         counts = state.metrics.setdefault("router_decisions", {})
         if isinstance(counts, dict):
             counts["needs_llm"] = int(counts.get("needs_llm", 0)) + 1

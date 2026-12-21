@@ -10,6 +10,7 @@ from ..cognition.criteria import is_top_search_candidate
 from ..cognition.planner import PlanState, PlanStep, StepKind
 from ..cognition.router import DelegationContract, ProgressWatchdog, SystemTwoLease, WorkingMemory
 from ..core.intent import (
+    _SYS2_CAPABILITY_RE,
     extract_goal_terms,
     extract_target_app_names,
     resolve_target_app_bundle,
@@ -28,11 +29,7 @@ if TYPE_CHECKING:
     from .agent import HarmonyMobileJevAgent
 
 
-_SYS2_CAPABILITY_RE = re.compile(
-    r"(?:长按|全选|复制|剪切板|剪贴板|粘贴|拖拽|"
-    r"long[_\s-]*press|select\s+all|copy|paste|clipboard|drag)",
-    re.IGNORECASE,
-)
+# `_SYS2_CAPABILITY_RE` is shared from `..core.intent`.
 
 _BUNDLE_NOISE_SEGS = frozenset({
     "com",

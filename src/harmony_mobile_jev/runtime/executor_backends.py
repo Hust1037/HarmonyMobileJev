@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from ..cognition.criteria import (
     build_jev_candidates,
     resolve_jev_max_candidates,
+    resolve_jev_max_elements,
 )
 from ..cognition.jev_client import JevClientError, make_choice
 from ..cognition.llm_client import LLMClientError
@@ -365,10 +366,11 @@ class JevBackend:
 
         prio_indices = {int(k) for k in interactive_criteria if k.isdigit()}
         has_target_q = "target" in questions
+        jev_max_elements = resolve_jev_max_elements(default=8 if has_target_q else 12)
         state_payload: dict[str, Any] = {
             "goal": subgoal[:180],
             "screen": screen.to_jev_state(
-                max_elements=8 if has_target_q else 12,
+                max_elements=jev_max_elements,
                 max_text_len=24,
                 priority_indices=None if has_target_q else prio_indices,
                 exclude_indices=prio_indices if has_target_q else None,
