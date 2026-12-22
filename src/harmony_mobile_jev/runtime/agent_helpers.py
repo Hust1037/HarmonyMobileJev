@@ -107,6 +107,7 @@ def execute_and_record_step(
     llm_out_tok: int = 0,
     jev_nouls: dict[str, float] | None = None,
     shot_path: str | None = None,
+    owner: str = "",
 ) -> StepTrace:
     """Execute `action`, emit decision/tool events, append `StepTrace` & write trace.jsonl."""
     target_el = (
@@ -144,6 +145,7 @@ def execute_and_record_step(
         screenshot_path=shot_path,
         error=err,
         target_label=target_label,
+        owner=owner or action.source,
     )
     steps.append(trace)
     if agent.trace_dir is not None:

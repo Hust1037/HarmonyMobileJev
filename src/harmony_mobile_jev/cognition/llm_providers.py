@@ -200,6 +200,9 @@ def build_openai_request(
         tools, choice = to_openai_tool(tool_spec)
         payload["tools"] = tools
         payload["tool_choice"] = choice
+    reasoning_effort = (os.getenv("HMJEV_LLM_REASONING_EFFORT") or "").strip().lower()
+    if reasoning_effort in {"none", "minimal", "low", "medium", "high"}:
+        payload["reasoning_effort"] = reasoning_effort
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key}",

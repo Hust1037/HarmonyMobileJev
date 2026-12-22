@@ -9,8 +9,9 @@ if TYPE_CHECKING:
     from .screen import NormalizedScreen, UIElement
 
 _SIG_NUM_NORMALIZE_RE = re.compile(r"\d+")
+_PUA_GLYPH_RE = re.compile(r"[\ue000-\uf8ff]+")
 _SYNTHETIC_ARKUI_ID_RE = re.compile(
-    r"^(?:View|Text|Row|Column|Flex|Stack)\([^)]*\)(?:@0x[0-9a-f]+)?$",
+    r"^(?:(?:View|Text|Paragraph|Span|Image|Button|Custom|Row|Column|Flex|Stack|webx_capi_\w+)\([^)]*\)(?:@0x[0-9a-f]+)?)$",
     re.IGNORECASE,
 )
 
@@ -70,23 +71,56 @@ def horizontal_row_slot(screen: NormalizedScreen, el: UIElement) -> tuple[int, i
     return None
 
 
+def _duplicate_interactive_labels(screen: NormalizedScreen) -> set[str]:
+    """Return normalized labels shared by >=2 clickable/editable controls on screen."""
+    counts: dict[str, int] = {}
+    for el in screen.elements:
+        if not (el.clickable or el.editable):
+            continue
+        raw = (el.text or el.hint or el.description).strip().lower()
+        if not raw:
+            continue
+        counts[raw] = counts.get(raw, 0) + 1
+    return {lbl for lbl, cnt in counts.items() if cnt >= 2}
+
+
 def element_zone_tag(
     screen: NormalizedScreen,
     el: UIElement,
     *,
     compact_for_jev: bool = False,
+    dup_labels: set[str] | None = None,
 ) -> str:
     """Concise vertical + horizontal/row-slot cue for spatial disambiguation."""
     if screen.screen_height <= 0:
         return ""
-    has_label = bool((el.text or el.hint or el.description).strip())
+    raw_lbl = _PUA_GLYPH_RE.sub("", (el.text or el.hint or el.description)).strip(" ,，|/·•")
+    has_label = bool(raw_lbl) and not bool(_SYNTHETIC_ARKUI_ID_RE.match(raw_lbl))
+    is_dup = bool(
+        has_label
+        and (el.clickable or el.editable)
+        and (
+            raw_lbl.lower() in dup_labels
+            if dup_labels is not None
+            else raw_lbl.lower() in _duplicate_interactive_labels(screen)
+        )
+    )
     x_pct = (
         max(0, min(99, int(round(el.bounds.center[0] * 100 / screen.screen_width))))
         if screen.screen_width > 0
         else 50
     )
     y_pct = max(0, min(99, int(round(el.bounds.center[1] * 100 / screen.screen_height))))
-    slot = horizontal_row_slot(screen, el) if not has_label else None
+    need_spatial = (not has_label) or is_dup
+    slot = (
+        horizontal_row_slot(screen, el)
+        if (el.clickable or el.editable)
+        and (need_spatial or (12 <= y_pct <= 85))
+        else None
+    )
+    row_pair = bool(slot is not None and 2 <= slot[1] <= 3 and 12 <= y_pct <= 85)
+    if row_pair:
+        need_spatial = True
     slot_tag = ""
     if slot is not None:
         rank, total = slot
@@ -95,22 +129,26 @@ def element_zone_tag(
 
     if compact_for_jev:
         if is_horizontal_tab_like(screen, el):
-            return f"[tab {slot_tag}]" if slot_tag else "[tab]"
+            if slot_tag:
+                return f"[tab {slot_tag}]"
+            return f"[tab @{x_pct}%]" if is_dup else "[tab]"
         if el.clickable and not el.editable and el.bounds.bottom >= int(screen.screen_height * 0.86):
             if slot_tag:
                 return f"[nav {slot_tag}]"
-            return f"[nav @{x_pct}%]" if not has_label else "[nav]"
-        if not has_label and (el.clickable or el.editable):
+            return f"[nav @{x_pct}%]" if need_spatial else "[nav]"
+        if need_spatial and (el.clickable or el.editable):
             return f"[@{x_pct}%,{y_pct}% {slot_tag}]" if slot_tag else f"[@{x_pct}%,{y_pct}%]"
         return ""
     if is_horizontal_tab_like(screen, el):
-        if not has_label:
+        if need_spatial:
             return f"@{x_pct}%,{y_pct}%,tab({slot_tag})" if slot_tag else f"@{x_pct}%,{y_pct}%,tab"
         return f"@{y_pct}%,tab"
     if el.clickable and not el.editable and el.bounds.bottom >= int(screen.screen_height * 0.86):
-        if not has_label:
+        if need_spatial:
             return f"@{x_pct}%,{y_pct}%,nav({slot_tag})" if slot_tag else f"@{x_pct}%,{y_pct}%,nav"
         return f"@{y_pct}%,nav"
+    if need_spatial and (el.clickable or el.editable):
+        return f"@{x_pct}%,{y_pct}%({slot_tag})" if slot_tag else f"@{x_pct}%,{y_pct}%"
     if (
         screen.screen_width > 0
         and el.bounds.width >= int(screen.screen_width * 0.50)
@@ -118,8 +156,6 @@ def element_zone_tag(
         and el.bounds.top >= int(screen.screen_height * 0.16)
     ):
         return f"@{y_pct}%,card"
-    if not has_label and (el.clickable or el.editable):
-        return f"@{x_pct}%,{y_pct}%({slot_tag})" if slot_tag else f"@{x_pct}%,{y_pct}%"
     return f"@{y_pct}%"
 
 
@@ -346,8 +382,13 @@ def format_prompt_state(
         )
     lines.append("Elements:")
     borrowed_map = infer_borrowed_text_map(screen)
+    dup_labels = _duplicate_interactive_labels(screen)
     for el in selected:
-        zone_hint = element_zone_tag(screen, el) if (include_zone and not include_bounds) else ""
+        zone_hint = (
+            element_zone_tag(screen, el, dup_labels=dup_labels)
+            if (include_zone and not include_bounds)
+            else ""
+        )
         rendered = el.to_compact_str(
             include_bounds=include_bounds,
             include_id=include_id,
@@ -484,13 +525,14 @@ def format_jev_state(
             _add(el)
 
     chosen.sort(key=lambda el: el.index)
+    dup_labels = _duplicate_interactive_labels(screen)
     lines = [header]
     for el in chosen:
         lbl = apply_borrowed_jev_label(
             el.to_jev_label(max_text_len=max_text_len), el, borrowed_map
         )
         tag = "|in" if el.editable else ""
-        zone_tag = element_zone_tag(screen, el)
+        zone_tag = element_zone_tag(screen, el, dup_labels=dup_labels)
         zone_suffix = f" {zone_tag}" if zone_tag else ""
         lines.append(f"[{el.index}{tag}] {lbl}{zone_suffix}")
     return "\n".join(lines)

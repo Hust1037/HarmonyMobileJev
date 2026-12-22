@@ -159,6 +159,7 @@ class StepTrace:
     screenshot_path: str | None = None
     error: str | None = None
     target_label: str = ""
+    owner: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -168,6 +169,7 @@ class StepTrace:
             "foreground_bundle": self.foreground_bundle,
             "element_count": self.element_count,
             "action": self.action.to_dict(),
+            "owner": self.owner or self.action.source,
             "executed": self.executed,
             "latency_ms": {
                 "observe": round(self.observe_ms, 1),

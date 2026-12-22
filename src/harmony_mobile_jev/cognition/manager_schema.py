@@ -60,7 +60,7 @@ def resolve_output_token_budget(
     if role == "executor" and not has_plan:
         return ROLE_OUTPUT_TOKEN_BUDGETS["executor"]
     if role == "manager" and not has_plan:
-        return 2048
+        return 8092
     return ROLE_OUTPUT_TOKEN_BUDGETS["manager"]
 
 

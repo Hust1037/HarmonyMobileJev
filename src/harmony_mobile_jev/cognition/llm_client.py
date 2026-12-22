@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import ssl
+import time
 from pathlib import Path
 from typing import Any, Callable
+
+_logger = logging.getLogger(__name__)
 
 from .llm_providers import (
     MockLLMClient,
@@ -102,7 +106,7 @@ class GenerativeLLMClient:
         active_img = img_b64
         active_tool = tool_spec if (self.enable_tools and not self._tools_rejected) else None
         local_thinking = self._model_uses_thinking
-        thinking_floor = 2048 if max_tokens >= 1000 else 1536
+        thinking_floor = 8092 if max_tokens >= 1000 else 1536
         active_max_tokens = max(max_tokens, thinking_floor) if local_thinking else max_tokens
         eff_sys_prompt = (
             f"{sys_prompt}\nCRITICAL: Keep internal thinking <= 50 words (2 brief sentences max) and emit the tool call/JSON immediately."
@@ -110,7 +114,10 @@ class GenerativeLLMClient:
             else sys_prompt
         )
         empty_retries = 0
+        budget = getattr(self, "_active_call_budget", None)
+        deadline = budget[2] if isinstance(budget, tuple) and len(budget) >= 3 else None
         while True:
+            t_call = time.perf_counter()
             try:
                 raw_text, in_tok, out_tok, srv_ms = self._call_api(
                     eff_sys_prompt,
@@ -120,19 +127,40 @@ class GenerativeLLMClient:
                     max_tokens=active_max_tokens,
                     tool_spec=active_tool,
                 )
-                if not raw_text.strip() and empty_retries < 2:
+                call_ms = (time.perf_counter() - t_call) * 1000.0
+                if call_ms >= 15000.0:
+                    _logger.warning(
+                        "LLM call slow (model=%s, elapsed=%.0fms, in=%d, out=%d, max_tokens=%d, tools=%s, empty_retry=%d)",
+                        self.model,
+                        call_ms,
+                        in_tok,
+                        out_tok,
+                        active_max_tokens,
+                        bool(active_tool),
+                        empty_retries,
+                    )
+                has_budget = deadline is None or (deadline - time.monotonic()) >= 4.0
+                if not raw_text.strip() and empty_retries < 2 and has_budget:
                     empty_retries += 1
                     had_thinking = local_thinking
                     local_thinking = True
                     eff_sys_prompt = (
                         f"{sys_prompt}\nCRITICAL: Keep internal thinking <= 50 words (2 brief sentences max) and emit the tool call/JSON immediately."
                     )
-                    active_max_tokens = min(max(active_max_tokens * 2, thinking_floor), 3072)
+                    active_max_tokens = min(max(active_max_tokens * 2, thinking_floor), 8092)
                     if active_tool is not None and (not had_thinking or empty_retries >= 2):
                         active_tool = None
+                    _logger.warning(
+                        "LLM empty response retry %d/2 (model=%s, elapsed=%.0fms, in=%d, out=%d, max_tokens=%d, tools=%s)",
+                        empty_retries,
+                        self.model,
+                        call_ms,
+                        in_tok,
+                        out_tok,
+                        active_max_tokens,
+                        bool(active_tool),
+                    )
                     continue
-                if empty_retries > 0 and local_thinking:
-                    self._model_uses_thinking = True
                 return raw_text, in_tok, out_tok, srv_ms, active_img
             except LLMClientError as exc:
                 err_low = str(exc).lower()
@@ -283,26 +311,34 @@ class GenerativeLLMClient:
             allow_tap_xy=allow_tap_xy,
             allow_app_launch=bool(installed_apps) or role == "manager",
         )
-        sanitized, raw_text, in_tok, out_tok, srv_ms, latency_ms = run_repair_loop(
-            self,
-            sys_prompt=sys_prompt,
-            user_prompt=user_prompt,
-            img_b64=img_b64,
-            media_type=media_type,
-            max_tokens=max_tokens,
-            tool_spec=tool_spec,
-            validator=lambda parsed: validate_and_sanitize_decision(
-                parsed,
-                mode=mode,
-                role=role,
-                has_plan=has_plan,
-                valid_indices=valid_indices,
-                plan_steps=plan_steps,
-                allow_tap_xy=allow_tap_xy,
-            ),
-            repair_suffix="Be brief and fix ONLY the error above immediately.",
-            error_prefix="Failed Mobilerun output validation",
-        )
+        prev_budget = getattr(self, "_active_call_budget", None)
+        if role == "executor":
+            self._active_call_budget = (min(float(self.timeout_sec), 20.0), 2, time.monotonic() + 30.0)
+        else:
+            self._active_call_budget = (min(float(self.timeout_sec), 25.0), 2, time.monotonic() + 45.0)
+        try:
+            sanitized, raw_text, in_tok, out_tok, srv_ms, latency_ms = run_repair_loop(
+                self,
+                sys_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                img_b64=img_b64,
+                media_type=media_type,
+                max_tokens=max_tokens,
+                tool_spec=tool_spec,
+                validator=lambda parsed: validate_and_sanitize_decision(
+                    parsed,
+                    mode=mode,
+                    role=role,
+                    has_plan=has_plan,
+                    valid_indices=valid_indices,
+                    plan_steps=plan_steps,
+                    allow_tap_xy=allow_tap_xy,
+                ),
+                repair_suffix="Be brief and fix ONLY the error above immediately.",
+                error_prefix="Failed Mobilerun output validation",
+            )
+        finally:
+            self._active_call_budget = prev_budget
         return build_decision_from_sanitized(
             sanitized,
             raw_text=raw_text,
@@ -375,13 +411,20 @@ class GenerativeLLMClient:
     def _post_json(
         self, url: str, payload: dict[str, Any], headers: dict[str, str]
     ) -> tuple[dict[str, Any], dict[str, str]]:
+        budget = getattr(self, "_active_call_budget", None)
+        if isinstance(budget, tuple) and len(budget) >= 3:
+            eff_timeout, eff_attempts, eff_deadline = budget
+        else:
+            eff_timeout, eff_attempts, eff_deadline = self.timeout_sec, 2, None
         return post_json_with_retry(
             url,
             payload,
             headers,
-            timeout_sec=self.timeout_sec,
+            timeout_sec=eff_timeout,
             default_ssl_ctx=getattr(self, "_ssl_ctx", None),
             ssl_ctx_builder=self._build_ssl_context,
+            max_attempts=eff_attempts,
+            deadline_monotonic=eff_deadline,
         )
 
 

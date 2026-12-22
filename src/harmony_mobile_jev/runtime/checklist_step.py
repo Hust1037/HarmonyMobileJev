@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import time
 from typing import TYPE_CHECKING, Any
+
+_logger = logging.getLogger(__name__)
 
 from ..cognition.checklist import (
     apply_manager_checklist_update,
@@ -23,11 +28,13 @@ from .checklist_helpers import (
     checklist_input_text,
     direct_action_from_decision,
     direct_open_app_action,
+    drift_recovery_open_app_action,
     emit_checklist_update_events,
     ensure_copy_prep_checklist_item,
     execute_manager_direct_action,
     free_router_reason,
     has_unfinished_copy_item,
+    is_gesture_or_copy_item,
     is_passive_audit_wait_item,
     note_item_escalation,
     passive_audit_wait_action,
@@ -79,6 +86,7 @@ def manager_turn_checklist(
     checklist_text = format_checklist_for_prompt(state.steps_plan)
     if item is not None:
         state.current_subgoal = item.intent
+    t_mgr = time.perf_counter()
     try:
         dec, decide_ms, server_ms, shot_path = run_manager_turn(
             agent,
@@ -92,6 +100,9 @@ def manager_turn_checklist(
             checklist_text=checklist_text,
         )
     except Exception as exc:
+        fail_ms = (time.perf_counter() - t_mgr) * 1000.0
+        metrics["llm_ms"] = float(metrics.get("llm_ms", 0.0)) + fail_ms
+        metrics["manager_error_ms"] = float(metrics.get("manager_error_ms", 0.0)) + fail_ms
         emit_event(agent, ErrorEvent(step=step_num, scope="manager", error=str(exc)[:200]))
         return ChecklistManagerResult(finished=True, success=False, stop_reason="manager_error")
 
@@ -156,6 +167,14 @@ def manager_turn_checklist(
         return ChecklistManagerResult(acted=False, updated=True)
 
     if action is not None:
+        if (
+            action.action == ActionType.OPEN_APP
+            and action.bundle_name
+            and not action.ability_name
+            and screen.foreground_bundle
+            and screen.foreground_bundle.strip().lower() == str(action.bundle_name).strip().lower()
+        ):
+            return ChecklistManagerResult(acted=False, updated=True)
         direct_trace = execute_manager_direct_action(
             agent,
             state=state,
@@ -259,6 +278,61 @@ def _commit_executor_decision(
     return trace
 
 
+def _try_advance_on_executor_done(
+    agent: HarmonyMobileJevAgent,
+    *,
+    state: RunState,
+    item: PlanStep,
+    step_num: int,
+) -> bool:
+    """Advance an intermediate non-copy checklist item when L2a confirms it is already satisfied."""
+    if is_gesture_or_copy_item(item):
+        return False
+    unfinished = [it for it in state.steps_plan if it.status not in {"done", "skipped"}]
+    if len(unfinished) < 2 or unfinished[0].id != item.id:
+        return False
+    item.status = "done"
+    item.ticked_at_step = step_num
+    item.tick_evidence = "executor_verified_done"
+    state.pending_input_text = None
+    metrics = state.metrics
+    metrics["items_ticked_by_executor_done"] = int(metrics.get("items_ticked_by_executor_done", 0)) + 1
+    emit_event(
+        agent,
+        ChecklistItemTickedEvent(
+            step=step_num,
+            item_id=item.id,
+            rule_type="executor_done",
+            evidence=item.tick_evidence,
+        ),
+    )
+    return True
+
+
+def _prev_tap_hint_for_item(state: RunState, screen: NormalizedScreen, item: PlanStep, step_num: int) -> str:
+    ledger = getattr(state, "transition_ledger", None)
+    if ledger is None or not ledger.entries:
+        return ""
+    last = ledger.entries[-1]
+    if (
+        last.action != "TAP"
+        or not last.executed
+        or last.error
+        or last.pre_bundle != screen.foreground_bundle
+        or step_num - last.step > 2
+        or not last.pre_label
+    ):
+        return ""
+    intent = (item.intent or "").lower()
+    lbl_low = last.pre_label.lower()
+    if last.effect == "toggled" or lbl_low[:4] in intent or any(tok and tok in intent for tok in lbl_low.split()):
+        return (
+            f" | prev_step_tapped={last.pre_label!r}({last.effect}); "
+            "verify if already active on screen and return DONE instead of toggling it again"
+        )
+    return ""
+
+
 def run_llm_rescue_for_gated_item(
     agent: HarmonyMobileJevAgent,
     *,
@@ -276,6 +350,7 @@ def run_llm_rescue_for_gated_item(
     subgoal = state.current_subgoal or item.intent
     input_text = checklist_input_text(item, state)
     emit_event(agent, ExecutorInputEvent(step=step_num, current_subgoal=subgoal, backend="llm"))
+    prev_hint = _prev_tap_hint_for_item(state, screen, item, step_num)
     decision = LlmBackend().decide(
         agent=agent,
         state=state,
@@ -284,12 +359,57 @@ def run_llm_rescue_for_gated_item(
         input_text=input_text,
         step_num=step_num,
         shot_path=shot_path,
-        fallback_reason=f"checklist_deadlock_rescue:{reason}",
+        fallback_reason=f"checklist_deadlock_rescue:{reason}{prev_hint}",
     )
     metrics = state.metrics
     metrics["llm_ms"] = float(metrics.get("llm_ms", 0.0)) + float(decision.latency_ms or 0.0)
     state.total_llm_tokens += int(decision.llm_input_tokens) + int(decision.llm_output_tokens)
     if decision.abstain or decision.action is None:
+        if decision.abstain_reason == "executor_done_refused" and _try_advance_on_executor_done(
+            agent, state=state, item=item, step_num=step_num
+        ):
+            return False
+        fail_reason = str(decision.error or decision.abstain_reason or "executor_abstain")
+        metrics["executor_fallback_failures"] = int(metrics.get("executor_fallback_failures", 0)) + 1
+        metrics["executor_fallback_failed_ms"] = (
+            float(metrics.get("executor_fallback_failed_ms", 0.0)) + float(decision.latency_ms or 0.0)
+        )
+        _logger.warning(
+            "L2a executor fallback failed step=%d reason=%s err=%s lat=%.0fms tok=%d+%d",
+            step_num,
+            reason,
+            fail_reason[:120],
+            float(decision.latency_ms or 0.0),
+            int(decision.llm_input_tokens),
+            int(decision.llm_output_tokens),
+        )
+        emit_event(
+            agent,
+            ExecutorResultEvent(
+                step=step_num,
+                action={},
+                outcome=False,
+                error=fail_reason[:160],
+                summary=f"L2a fallback failed ({decision.latency_ms:.0f}ms)",
+                backend="llm_fallback",
+            ),
+        )
+        if agent.trace_dir is not None:
+            try:
+                agent.trace_dir.mkdir(parents=True, exist_ok=True)
+                rec = {
+                    "step": step_num,
+                    "kind": "l2a_fallback_failed",
+                    "reason": reason,
+                    "error": fail_reason[:200],
+                    "latency_ms": round(float(decision.latency_ms or 0.0), 1),
+                    "llm_input_tokens": int(decision.llm_input_tokens),
+                    "llm_output_tokens": int(decision.llm_output_tokens),
+                }
+                with (agent.trace_dir / "fallback_probes.jsonl").open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
         return False
     state.last_decision_source = "llm"
     _commit_executor_decision(
@@ -378,20 +498,26 @@ def run_checklist_executor_turn(
     """Run one checklist item execution step. Returns `(status, result_tuple)`."""
     metrics = state.metrics
     input_text = checklist_input_text(current, state)
-    passive_wait = passive_audit_wait_action(current, agent, state, screen)
+    drift_recover = drift_recovery_open_app_action(current, agent, state, screen)
+    passive_wait = (
+        passive_audit_wait_action(current, agent, state, screen)
+        if drift_recover is None
+        else None
+    )
     open_app_direct = (
         direct_open_app_action(current, agent, state, screen)
-        if passive_wait is None
+        if drift_recover is None and passive_wait is None
         else None
     )
     literal_direct = (
         router_direct_action(state=state, screen=screen, item=current, input_text=input_text)
-        if passive_wait is None
+        if drift_recover is None
+        and passive_wait is None
         and open_app_direct is None
         and getattr(agent, "router_literal_direct", False)
         else None
     )
-    direct_action = passive_wait or open_app_direct or literal_direct
+    direct_action = drift_recover or passive_wait or open_app_direct or literal_direct
     emit_event(
         agent,
         ExecutorInputEvent(
@@ -401,7 +527,27 @@ def run_checklist_executor_turn(
         ),
     )
     state.last_decision_source = ""
-    if passive_wait is not None:
+    if drift_recover is not None:
+        decision = BackendDecision(
+            action=drift_recover,
+            backend="rule",
+            abstain=False,
+            confidence=1.0,
+            latency_ms=0.0,
+            description=f"drift recover -> {drift_recover.bundle_name}",
+            raw_action={
+                "action": ActionType.OPEN_APP.value,
+                "bundle_name": drift_recover.bundle_name,
+                "confidence": 1.0,
+                "router": "drift_recover",
+            },
+        )
+        state.last_decision_source = "router_rule"
+        counts = metrics.setdefault("router_decisions", {})
+        if isinstance(counts, dict):
+            counts["drift_recover"] = int(counts.get("drift_recover", 0)) + 1
+        metrics["router_rule_steps"] = int(metrics.get("router_rule_steps", 0)) + 1
+    elif passive_wait is not None:
         decision = BackendDecision(
             action=passive_wait,
             backend="rule",
@@ -570,8 +716,54 @@ def run_checklist_executor_turn(
             None,
         )
 
+    _direct_manager_reasons = frozenset({
+        "item_budget_exhausted",
+        "no_progress",
+        "oscillation_2",
+        "executor_done_refused",
+    })
     if escalation_reason is not None:
+        if escalation_reason == "executor_done_refused" and _try_advance_on_executor_done(
+            agent, state=state, item=current, step_num=step_num
+        ):
+            return "continue", (False, False, "")
         current.attempts += 1
+        can_try_executor_fallback = (
+            escalation_reason not in _direct_manager_reasons
+            and getattr(agent, "brain", "") != "llm"
+            and agent.llm is not None
+        )
+        if can_try_executor_fallback:
+            # Fast single-step L2a Executor fallback (~4s, no checklist rewrite or permanent Jev lock).
+            metrics["executor_fallbacks"] = int(metrics.get("executor_fallbacks", 0)) + 1
+            rescued = run_llm_rescue_for_gated_item(
+                agent,
+                state=state,
+                screen=screen,
+                shot_path=shot_path,
+                step_num=step_num,
+                obs_ms=obs_ms,
+                item=current,
+                reason=escalation_reason,
+            )
+            if current.status == "done":
+                return "continue", (False, False, "")
+            if rescued:
+                esc_map = metrics.setdefault("escalations", {})
+                if isinstance(esc_map, dict):
+                    esc_map[escalation_reason] = int(esc_map.get(escalation_reason, 0)) + 1
+                emit_event(
+                    agent,
+                    ChecklistItemEscalatedEvent(
+                        step=step_num,
+                        item_id=current.id,
+                        reason=escalation_reason,
+                        attempts=current.attempts,
+                        escalations=int(state.item_escalations.get(current.id, 0)),
+                        owned=False,
+                    ),
+                )
+                return "done", (False, False, "")
         e_cnt, _t_cnt, owned = note_item_escalation(
             state,
             current,

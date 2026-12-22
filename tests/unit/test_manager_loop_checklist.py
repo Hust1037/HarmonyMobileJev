@@ -367,14 +367,16 @@ class TestChecklistLoop(unittest.TestCase):
         agent = _make_agent(ChecklistDriver(), jev, llm, events=events)
         res = agent.run_goal("打开设置进入 蓝牙 页面并查看开关")
         self.assertTrue(res.success)
-        self.assertEqual(len(jev.calls), 2)
+        self.assertEqual(len(jev.calls), 1)
         self.assertEqual(len(llm.calls), 3)
         m = res.metrics
-        self.assertEqual(m["escalations"].get("blocked"), 2)
+        self.assertEqual(m["escalations"].get("blocked"), 1)
         self.assertEqual(m["llm_executor_steps"], 1)
+        self.assertEqual(m["executor_fallbacks"], 1)
+        self.assertEqual(m["llm_manager_calls"], 2)
         esc_events = [e for e in events if e["type"] == "checklist_item_escalated"]
-        self.assertEqual(len(esc_events), 2)
-        self.assertTrue(esc_events[-1]["owned"])
+        self.assertEqual(len(esc_events), 1)
+        self.assertFalse(esc_events[-1]["owned"])
         self.assertNotIn("backend_fallback", [e["type"] for e in events])
 
     def test_mismatch_blocked_prevents_unrelated_tap(self) -> None:

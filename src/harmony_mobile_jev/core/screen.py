@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .screen_format import (
+    _SYNTHETIC_ARKUI_ID_RE,
     _is_synthetic_element_id,
     compute_page_signature,
     element_zone_tag,
@@ -42,13 +43,36 @@ _GENERIC_JEV_NODE_TYPES = frozenset({
 })
 
 
+_PUA_GLYPH_RE = re.compile(r"[\ue000-\uf8ff]+")
+
+
+def _clean_comma_segments(text: str) -> str:
+    """Strip PUA iconfont glyphs, drop empty/synthetic chunks, and deduplicate comma-joined text."""
+    if not text:
+        return ""
+    no_pua = _PUA_GLYPH_RE.sub("", str(text))
+    raw_segs = [s.strip() for s in re.split(r"[,，]+", no_pua)]
+    kept: list[str] = []
+    seen: set[str] = set()
+    for seg in raw_segs:
+        if not seg or _SYNTHETIC_ARKUI_ID_RE.match(seg):
+            continue
+        low = seg.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        kept.append(seg)
+    return ", ".join(kept)
+
+
 def compact_pipe_text(raw: str, max_len: int = 18) -> str:
-    """Deduplicate ArkUI `a | b | a` segments and compact cleanly for Jev."""
+    """Deduplicate ArkUI `a | b | a` / comma segments, strip PUA glyphs & pointers for Jev/LLM."""
     if not raw:
         return ""
-    parts = [p.strip() for p in str(raw).split("|") if p.strip()]
+    parts = [_clean_comma_segments(p) for p in str(raw).split("|")]
+    parts = [p for p in parts if p]
     if not parts:
-        cleaned = " ".join(str(raw).split())
+        cleaned = ""
     else:
         kept: list[str] = []
         for idx, p in enumerate(parts):
@@ -108,14 +132,18 @@ class UIElement:
         if self.selected:
             flags.append("selected")
         flag_str = ",".join(flags) if flags else "view"
-        if self.text:
-            raw_label = self.text
-        elif self.description:
-            raw_label = self.description
-        elif self.hint:
-            raw_label = f"hint:{self.hint}" if self.editable else self.hint
+        raw_text = compact_pipe_text(self.text, max_len=1024) if self.text else ""
+        raw_desc = compact_pipe_text(self.description, max_len=1024) if self.description else ""
+        raw_hint = compact_pipe_text(self.hint, max_len=1024) if self.hint else ""
+        if raw_text:
+            raw_label = raw_text
+        elif raw_desc:
+            raw_label = raw_desc
+        elif raw_hint:
+            raw_label = f"hint:{raw_hint}" if self.editable else raw_hint
         else:
-            raw_label = self.element_id or "(unnamed)"
+            clean_id = self.element_id if (self.element_id and not _is_synthetic_element_id(self.element_id)) else ""
+            raw_label = clean_id or "(unnamed)"
         if deduplicate_pipe:
             label = compact_pipe_text(raw_label, max_len=max_text_len)
         elif len(raw_label) <= max_text_len:
@@ -123,7 +151,7 @@ class UIElement:
         else:
             label = raw_label[: max_text_len - 2] + ".."
         id_part = ""
-        if include_id and self.element_id:
+        if include_id and self.element_id and not _is_synthetic_element_id(self.element_id):
             short_id = self.element_id if len(self.element_id) <= 28 else self.element_id[:26] + ".."
             id_part = f" id={short_id}"
         bounds_part = f" bounds={self.bounds.to_str()}" if include_bounds else ""
@@ -132,7 +160,8 @@ class UIElement:
 
     def to_brief_label(self, max_text_len: int = 28) -> str:
         """Ultra-short label for Jev Choice criteria (avoids duplicating full state)."""
-        raw_label = self.text or self.hint or self.description or self.element_id or "(unnamed)"
+        clean_id = self.element_id if (self.element_id and not _is_synthetic_element_id(self.element_id)) else ""
+        raw_label = self.text or self.hint or self.description or clean_id or "(unnamed)"
         label = raw_label if len(raw_label) <= max_text_len else raw_label[: max_text_len - 2] + ".."
         type_tag = f"{self.node_type}(input)" if self.editable else self.node_type
         hint = ""
@@ -144,9 +173,10 @@ class UIElement:
 
     @staticmethod
     def _semantic_id_hint(element_id: str) -> str:
-        low_id = (element_id or "").strip().lower()
-        if not low_id:
+        raw_id = (element_id or "").strip()
+        if not raw_id or _is_synthetic_element_id(raw_id):
             return ""
+        low_id = raw_id.lower()
         tail = low_id.split("/")[-1].split(":")[-1]
         tokens = [
             t
@@ -166,11 +196,17 @@ class UIElement:
         return tokens[-1][:12] if tokens else ""
 
     def to_jev_label(self, max_text_len: int = 16) -> str:
-        """Minimal-token criterion label for Jev (dedups segments, drops container noise)."""
-        raw_label = self.text or self.hint or self.description or ""
+        """Minimal-token criterion label for Jev (dedups segments, strips PUA/pointer noise)."""
+        raw_label = (
+            _clean_comma_segments(self.text)
+            or _clean_comma_segments(self.hint)
+            or _clean_comma_segments(self.description)
+            or ""
+        )
         if not raw_label.strip():
             hint_tok = self._semantic_id_hint(self.element_id)
-            raw_label = f"icon({hint_tok})" if hint_tok else (self.element_id or "(icon)")
+            clean_id = self.element_id if (self.element_id and not _is_synthetic_element_id(self.element_id)) else ""
+            raw_label = f"icon({hint_tok})" if hint_tok else (clean_id or "(icon)")
         label = compact_pipe_text(raw_label, max_len=max_text_len)
         prefix = ""
         if self.editable:
@@ -242,8 +278,14 @@ class NormalizedScreen:
     def _horizontal_row_slot(self, el: UIElement) -> tuple[int, int] | None:
         return horizontal_row_slot(self, el)
 
-    def element_zone_tag(self, el: UIElement, *, compact_for_jev: bool = False) -> str:
-        return element_zone_tag(self, el, compact_for_jev=compact_for_jev)
+    def element_zone_tag(
+        self,
+        el: UIElement,
+        *,
+        compact_for_jev: bool = False,
+        dup_labels: set[str] | None = None,
+    ) -> str:
+        return element_zone_tag(self, el, compact_for_jev=compact_for_jev, dup_labels=dup_labels)
 
     def to_prompt_state(
         self,

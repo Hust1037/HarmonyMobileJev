@@ -266,6 +266,15 @@ def evaluate_speculation_alignment(
         direct_action,
         anchor_screen=session.anchor_screen,
     )
+    if (
+        not direct_done
+        and direct_action is not None
+        and direct_action.action == ActionType.OPEN_APP
+        and direct_action.bundle_name
+        and current_screen.foreground_bundle
+        and current_screen.foreground_bundle.strip().lower() == str(direct_action.bundle_name).strip().lower()
+    ):
+        direct_done = True
     transitions = sum(
         1
         for rec in session.trail

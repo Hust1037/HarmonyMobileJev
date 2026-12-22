@@ -90,13 +90,23 @@ def resolve_jev_chosen_target(
     return target_idx, confidence, raw_lbl, None
 
 
+_PUA_GLYPH_RE = re.compile(r"[\ue000-\uf8ff]+")
+
+
+def _strip_pua_text(text: str) -> str:
+    cleaned = _PUA_GLYPH_RE.sub("", text or "")
+    cleaned = re.sub(r"[\s,，|/·•]+", " ", cleaned).strip(" ,，|/·•")
+    return cleaned
+
+
 def stable_element_identity(el: UIElement, screen: NormalizedScreen) -> str:
-    """Stable target identity surviving minor index shifts across renders."""
+    """Stable target identity surviving minor index shifts and iconfont PUA glyph toggles."""
     role = (el.node_type or "Node").split(".")[-1]
     mode = "input" if el.editable else "tap"
     raw_lbl = (el.text or el.description or "").strip()
     if raw_lbl:
-        lbl = compact_pipe_text(raw_lbl, max_len=36).lower()
+        norm_lbl = _strip_pua_text(raw_lbl) or raw_lbl
+        lbl = compact_pipe_text(norm_lbl, max_len=36).lower()
     else:
         lbl = _HEX_PTR_RE.sub("", str(el.element_id or "")).strip().lower()[:24] or "(icon)"
     w = max(1, int(screen.screen_width or 1260))
@@ -257,9 +267,29 @@ def _excluded_targets(state: RunState, screen: NormalizedScreen, subgoal: str = 
             if cnt >= 2:
                 ineffective_stable_ids.add(sid)
 
-        if ineffective_stable_ids:
-            for el in screen.elements:
-                if (el.clickable or el.editable) and stable_element_identity(el, screen) in ineffective_stable_ids:
+    ledger = getattr(state, "transition_ledger", None)
+    cur_step = int(getattr(state, "step_number", 0) or len(state.steps))
+    toggled_centers: list[tuple[int, int]] = []
+    if ledger is not None:
+        ineffective_stable_ids.update(ledger.oscillating_stable_ids(screen, cur_sig, current_step=cur_step))
+        ineffective_stable_ids.update(ledger.noop_stable_ids(screen, cur_sig))
+        ineffective_stable_ids.update(ledger.blind_stable_ids(screen, cur_sig))
+        ineffective_stable_ids.update(ledger.toggled_stable_ids(screen, cur_sig, current_step=cur_step))
+        toggled_centers = ledger.toggled_centers(screen, cur_sig, current_step=cur_step)
+
+    if ineffective_stable_ids or ledger is not None:
+        center_tol = max(48, int((screen.screen_height or 2400) * 0.025))
+        for el in screen.elements:
+            if not (el.clickable or el.editable):
+                continue
+            sid = stable_element_identity(el, screen)
+            if sid in ineffective_stable_ids:
+                excluded.add(el.index)
+            elif ledger is not None and ledger.is_cross_owner_cooldown(sid, "jev", cur_step, page_sig=cur_sig):
+                excluded.add(el.index)
+            elif toggled_centers and not el.editable:
+                cx, cy = el.bounds.center
+                if any(abs(cx - tx) <= center_tol and abs(cy - ty) <= center_tol for tx, ty in toggled_centers):
                     excluded.add(el.index)
 
     if subgoal and not re.search(r"(?:标签|页签|tab|切换|分类)", subgoal, re.IGNORECASE):

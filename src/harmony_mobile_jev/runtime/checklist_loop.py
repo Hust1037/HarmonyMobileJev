@@ -16,6 +16,8 @@ from .checklist_helpers import (
     MAX_FINAL_REVIEW_CALLS,
     SpeculativeBox,
     checklist_gate_reason,
+    desktop_direct_open_app_action,
+    drift_recovery_open_app_action,
     free_router_reason,
     note_item_escalation,
     try_build_simple_checklist_for_agent,
@@ -24,22 +26,30 @@ from .checklist_step import (
     escalate_checklist_item_turn,
     manager_turn_checklist,
     run_checklist_executor_turn,
+    run_llm_rescue_for_gated_item,
 )
 from .events import (
     ChecklistCreatedEvent,
     ChecklistItemEscalatedEvent,
     ChecklistItemTickedEvent,
     ErrorEvent,
+    ExecutorActionEvent,
+    ExecutorInputEvent,
+    ExecutorResultEvent,
     SpeculativeBarrierEvent,
     StepBudgetExhaustedEvent,
 )
+from .executor_backends import BackendDecision
 from .loop_common import (
+    accumulate_sleep,
     emit_event,
     emit_step_latency,
+    execute_backend_decision,
     finalize_result,
     init_checklist_metrics,
     init_speculative_metrics,
     observe_checklist_screen,
+    sleep_after_execution,
 )
 from .run_state import RunState
 from .speculative import SpeculativeInitSession, extract_provisional_nav_clauses
@@ -164,6 +174,38 @@ def _run_checklist_step(
             metrics["items_total"] = int(metrics.get("items_total", 0)) + len(built)
             emit_event(agent, ChecklistCreatedEvent(step=step_num, items=checklist_items_payload(built)))
         else:
+            desk_open = desktop_direct_open_app_action(agent, state, screen)
+            if desk_open is not None:
+                dec_open = BackendDecision(
+                    action=desk_open,
+                    backend="rule",
+                    abstain=False,
+                    confidence=1.0,
+                    latency_ms=0.0,
+                    description=(
+                        f"desktop open_app direct -> {desk_open.bundle_name}"
+                        if desk_open.bundle_name
+                        else f"desktop icon tap -> #{desk_open.target_index}"
+                    ),
+                    raw_action={
+                        "action": desk_open.action.value,
+                        "bundle_name": desk_open.bundle_name,
+                        "target_index": desk_open.target_index,
+                        "confidence": 1.0,
+                        "router": "desktop_open_app",
+                    },
+                )
+                state.last_decision_source = "router_rule"
+                counts = metrics.setdefault("router_decisions", {})
+                if isinstance(counts, dict):
+                    counts["desktop_open_app"] = int(counts.get("desktop_open_app", 0)) + 1
+                metrics["router_rule_steps"] = int(metrics.get("router_rule_steps", 0)) + 1
+                emit_event(agent, ExecutorInputEvent(step=step_num, current_subgoal=state.goal, backend="rule"))
+                emit_event(agent, ExecutorActionEvent(step=step_num, action_json=desk_open.to_dict(), thought="", description=dec_open.description, backend="rule"))
+                tr = execute_backend_decision(agent, state=state, screen=screen, decision=dec_open, step_num=step_num, obs_ms=obs_ms, shot_path=shot_path)
+                emit_event(agent, ExecutorResultEvent(step=step_num, action=desk_open.to_dict(), outcome=bool(tr.executed and not tr.error), error=str(tr.error or ""), summary=desk_open.bundle_name or f"idx={desk_open.target_index}", backend="rule"))
+                accumulate_sleep(metrics, sleep_after_execution(agent, screen, desk_open))
+                return False, False, ""
             can_speculate = bool(
                 spec_box is not None
                 and getattr(agent, "speculative_mode", False)
@@ -171,6 +213,7 @@ def _run_checklist_step(
                 and agent.jev is not None
                 and agent.brain == "hybrid"
                 and step_num < agent.max_steps
+                and screen.foreground_bundle not in agent.LAUNCHER_BUNDLES
                 and not screen.needs_visual_fallback
                 and any((el.clickable or el.editable) for el in screen.elements)
             )
@@ -214,6 +257,7 @@ def _run_checklist_step(
                 if not state.steps_plan:
                     return True, False, "manager_init_failed"
 
+    exec_done_skipped_here = False
     while True:
         unfinished = [it for it in state.steps_plan if it.status not in {"done", "skipped"}]
         if not unfinished:
@@ -292,6 +336,11 @@ def _run_checklist_step(
         gate_reason = checklist_gate_reason(agent, state, screen, current)
         if gate_reason is None and not is_llm_only and getattr(agent, "router_enabled", False):
             gate_reason = free_router_reason(state, current)
+        if gate_reason == "unexpected_foreground" and drift_recovery_open_app_action(
+            current, agent, state, screen
+        ) is not None:
+            # Let L0 zero-LLM drift recovery execute OPEN_APP immediately instead of waking Manager.
+            gate_reason = None
         if gate_reason:
             if manager_called:
                 return False, False, ""
@@ -325,6 +374,39 @@ def _run_checklist_step(
                 continue
             return ret
 
+        if exec_done_skipped_here and not is_llm_only and agent.llm is not None:
+            # Avoid serial Jev BLOCKED probes on the exact same screen after L2a just confirmed DONE.
+            rescued_after_done = run_llm_rescue_for_gated_item(
+                agent,
+                state=state,
+                screen=screen,
+                shot_path=shot_path,
+                step_num=step_num,
+                obs_ms=obs_ms,
+                item=current,
+                reason="after_executor_done",
+            )
+            if current.status == "done":
+                continue
+            if rescued_after_done:
+                return False, False, ""
+            status_after, ret_after = escalate_checklist_item_turn(
+                agent,
+                state=state,
+                screen=screen,
+                shot_path=shot_path,
+                step_num=step_num,
+                obs_ms=obs_ms,
+                reason="after_executor_done",
+                item=current,
+                turn_fn=_manager_turn_checklist,
+            )
+            if status_after == "continue":
+                exec_done_skipped_here = False
+                continue
+            return ret_after
+
+        exec_done_before = int(metrics.get("items_ticked_by_executor_done", 0))
         _status, ret = _run_checklist_executor_turn(
             agent,
             state=state,
@@ -335,6 +417,10 @@ def _run_checklist_step(
             current=current,
             manager_called=manager_called,
         )
+        if _status == "continue":
+            if int(metrics.get("items_ticked_by_executor_done", 0)) > exec_done_before:
+                exec_done_skipped_here = True
+            continue
         return ret
 
 

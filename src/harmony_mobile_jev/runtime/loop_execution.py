@@ -55,6 +55,23 @@ def record_state_outcome(
     ok = bool(executed and not error)
     el_ref = screen.find_by_index(action.target_index) if action.target_index is not None else None
     stable_id = stable_element_identity(el_ref, screen) if el_ref is not None else ""
+    owner = backend if backend in {"rule", "jev", "llm", "manager", "guard"} else str(action.source or "jev")
+    raw_el_label = (
+        (el_ref.text or el_ref.description or "").strip() if el_ref is not None else ""
+    )
+    el_center = el_ref.bounds.center if el_ref is not None else None
+    state.transition_ledger.record_action(
+        step=step_num,
+        owner=owner,
+        screen=screen,
+        action=action.action.value,
+        target_index=action.target_index,
+        stable_id=stable_id,
+        executed=executed,
+        error=error,
+        target_label=raw_el_label,
+        target_center=el_center,
+    )
     state.action_history.append({
         "step": step_num,
         "src": backend if action.source in {"jev", "llm", "manager", "guard"} else action.source,
@@ -105,7 +122,11 @@ def synthetic_failure_trace(
     action = AgentAction(
         action=ActionType.WAIT,
         confidence=decision.confidence,
-        source=decision.backend if decision.backend in {"jev", "llm"} else "jev",
+        source=(
+            decision.backend
+            if decision.backend in {"jev", "llm", "guard", "rule", "manager"}
+            else "jev"
+        ),
         note=f"abstain:{reason} | {subgoal[:44]}",
     )
     err = f"abstain:{reason}" if decision.abstain else f"executor_error:{reason}"
@@ -128,6 +149,7 @@ def synthetic_failure_trace(
         screenshot_path=shot_path,
         error=err,
         target_label=decision.selected_label,
+        owner=decision.backend or action.source,
     )
     state.steps.append(trace)
     append_trace(agent, trace)
@@ -191,6 +213,7 @@ def execute_guard_checked_action(
     summary_override: str = "",
     selected_label: str = "",
     confidence: float = 1.0,
+    owner: str = "",
 ) -> tuple[StepTrace, bool]:
     if state.nav_guard is not None and state.nav_guard.would_exit_expected_app(
         action, screen, expected_app_bundles=state.expected_app_bundles
@@ -237,6 +260,7 @@ def execute_guard_checked_action(
         llm_in_tok=llm_in_tok,
         llm_out_tok=llm_out_tok,
         shot_path=shot_path,
+        owner=owner or backend_label or str(action.source),
     )
     emit_event_raw(
         agent,
@@ -287,6 +311,7 @@ def execute_direct_action(
     llm_in_tok: int,
     llm_out_tok: int,
     shot_path: str | None,
+    owner: str = "",
 ) -> StepTrace:
     trace, ok = execute_guard_checked_action(
         agent,
@@ -304,6 +329,7 @@ def execute_direct_action(
         shot_path=shot_path,
         subgoal_hint=state.current_subgoal or "direct action",
         confidence=1.0,
+        owner=owner or "manager",
     )
     if ok:
         state.consecutive_abstains = 0
@@ -349,6 +375,7 @@ def execute_backend_decision(
         summary_override=decision.description or "",
         selected_label=decision.selected_label,
         confidence=decision.confidence,
+        owner="l2a" if decision.backend == "llm" else decision.backend,
     )
     return trace
 

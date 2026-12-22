@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import ssl
 import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable
+
+_logger = logging.getLogger(__name__)
 
 from .llm_types import LLMClientError, LLMDecision, build_ssl_context, extract_json_object
 from .output_schema import (
@@ -27,13 +30,25 @@ def post_json_with_retry(
     timeout_sec: float,
     default_ssl_ctx: ssl.SSLContext | None,
     ssl_ctx_builder: Callable[..., ssl.SSLContext] = build_ssl_context,
+    max_attempts: int = 2,
+    deadline_monotonic: float | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """POST JSON payload with 3-attempt transient HTTP/TLS retry & TLS 1.2 EOF fallback."""
+    """POST JSON payload with bounded transient HTTP/TLS retry, attempt logging & TLS 1.2 EOF fallback."""
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     last_err: Exception | None = None
     retryable_codes = {429, 500, 502, 503, 504, 520, 522, 524, 529}
     force_tls12 = False
-    for attempt in range(3):
+    model = str(payload.get("model") or "")
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        eff_timeout = float(timeout_sec)
+        if deadline_monotonic is not None:
+            remaining = deadline_monotonic - time.monotonic()
+            if remaining < 1.5:
+                raise LLMClientError(
+                    f"LLM call budget exhausted before attempt {attempt + 1}/{attempts} ({url}): {last_err}"
+                )
+            eff_timeout = min(eff_timeout, remaining)
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         ctx = (
             ssl_ctx_builder(force_tls12=True)
@@ -41,23 +56,66 @@ def post_json_with_retry(
             else default_ssl_ctx or ssl_ctx_builder()
         )
         opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+        t_att = time.perf_counter()
         try:
-            with opener.open(req, timeout=timeout_sec) as resp:
+            with opener.open(req, timeout=eff_timeout) as resp:
                 hdrs = {k.lower(): v for k, v in resp.headers.items()}
-                return json.loads(resp.read().decode("utf-8")), hdrs
+                data = json.loads(resp.read().decode("utf-8"))
+                att_ms = (time.perf_counter() - t_att) * 1000.0
+                if attempt > 0 or att_ms >= 15000.0:
+                    _logger.warning(
+                        "LLM HTTP slow/retried ok attempt=%d/%d model=%s elapsed=%.0fms timeout=%.1fs max_tokens=%s",
+                        attempt + 1,
+                        attempts,
+                        model,
+                        att_ms,
+                        eff_timeout,
+                        payload.get("max_tokens"),
+                    )
+                return data, hdrs
         except urllib.error.HTTPError as exc:
+            att_ms = (time.perf_counter() - t_att) * 1000.0
             err_body = exc.read().decode("utf-8", errors="replace")[:300]
-            if exc.code in retryable_codes and attempt < 2:
+            can_retry = (
+                exc.code in retryable_codes
+                and attempt + 1 < attempts
+                and (deadline_monotonic is None or (deadline_monotonic - time.monotonic()) >= 3.0)
+            )
+            _logger.warning(
+                "LLM HTTP %d attempt=%d/%d model=%s elapsed=%.0fms retry=%s",
+                exc.code,
+                attempt + 1,
+                attempts,
+                model,
+                att_ms,
+                can_retry,
+            )
+            if can_retry:
                 last_err = exc
                 time.sleep(0.8 * (attempt + 1))
                 continue
             raise LLMClientError(f"LLM HTTP {exc.code} from {url}: {err_body}") from exc
         except (urllib.error.URLError, ssl.SSLError, TimeoutError, OSError) as exc:
+            att_ms = (time.perf_counter() - t_att) * 1000.0
             last_err = exc
             err_reason = str(getattr(exc, "reason", exc)).lower()
             if "unexpected_eof_while_reading" in err_reason or "eof occurred" in err_reason:
                 force_tls12 = True
-            if attempt < 2:
+            can_retry = (
+                attempt + 1 < attempts
+                and (deadline_monotonic is None or (deadline_monotonic - time.monotonic()) >= 3.0)
+            )
+            _logger.warning(
+                "LLM transport error attempt=%d/%d model=%s elapsed=%.0fms timeout=%.1fs err=%s retry=%s",
+                attempt + 1,
+                attempts,
+                model,
+                att_ms,
+                eff_timeout,
+                type(exc).__name__,
+                can_retry,
+            )
+            if can_retry:
                 time.sleep(0.5 * (attempt + 1))
                 continue
             raise LLMClientError(f"LLM request failed ({url}): {exc}") from exc
@@ -113,6 +171,15 @@ def run_repair_loop(
             break
         except (json.JSONDecodeError, OutputValidationError, ValueError) as exc:
             repair_reason = str(exc)
+            _logger.warning(
+                "LLM output repair %d/3 (%s): %s (in=%d, out=%d, elapsed=%.0fms)",
+                attempt + 1,
+                error_prefix,
+                repair_reason[:160],
+                total_in_tok,
+                total_out_tok,
+                (time.perf_counter() - t0) * 1000.0,
+            )
             if attempt == 2:
                 raise LLMClientError(
                     f"{error_prefix} after 3 attempts ({repair_reason}): {raw_text[:240]}"
@@ -226,24 +293,30 @@ def run_manager_decision(client: Any, kwargs: dict[str, Any]) -> LLMDecision:
         allow_fallback_xy_only_with_vision=False,
     )
     tool_spec = build_manager_tool(checklist_mode=checklist_mode, allow_tap_xy=bool(use_vision))
-    sanitized, raw_text, in_tok, out_tok, srv_ms, latency_ms = run_repair_loop(
-        client,
-        sys_prompt=sys_prompt,
-        user_prompt=user_prompt,
-        img_b64=img_b64,
-        media_type=media_type,
-        max_tokens=2048,
-        tool_spec=tool_spec,
-        validator=lambda parsed: validate_and_sanitize_manager_response(
-            parsed,
-            valid_indices=valid_indices,
-            allow_tap_xy=bool(use_vision),
-            mode=mode,
-            checklist_mode=checklist_mode,
-        ),
-        repair_suffix="Return ONLY the corrected JSON object.",
-        error_prefix="Failed Manager output validation",
-    )
+    prev_budget = getattr(client, "_active_call_budget", None)
+    mgr_timeout = min(float(getattr(client, "timeout_sec", 45.0) or 45.0), 25.0)
+    client._active_call_budget = (mgr_timeout, 2, time.monotonic() + 45.0)
+    try:
+        sanitized, raw_text, in_tok, out_tok, srv_ms, latency_ms = run_repair_loop(
+            client,
+            sys_prompt=sys_prompt,
+            user_prompt=user_prompt,
+            img_b64=img_b64,
+            media_type=media_type,
+            max_tokens=8092,
+            tool_spec=tool_spec,
+            validator=lambda parsed: validate_and_sanitize_manager_response(
+                parsed,
+                valid_indices=valid_indices,
+                allow_tap_xy=bool(use_vision),
+                mode=mode,
+                checklist_mode=checklist_mode,
+            ),
+            repair_suffix="Return ONLY the corrected JSON object.",
+            error_prefix="Failed Manager output validation",
+        )
+    finally:
+        client._active_call_budget = prev_budget
     return build_decision_from_sanitized(
         sanitized,
         raw_text=raw_text,

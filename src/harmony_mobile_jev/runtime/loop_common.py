@@ -56,9 +56,12 @@ def observe_checklist_screen(
     # Wait briefly and re-observe transient loading/splash screens on live devices instead of
     # immediately escalating to LLM Manager as a blind_spot.
     delay_sec = float(getattr(agent, "step_delay_sec", 0.0) or 0.0)
-    loading_text = " ".join((el.text or el.description or "") for el in screen.elements[:4]).lower()
-    is_loading_cue = len(screen.elements) <= 3 and any(
-        tok in loading_text for tok in ("加载中", "正在加载", "loading", "请稍候", "请稍等")
+    loading_text = " ".join((el.text or el.description or "") for el in screen.elements).lower()
+    has_editable = any(el.editable for el in screen.elements)
+    is_loading_cue = (
+        not has_editable
+        and len(screen.elements) <= 20
+        and any(tok in loading_text for tok in ("努力加载中", "正在加载", "加载中", "loading", "请稍候", "请稍等"))
     )
     interactive_cnt = sum(1 for el in screen.elements if el.clickable or el.editable)
     prev_was_nav = bool(
@@ -69,30 +72,39 @@ def observe_checklist_screen(
     )
     if (
         delay_sec > 0.0
-        and prev_was_nav
         and not screen.needs_visual_fallback
-        and (is_loading_cue or (len(screen.elements) <= 3 and interactive_cnt == 0))
+        and (is_loading_cue or (prev_was_nav and len(screen.elements) <= 3 and interactive_cnt == 0))
     ):
-        t_load = time.perf_counter()
-        time.sleep(1.1)
-        try:
-            screen_loaded, shot_loaded, obs_l, dump_l, norm_l = observe_screen(agent, step_num)
-        except Exception:
-            screen_loaded = None
-        metrics["settle_ms"] = float(metrics.get("settle_ms", 0.0)) + (time.perf_counter() - t_load) * 1000.0
-        metrics["settle_reobserves"] = int(metrics.get("settle_reobserves", 0)) + 1
-        if screen_loaded is not None:
+        max_polls = 2 if is_loading_cue else 1
+        for _ in range(max_polls):
+            t_load = time.perf_counter()
+            t_slp = time.perf_counter()
+            time.sleep(1.1)
+            metrics["settle_sleep_ms"] = float(metrics.get("settle_sleep_ms", 0.0)) + (time.perf_counter() - t_slp) * 1000.0
+            try:
+                screen_loaded, shot_loaded, obs_l, dump_l, norm_l = observe_screen(agent, step_num)
+            except Exception:
+                screen_loaded = None
+            metrics["settle_ms"] = float(metrics.get("settle_ms", 0.0)) + (time.perf_counter() - t_load) * 1000.0
+            metrics["settle_reobserves"] = int(metrics.get("settle_reobserves", 0)) + 1
+            if screen_loaded is None:
+                break
             obs_ms += obs_l
             dump_ms += dump_l
             normalize_ms += norm_l
             if screen_loaded.fingerprint != screen.fingerprint:
                 metrics["settle_recoveries"] = int(metrics.get("settle_recoveries", 0)) + 1
                 screen, shot_path = screen_loaded, shot_loaded
+                loading_text = " ".join((el.text or el.description or "") for el in screen.elements).lower()
+                if not any(tok in loading_text for tok in ("努力加载中", "正在加载", "加载中", "loading", "请稍候", "请稍等")):
+                    break
 
     settle_sec = float(getattr(agent, "settle_reobserve_sec", 0.0) or 0.0)
     if settle_sec > 0 and state.steps and state.steps[-1].screen_fingerprint == screen.fingerprint:
         t_settle = time.perf_counter()
+        t_slp = time.perf_counter()
         time.sleep(settle_sec)
+        metrics["settle_sleep_ms"] = float(metrics.get("settle_sleep_ms", 0.0)) + (time.perf_counter() - t_slp) * 1000.0
         try:
             screen2, shot2, obs2, dump2, norm2 = observe_screen(agent, step_num)
         except Exception:
@@ -108,6 +120,9 @@ def observe_checklist_screen(
                 screen, shot_path = screen2, shot2
 
     state.step_number = step_num
+    last_effect = state.transition_ledger.finalize_last_observation(screen)
+    if last_effect == "oscillation_2":
+        metrics["oscillations_detected"] = int(metrics.get("oscillations_detected", 0)) + 1
     metrics["steps_total"] = int(metrics.get("steps_total", 0)) + 1
     metrics["observe_ms"] = float(metrics.get("observe_ms", 0.0)) + float(obs_ms)
     metrics["observe_dump_ms"] = float(metrics.get("observe_dump_ms", 0.0)) + float(dump_ms)

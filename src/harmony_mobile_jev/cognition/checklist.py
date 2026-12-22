@@ -374,6 +374,13 @@ def _mismatch_wordset(item: PlanStep) -> tuple[set[str], str]:
     return {_norm(t) for t in extract_goal_terms(item.intent or "") if len(_norm(t)) >= 2}, "goal_terms"
 
 
+_LIST_ITEM_TARGET_RE = re.compile(
+    r"(?:候选|列表|下拉|建议|结果|条目|选项|搜索结果|第一条|第[一二三四五六七八九十\d]+条|"
+    r"\b(?:candidate|dropdown|suggestion|result|item|option)\b)",
+    re.IGNORECASE,
+)
+
+
 def evaluate_mismatch(
     item: PlanStep, decision: Any, screen: NormalizedScreen
 ) -> tuple[str | None, list[int]]:
@@ -395,22 +402,35 @@ def evaluate_mismatch(
     selected = screen.find_by_index(target_index)
     if selected is None:
         return None, []
-    if getattr(selected, "editable", False) or is_top_search_candidate(selected, screen):
+    is_input_or_top = bool(getattr(selected, "editable", False)) or is_top_search_candidate(selected, screen)
+    wants_list_item = item.kind != StepKind.INPUT and bool(_LIST_ITEM_TARGET_RE.search(item.intent or ""))
+    wrong_input_for_list = is_input_or_top and wants_list_item
+    if is_input_or_top and not wrong_input_for_list:
         return None, []
-    selected_label = _norm(f"{selected.text} {selected.description} {selected.element_id}")
-    if any(word.lower() in selected_label for word in PROGRESS_WORDS):
+    borrowed_map: dict[int, str] = {}
+    if not (selected.text or selected.description or "").strip():
+        from ..core.screen_format import infer_borrowed_text_map
+
+        borrowed_map = infer_borrowed_text_map(screen)
+    sel_borrowed = borrowed_map.get(selected.index, "")
+    selected_label = _norm(f"{selected.text} {selected.description} {selected.element_id} {sel_borrowed}")
+    if not wrong_input_for_list and any(word.lower() in selected_label for word in PROGRESS_WORDS):
         return None, []
     words, _source = _mismatch_wordset(item)
     words = {w for w in words if w}
     if not words:
         return None, []
-    if any(w in selected_label for w in words):
+    if not wrong_input_for_list and any(w in selected_label for w in words):
         return None, []
     matched_indices = [
         el.index
         for el in screen.elements
         if el.index != selected.index
-        and (getattr(el, "clickable", False) or getattr(el, "editable", False))
+        and (
+            (getattr(el, "clickable", False) and not getattr(el, "editable", False) and not is_top_search_candidate(el, screen))
+            if wrong_input_for_list
+            else (getattr(el, "clickable", False) or getattr(el, "editable", False))
+        )
         and any(w in _element_label(el) for w in words)
     ]
     if not matched_indices:

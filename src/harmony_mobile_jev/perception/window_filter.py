@@ -219,9 +219,29 @@ def prune_occluded_candidates(
                     break
         if not occluded:
             visible.append(cand)
-    if visible:
-        return visible
-    return [] if (same_window_occs or win_occs) else candidates
+    visible_out = visible if visible else ([] if (same_window_occs or win_occs) else candidates)
+    # Drop unnamed/chrome soft-keyboard (IME) toolbar nodes while keeping explicit action keys
+    # (e.g. 粘贴/确认/搜索/完成) and preserving `ime_window_visible=True`.
+    _KEEP_IME_ACTIONS = (
+        "粘贴", "确认", "确定", "搜索", "完成", "前往", "发送", "回车",
+        "paste", "confirm", "search", "done", "go", "send", "enter",
+    )
+    if window_ime_hits and visible_out:
+        filtered: list[dict[str, Any]] = []
+        for c in visible_out:
+            is_ime_node = (
+                str(c.get("window_id") or "") in window_ime_hits
+                or _is_ime_bundle(str(c.get("bundle_name") or ""))
+            )
+            if not is_ime_node:
+                filtered.append(c)
+                continue
+            txt = f"{c.get('raw_text') or ''} {c.get('raw_desc') or ''}".strip().lower()
+            if txt and any(tok in txt for tok in _KEEP_IME_ACTIONS):
+                filtered.append(c)
+        if filtered:
+            visible_out = filtered
+    return visible_out
 
 
 def detect_window_overlays(

@@ -8,6 +8,7 @@ while keeping full backward compatibility with existing `hmjev` flags.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -98,6 +99,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         endpoints_label=_format_endpoints(),
     )
 
+    cli_checklist = getattr(args, "checklist", None)
+    if cli_checklist is None and brain == "hybrid" and os.getenv("HMJEV_CHECKLIST_MODE") is None:
+        cli_checklist = True
+
     agent = HarmonyMobileJevAgent(
         driver=driver,
         jev_client=jev,
@@ -113,7 +118,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         on_event=console.handle_event,
         auto_launch_app=not is_mock,
         context_window=resolve_context_window(args),
-        checklist_mode=getattr(args, "checklist", None),
+        checklist_mode=cli_checklist,
         speculative_mode=getattr(args, "speculative", None),
         jev_single_choice=getattr(args, "jev_single_choice", None),
     )

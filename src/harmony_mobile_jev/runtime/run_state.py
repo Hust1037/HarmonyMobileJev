@@ -17,6 +17,7 @@ from ..cognition.planner import PlanStep
 from ..cognition.router import WorkingMemory
 from ..core.models import NormalizedScreen, StepTrace
 from ..execution.guard import NavigationGuard
+from .transition_ledger import TransitionLedger
 
 
 @dataclass
@@ -49,6 +50,7 @@ class RunState:
     error_descriptions: list[str] = field(default_factory=list)
     last_action: dict[str, Any] = field(default_factory=dict)
     last_action_description: str = ""
+    transition_ledger: TransitionLedger = field(default_factory=TransitionLedger)
 
     # --- Safety / watchdog / backend health ---
     nav_guard: NavigationGuard | None = None

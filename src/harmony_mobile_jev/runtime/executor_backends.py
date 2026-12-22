@@ -247,14 +247,14 @@ class JevBackend:
 
         prio_indices = {int(k) for k in interactive_criteria if k.isdigit()}
         has_target_q = "target" in questions
-        jev_max_elements = resolve_jev_max_elements(default=32 if has_target_q else 40)
+        jev_max_elements = resolve_jev_max_elements(default=22 if has_target_q else 36)
         state_payload: dict[str, Any] = {
             "goal": subgoal[:180],
             "screen": screen.to_jev_state(
                 max_elements=jev_max_elements,
                 max_text_len=28,
-                priority_indices=prio_indices,
-                exclude_indices=excluded or None,
+                priority_indices=None if has_target_q else prio_indices,
+                exclude_indices=(prio_indices | excluded) if has_target_q else (excluded or None),
             ),
         }
         if state.goal and state.goal.strip() != subgoal.strip():

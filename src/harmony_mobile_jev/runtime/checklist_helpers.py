@@ -279,6 +279,7 @@ def execute_manager_direct_action(
         agent, state=state, screen=screen, action=action, step_num=step_num,
         obs_ms=obs_ms, decide_ms=decide_ms, server_ms=server_ms,
         llm_in_tok=llm_in_tok, llm_out_tok=llm_out_tok, shot_path=shot_path,
+        owner="manager",
     )
     emit_event(agent, ExecutorResultEvent(
         step=step_num, action=action.to_dict(), outcome=bool(trace.executed and not trace.error),
@@ -357,6 +358,9 @@ def checklist_gate_reason(
         return "item_budget_exhausted"
     if not llm_only and item.id in state.item_llm_owned:
         return "item_manager_owned"
+    ledger = getattr(state, "transition_ledger", None)
+    if ledger is not None and ledger.has_recent_oscillation(screen):
+        return "oscillation_2"
     last_step = state.steps[-1] if state.steps else None
     last_guard_blocked = bool(
         last_step is not None
@@ -439,6 +443,13 @@ def _mark_router_needs_llm(state: RunState, count_metric: bool) -> str:
     return "router_needs_llm"
 
 
+_EXTRACT_WRITE_CUE_RE = re.compile(
+    r"(?:提取|记录|读取|对比|汇总|统计|计算|写进|写入|新建|创建|"
+    r"\b(?:extract|record|compare|summarize|calculate|write|compose)\b)",
+    re.IGNORECASE,
+)
+
+
 def free_router_reason(
     state: RunState, item: PlanStep, *, count_metric: bool = True
 ) -> str | None:
@@ -457,9 +468,26 @@ def free_router_reason(
         return _mark_router_needs_llm(state, count_metric)
     if _PASSIVE_AUDIT_TRIGGER_RE.search(intent) and not _ACTIVE_MANIP_RE.search(intent):
         return None
-    if _SYS2_CAPABILITY_RE.search(intent) or _NEEDS_PLAN_CUE_RE.search(intent):
+    # Allow pure-navigation steps ("查看...价格/电量/版本") to run on Jev; only hand off gestures or explicit extract/write verbs.
+    if _SYS2_CAPABILITY_RE.search(intent) or (
+        _EXTRACT_WRITE_CUE_RE.search(intent) and item.kind != StepKind.NAVIGATE
+    ) or (_EXTRACT_WRITE_CUE_RE.search(intent) and _NEEDS_PLAN_CUE_RE.search(intent)):
         return _mark_router_needs_llm(state, count_metric)
     return None
+
+
+def _normalize_literal_label(text: str) -> str:
+    return re.sub(r"[\s·•\-_:,，。!！?？\"'“”‘’()（）\[\]【】]+", "", (text or "").strip()).lower()
+
+
+def _literal_exact_matches_element(tok: str, el: Any) -> bool:
+    norm_tok = _normalize_literal_label(tok)
+    if not norm_tok:
+        return False
+    for raw in (el.text, el.description):
+        if _normalize_literal_label(str(raw or "")) == norm_tok:
+            return True
+    return False
 
 
 def router_direct_action(
@@ -474,21 +502,41 @@ def router_direct_action(
     literals = extract_target_literals(item.intent or "")
     if not literals:
         return None
+    # Never let rule-based literal matching blindly tap IME word chips or re-insert text just typed.
+    last_st = state.steps[-1] if state.steps else None
+    just_typed_norm = (
+        _normalize_literal_label(last_st.action.text or "")
+        if last_st is not None and last_st.executed and last_st.action.action == ActionType.TYPE_TEXT
+        else ""
+    )
+    if just_typed_norm and any(_normalize_literal_label(tok) == just_typed_norm for tok in literals):
+        return None
+    ime_cutoff_y = (
+        int(screen.screen_height * 0.55)
+        if getattr(screen, "ime_window_visible", False) and screen.screen_height > 0
+        else 0
+    )
     excluded = _excluded_targets(state, screen)
+    # Require exact normalized label equality to avoid substring hijacks (e.g. home search bars).
     hits = [
         el
         for el in screen.elements
         if el.clickable
         and not el.editable
         and el.index not in excluded
-        and any(literal_matches_text(tok, f"{el.text} {el.description} {el.element_id}") for tok in literals)
+        and (ime_cutoff_y == 0 or el.bounds.top < ime_cutoff_y)
+        and any(_literal_exact_matches_element(tok, el) for tok in literals)
     ]
     if len(hits) != 1:
         return None
     from .executor_backends import stable_element_identity
 
     hit_sid = stable_element_identity(hits[0], screen)
+    cur_step = int(getattr(state, "step_number", 0) or len(state.steps))
+    ledger = getattr(state, "transition_ledger", None)
     cur_sig = compute_page_signature(screen)
+    if ledger is not None and ledger.is_cross_owner_cooldown(hit_sid, "rule", cur_step, page_sig=cur_sig):
+        return None
     if any(
         h.get("act") == ActionType.TAP.value
         and h.get("stable_id") == hit_sid
@@ -506,6 +554,123 @@ def router_direct_action(
     if evaluate_mismatch(item, BackendDecision(action=cand), screen)[0]:
         return None
     return cand
+
+
+def desktop_direct_open_app_action(
+    agent: HarmonyMobileJevAgent,
+    state: RunState,
+    screen: NormalizedScreen,
+) -> AgentAction | None:
+    """L0 zero-LLM launcher shortcut for single-app goals before Manager init."""
+    if state.steps or state.steps_plan or not state.installed_apps:
+        return None
+    launcher_bundles = getattr(agent, "LAUNCHER_BUNDLES", frozenset())
+    fg = (screen.foreground_bundle or "").strip()
+    if fg not in launcher_bundles:
+        return None
+    names = extract_target_app_names(state.goal)
+    if len(names) > 1:
+        return None
+    if not names:
+        goal_s = (state.goal or "").strip()
+        if len(re.findall(r"(?:打开|启动|切换[到至])", goal_s)) > 1:
+            return None
+        m = re.match(r"^\s*(?:请)?(?:打开|启动|进入)\s*([^\s,，。；;、]{2,16}?)(?:[，,。；;\s]|$)", goal_s)
+        if m is None:
+            return None
+        names = [m.group(1)]
+    target_bundle = resolve_target_app_bundle(
+        agent.driver, names[0], state.installed_apps, allow_device_scan=False
+    )
+    if (
+        not target_bundle
+        or target_bundle == fg
+        or target_bundle in launcher_bundles
+        or target_bundle not in state.installed_apps
+    ):
+        # Fallback: tap a uniquely matching visible app icon on the launcher (zero hardcoded aliases).
+        norm_name = _normalize_literal_label(names[0])
+        if norm_name:
+            icon_hits = [
+                el
+                for el in screen.elements
+                if el.clickable
+                and not el.editable
+                and any(
+                    _normalize_literal_label(str(raw or "")) == norm_name
+                    for raw in (el.text, el.description)
+                )
+            ]
+            if len(icon_hits) == 1:
+                return AgentAction(
+                    action=ActionType.TAP,
+                    target_index=icon_hits[0].index,
+                    confidence=1.0,
+                    source="rule",
+                    note=f"desktop_open_icon:{icon_hits[0].index}"[:80],
+                )
+        return None
+    cand = AgentAction(
+        action=ActionType.OPEN_APP,
+        bundle_name=target_bundle,
+        confidence=1.0,
+        source="rule",
+        note=f"desktop_open_app:{target_bundle}"[:80],
+    )
+    blocked_skip, _, _, _ = check_premature_copy_skip(
+        agent, state=state, screen=screen, action=cand, accomplished=False
+    )
+    if blocked_skip:
+        return None
+    return cand
+
+
+def drift_recovery_open_app_action(
+    item: PlanStep | None,
+    agent: HarmonyMobileJevAgent,
+    state: RunState,
+    screen: NormalizedScreen,
+) -> AgentAction | None:
+    """Zero-LLM L0 recovery when foreground unexpectedly drifts to an unrelated app/recents."""
+    if item is None or item.kind == StepKind.LAUNCH:
+        return None
+    fg = (screen.foreground_bundle or "").strip()
+    if not fg:
+        return None
+    if not EscalationRouter.is_unexpected_app_drift(
+        screen,
+        expected_app_bundles=state.expected_app_bundles,
+        confirmed_non_drift_bundles=getattr(state, "confirmed_non_drift_bundles", None),
+        launcher_bundles=getattr(agent, "LAUNCHER_BUNDLES", frozenset()),
+    ):
+        return None
+    if fg.lower() in (item.intent or "").lower() or extract_target_app_names(item.intent or ""):
+        return None
+    launcher_bundles = getattr(agent, "LAUNCHER_BUNDLES", frozenset())
+    ledger = getattr(state, "transition_ledger", None)
+    target_bundle = (
+        ledger.last_expected_bundle(state.expected_app_bundles, launcher_bundles)
+        if ledger is not None
+        else ""
+    )
+    if not target_bundle:
+        return None
+    if state.installed_apps and target_bundle not in state.installed_apps:
+        return None
+    recent_recoveries = [
+        st
+        for st in state.steps[-2:]
+        if st.executed and st.action.action == ActionType.OPEN_APP and st.action.bundle_name == target_bundle
+    ]
+    if len(recent_recoveries) >= 2:
+        return None
+    return AgentAction(
+        action=ActionType.OPEN_APP,
+        bundle_name=target_bundle,
+        confidence=1.0,
+        source="rule",
+        note=f"drift_recover:{target_bundle}"[:80],
+    )
 
 
 def _passive_wait_prerequisites_met(

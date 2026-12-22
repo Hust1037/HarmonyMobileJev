@@ -67,8 +67,9 @@ def compute_timing_breakdown(
     step_exe = sum(float(s.execute_ms or 0.0) for s in steps)
     exe_val = max(step_exe, float(m.get("execute_ms", 0.0) or 0.0))
     sleep_val = max(0.0, float(m.get("sleep_ms", 0.0) or 0.0))
+    settle_sleep_val = max(0.0, float(m.get("settle_sleep_ms", 0.0) or 0.0))
 
-    accounted = init_val + obs_val + dec_val + exe_val + sleep_val
+    accounted = init_val + obs_val + dec_val + exe_val + sleep_val + settle_sleep_val
     overhead_val = max(0.0, total_ms - accounted)
     avg_step_ms = (total_ms / len(steps)) if steps else 0.0
 
@@ -84,6 +85,8 @@ def compute_timing_breakdown(
         "overhead_ms": round(overhead_val, 1),
         "avg_step_ms": round(avg_step_ms, 1),
     }
+    if settle_sleep_val > 0:
+        breakdown["settle_sleep_ms"] = round(settle_sleep_val, 1)
     if overlap_val > 0:
         breakdown["speculative_overlap_ms"] = round(overlap_val, 1)
     return total_ms, breakdown
@@ -269,7 +272,25 @@ def finalize_result(
     if state.metrics:
         metrics_out = dict(state.metrics)
         metrics_out["e2e_wall_ms"] = round(total_duration_ms, 1)
+        metrics_out["overhead_ms"] = timing_breakdown["overhead_ms"]
         metrics_out.setdefault("init_ms", round(float(getattr(state, "init_ms", 0.0) or 0.0), 1))
+        jev_lats = sorted(
+            float(r["latency_ms"])
+            for r in state.jev_records
+            if isinstance(r, dict) and r.get("latency_ms") is not None
+        )
+        jev_exec_cnt = sum(
+            1 for s in state.steps if s.action.source == "jev" and s.executed and not s.error
+        )
+        metrics_out["jev_attempts"] = len(state.jev_records)
+        metrics_out["jev_executed"] = jev_exec_cnt
+        metrics_out["jev_hit_rate"] = round(jev_exec_cnt / max(1, len(state.steps)), 3)
+        if jev_lats:
+            def _pct(vals: list[float], p: float) -> float:
+                idx = min(len(vals) - 1, max(0, int(round((len(vals) - 1) * p))))
+                return round(vals[idx], 1)
+            metrics_out["jev_p50_ms"] = _pct(jev_lats, 0.50)
+            metrics_out["jev_p95_ms"] = _pct(jev_lats, 0.95)
         if "escalations" in metrics_out and isinstance(metrics_out["escalations"], dict):
             metrics_out["escalations"] = dict(metrics_out["escalations"])
         if state.metrics.get("mode") == "manager_checklist":
