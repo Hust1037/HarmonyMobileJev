@@ -108,8 +108,8 @@ class TestMobilerunContextManagement(unittest.TestCase):
         self.assertLessEqual(len(prompt), 2100)
 
     def test_role_scoped_system_prompt_is_smaller_for_executor(self) -> None:
-        mgr_prompt = _build_system_prompt("goal", grid_mode=False, role="manager", has_plan=True)
-        exe_prompt = _build_system_prompt("goal", grid_mode=False, role="executor", has_plan=False)
+        mgr_prompt = _build_system_prompt("goal", role="manager", has_plan=True)
+        exe_prompt = _build_system_prompt("goal", role="executor", has_plan=False)
         self.assertIn("PLAN-AND-EXECUTE", mgr_prompt)
         self.assertNotIn("PLAN-AND-EXECUTE", exe_prompt)
         self.assertLess(len(exe_prompt), len(mgr_prompt))
@@ -128,7 +128,6 @@ class TestMobilerunContextManagement(unittest.TestCase):
                     installed_apps=kwargs.get("installed_apps"),
                     screenshot_path=kwargs.get("screenshot_path"),
                     hybrid_hint=kwargs.get("hybrid_hint", ""),
-                    grid_mode=kwargs.get("grid_mode", False),
                 )
 
         agent = HarmonyMobileJevAgent(
@@ -231,6 +230,57 @@ class TestMobilerunContextManagement(unittest.TestCase):
                 snap3 = load_session_snapshot()
                 assert snap3 is not None
                 self.assertEqual(snap3["turns_executed"], 1)
+
+    def test_app_memory_filters_stale_completion_notes_and_fresh_disables_learned(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cards_dir = Path(tmpdir) / "cards"
+            cards_dir.mkdir()
+            mem_path = Path(tmpdir) / "app_memory.json"
+            mem_path.write_text(
+                json.dumps(
+                    {
+                        "com.huawei.hmos.notepad": [
+                            "提示弹窗已消失（当前为编辑器界面），备忘录复制已完成",
+                            "点击左上角返回图标可退回笔记列表",
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            mgr = MobileContextManager(cards_dir=cards_dir, app_memory_path=mem_path)
+            mgr.learn_from_step("com.huawei.hmos.notepad", "直接打开淘宝已完成")
+            notes = mgr.app_memory.get_notes("com.huawei.hmos.notepad")
+            self.assertEqual(notes, ["点击左上角返回图标可退回笔记列表"])
+
+            # `--fresh` disables persistent `[Learned]` hints while preserving built-in AppCard
+            session_file = Path(tmpdir) / "session.json"
+            trace_dir = Path(tmpdir) / "t_fresh"
+            captured_agent_mem: list[bool] = []
+            orig_run_turn = HarmonyChatSession.run_turn
+
+            def _spy_run_turn(self_sess, user_goal: str, *, start_bundle=None):
+                captured_agent_mem.append(bool(self_sess.agent.context_manager.enable_persistent_memory))
+                return orig_run_turn(self_sess, user_goal, start_bundle=start_bundle)
+
+            with patch.dict(
+                os.environ,
+                {"HMJEV_SESSION_PATH": str(session_file), "HMJEV_APP_MEMORY_PATH": str(mem_path)},
+                clear=False,
+            ), patch.object(HarmonyChatSession, "run_turn", _spy_run_turn):
+                rc = cli_main([
+                    "run",
+                    "打开设置并进入 WLAN 页面",
+                    "--mock",
+                    "--fresh",
+                    "--quiet",
+                    "--trace-dir",
+                    str(trace_dir),
+                ])
+                self.assertEqual(rc, 0)
+            self.assertEqual(captured_agent_mem, [False])
 
 
 if __name__ == "__main__":

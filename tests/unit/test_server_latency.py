@@ -15,11 +15,11 @@ class ServerTimedMockLLM(MockLLMClient):
     """Simulates a remote Colab 9B VLM where client RTT=2400ms but server GPU=380ms."""
 
     def decide(self, *, mode, goal, screen_state, recent_actions, installed_apps=None,
-               screenshot_path=None, hybrid_hint="", grid_mode=False) -> LLMDecision:
+               screenshot_path=None, hybrid_hint="") -> LLMDecision:
         dec = super().decide(
             mode=mode, goal=goal, screen_state=screen_state,
             recent_actions=recent_actions, installed_apps=installed_apps,
-            screenshot_path=screenshot_path, hybrid_hint=hybrid_hint, grid_mode=grid_mode,
+            screenshot_path=screenshot_path, hybrid_hint=hybrid_hint,
         )
         dec.latency_ms = 2400.0
         dec.server_latency_ms = 380.0

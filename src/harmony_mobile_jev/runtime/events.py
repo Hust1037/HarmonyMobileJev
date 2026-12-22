@@ -35,7 +35,6 @@ class StartEvent(Event):
     goal: str = ""
     brain: str = ""
     max_steps: int = 15
-    execution_arch: str = "manager"
 
 
 @dataclass
@@ -79,6 +78,7 @@ class FinalizeEvent(Event):
     type: ClassVar[str] = "finalize"
     success: bool = False
     reason: str = ""
+    duration_ms: float = 0.0
 
 
 @dataclass
@@ -87,6 +87,7 @@ class ResultEvent(Event):
     success: bool = False
     reason: str = ""
     steps: int = 0
+    duration_ms: float = 0.0
     structured_output: Any = None
 
 
@@ -356,3 +357,29 @@ class StepLatencyEvent(Event):
     backend: str = ""
     decision_source: str = ""
     escalation: str = ""
+
+
+# Speculative pipelining events live in `speculative_events.py` and are re-exported here.
+from .speculative_events import (  # noqa: E402
+    SpeculativeBarrierEvent,
+    SpeculativeJoinedEvent,
+    SpeculativeRollbackEvent,
+    SpeculativeStartedEvent,
+    SpeculativeStepEvent,
+)
+
+__all__ = [
+    "BackendFallbackEvent", "ChecklistCreatedEvent", "ChecklistItemEscalatedEvent",
+    "ChecklistItemTickedEvent", "ChecklistUpdatedEvent", "DangerBlockedEvent",
+    "ErrorEvent", "Event", "ExecutorActionEvent", "ExecutorActionResultEvent",
+    "ExecutorContextEvent", "ExecutorInputEvent", "ExecutorResultEvent",
+    "ExternalUserMessageAppliedEvent", "ExternalUserMessageDroppedEvent",
+    "FinalizeEvent", "JevRequestEvent", "JevResponseEvent",
+    "ManagerContextEvent", "ManagerInputEvent", "ManagerPlanDetailsEvent",
+    "ManagerPlanEvent", "ManagerResponseEvent", "MismatchBlockedEvent",
+    "MismatchFallbackEvent", "ResultEvent", "RetryEvent", "ScreenshotEvent",
+    "SpeculativeBarrierEvent", "SpeculativeJoinedEvent", "SpeculativeRollbackEvent",
+    "SpeculativeStartedEvent", "SpeculativeStepEvent", "StartEvent",
+    "StepBudgetExhaustedEvent", "StepLatencyEvent", "TickRuleRejectedEvent",
+    "ToolExecutionEvent", "UIStateDiffEvent",
+]

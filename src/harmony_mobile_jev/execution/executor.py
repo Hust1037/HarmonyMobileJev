@@ -5,6 +5,11 @@ from __future__ import annotations
 import re
 import time
 
+from ..core.app_resolver import (
+    filter_user_launchable_bundles,
+    is_likely_bundle_name,
+    resolve_target_app_bundle,
+)
 from ..core.models import ActionType, AgentAction, NormalizedScreen, UIElement
 from .drivers.base import HarmonyDriver
 
@@ -14,11 +19,15 @@ def find_tap_conflict(
     target: UIElement,
     x: int,
     y: int,
+    *,
+    overlay_only: bool = False,
 ) -> UIElement | None:
     """Return a smaller semantic actionable element covering (x, y), if any.
 
     Guards against tapping a large/composite target whose center actually lands on
     an overlaid or nested control (sticky bar, modal sheet, inner button).
+    When `overlay_only=True` (used by `LONG_PRESS`), only cross-window overlays
+    block the gesture so long-pressing a container/note is not blocked by inner text/buttons.
     """
     target_area = max(1, target.bounds.area)
     conflict: UIElement | None = None
@@ -33,6 +42,8 @@ def find_tap_conflict(
             and other.window_id != target.window_id
             and other.index > target.index
         )
+        if overlay_only and not cross_upper_window:
+            continue
         if not cross_upper_window and other.bounds.area >= int(target_area * 0.75):
             continue
         if not (
@@ -53,6 +64,137 @@ class ActionExecutor:
     def __init__(self, driver: HarmonyDriver, default_step_delay_sec: float = 0.25) -> None:
         self.driver = driver
         self.default_step_delay_sec = default_step_delay_sec
+        self._installed_apps_cache: list[str] | None = None
+
+    def _resolve_open_app_bundle(
+        self, raw_bundle: str | None, installed_apps: list[str] | None = None
+    ) -> tuple[str | None, str | None]:
+        """Resolve an explicit or display-name OPEN_APP target to a runnable bundle ID."""
+        raw = str(raw_bundle or "").strip()
+        if not raw:
+            return None, "OPEN_APP missing bundle_name"
+
+        apps_pool: list[str] = list(installed_apps) if installed_apps else []
+        if apps_pool:
+            self._installed_apps_cache = apps_pool
+        elif self._installed_apps_cache:
+            apps_pool = list(self._installed_apps_cache)
+        elif not is_likely_bundle_name(raw):
+            list_fn = getattr(self.driver, "list_installed_apps", None)
+            if callable(list_fn):
+                try:
+                    apps_pool = list(list_fn() or [])
+                    if apps_pool:
+                        self._installed_apps_cache = apps_pool
+                except Exception:
+                    apps_pool = []
+
+        if apps_pool:
+            raw_low = raw.lower()
+            for cand in apps_pool:
+                if cand.strip().lower() == raw_low:
+                    return cand, None
+            resolved = resolve_target_app_bundle(
+                self.driver, raw, apps_pool, allow_device_scan=False
+            )
+            if not resolved:
+                resolved = resolve_target_app_bundle(
+                    self.driver, raw, apps_pool, allow_device_scan=True
+                )
+            if resolved:
+                return resolved, None
+            cands = filter_user_launchable_bundles(apps_pool)[:80]
+            return (
+                None,
+                f"OPEN_APP unresolved bundle_name={raw!r}. "
+                f"Installed bundles include: {', '.join(cands)}. "
+                "Retry OPEN_APP with an exact bundle ID from this list "
+                "(do NOT tap 搜应用/卓易通 app stores).",
+            )
+
+        if not is_likely_bundle_name(raw):
+            finder = getattr(self.driver, "find_app_bundle", None)
+            if callable(finder):
+                try:
+                    found = finder(raw)
+                except Exception:
+                    found = None
+                if found:
+                    return str(found), None
+            return None, f"OPEN_APP cannot launch non-package display name {raw!r}; provide exact bundle ID."
+        return raw, None
+
+    def _verify_target_freshness(
+        self,
+        *,
+        action: AgentAction,
+        el: UIElement,
+        cx: int,
+        cy: int,
+        screen: NormalizedScreen,
+        decide_ms: float,
+    ) -> str | None:
+        """Verify live foreground and element position with layout-tree resolution.
+
+        Cross-checks `get_foreground_app()` mismatches against a normalized layout dump
+        so auxiliary/zero-node background missions (e.g. IM/shell hosts) do not cause
+        false-positive `stale_screen` failures.
+        """
+        fg_fn = getattr(self.driver, "get_foreground_app", None)
+        cur_fg = ""
+        if callable(fg_fn) and screen.foreground_bundle:
+            try:
+                cur_fg, _ = fg_fn()
+            except Exception:
+                cur_fg = ""
+        fg_changed = bool(cur_fg and screen.foreground_bundle and cur_fg != screen.foreground_bundle)
+        if not fg_changed and decide_ms < 1500.0:
+            return None
+
+        dump_fn = getattr(self.driver, "dump_layout", None)
+        if not callable(dump_fn):
+            if fg_changed:
+                return f"stale_screen: foreground changed {screen.foreground_bundle} -> {cur_fg}"
+            return None
+
+        try:
+            from ..perception.ui_normalizer import DEFAULT_MAX_ELEMENTS, normalize_harmony_layout
+
+            fresh_tree = dump_fn()
+            if not isinstance(fresh_tree, dict) or not (
+                fresh_tree.get("children") or fresh_tree.get("elements")
+            ):
+                if fg_changed:
+                    return f"stale_screen: foreground changed {screen.foreground_bundle} -> {cur_fg}"
+                return None
+
+            fresh_scr = normalize_harmony_layout(
+                fresh_tree,
+                foreground_bundle=("" if fg_changed else screen.foreground_bundle),
+                foreground_ability=screen.foreground_ability,
+                max_elements=max(DEFAULT_MAX_ELEMENTS, len(screen.elements) + 20),
+            )
+            eff_fg = fresh_scr.foreground_bundle or cur_fg
+            if screen.foreground_bundle and eff_fg and eff_fg != screen.foreground_bundle:
+                return f"stale_screen: foreground changed {screen.foreground_bundle} -> {eff_fg}"
+
+            if decide_ms >= 1500.0 and fresh_scr.elements and fresh_scr.fingerprint != screen.fingerprint:
+                old_lbl = (el.text or el.description or el.hint or "").strip().lower()
+                hit_match = any(
+                    (fe.clickable or fe.editable)
+                    and fe.enabled
+                    and (
+                        (fe.bounds.left <= cx <= fe.bounds.right and fe.bounds.top <= cy <= fe.bounds.bottom)
+                        or (old_lbl and old_lbl == (fe.text or fe.description or fe.hint or "").strip().lower())
+                    )
+                    for fe in fresh_scr.elements
+                )
+                if not hit_match:
+                    return f"stale_screen: target_index={action.target_index} vanished after {int(decide_ms)}ms"
+        except Exception:
+            if fg_changed:
+                return f"stale_screen: foreground changed {screen.foreground_bundle} -> {cur_fg}"
+        return None
 
     def execute(
         self,
@@ -60,6 +202,8 @@ class ActionExecutor:
         screen: NormalizedScreen,
         *,
         active_goal_wait_sec: float | None = None,
+        decide_ms: float = 0.0,
+        installed_apps: list[str] | None = None,
     ) -> tuple[bool, float, str | None]:
         """Validate target freshness and execute action on the HarmonyOS device."""
         t0 = time.perf_counter()
@@ -77,10 +221,14 @@ class ActionExecutor:
                 return True, (time.perf_counter() - t0) * 1000.0, None
 
             if action.action == ActionType.OPEN_APP:
-                if not action.bundle_name:
-                    return False, 0.0, "OPEN_APP missing bundle_name"
+                resolved_bundle, resolve_err = self._resolve_open_app_bundle(
+                    action.bundle_name, installed_apps=installed_apps
+                )
+                if resolve_err or not resolved_bundle:
+                    return False, (time.perf_counter() - t0) * 1000.0, resolve_err or "OPEN_APP missing bundle_name"
+                action.bundle_name = resolved_bundle
                 self.driver.start_app(
-                    action.bundle_name, action.ability_name or "EntryAbility"
+                    resolved_bundle, action.ability_name or "EntryAbility"
                 )
                 return True, (time.perf_counter() - t0) * 1000.0, None
 
@@ -160,7 +308,23 @@ class ActionExecutor:
                             f"Disabled target_index={action.target_index}",
                         )
                     cx, cy = el.bounds.center
-                    conflict = find_tap_conflict(screen, el, cx, cy)
+                    stale_err = self._verify_target_freshness(
+                        action=action,
+                        el=el,
+                        cx=cx,
+                        cy=cy,
+                        screen=screen,
+                        decide_ms=decide_ms,
+                    )
+                    if stale_err is not None:
+                        return False, (time.perf_counter() - t0) * 1000.0, stale_err
+                    conflict = find_tap_conflict(
+                        screen,
+                        el,
+                        cx,
+                        cy,
+                        overlay_only=(action.action == ActionType.LONG_PRESS),
+                    )
                     if conflict is not None:
                         other_label = (conflict.text or conflict.description or conflict.node_type)[:30]
                         return (

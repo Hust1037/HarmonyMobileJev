@@ -131,8 +131,8 @@ class TestMobilerunCli(unittest.TestCase):
         args_hyb = parser.parse_args(["run", "打开设置", "-p", "openai", "--reasoning"])
         self.assertEqual(_resolve_brain(args_hyb), "hybrid")
 
-        args_explicit = parser.parse_args(["run", "打开设置", "-p", "anthropic", "--brain", "grid_vlm"])
-        self.assertEqual(_resolve_brain(args_explicit), "grid_vlm")
+        args_explicit = parser.parse_args(["run", "打开设置", "-p", "anthropic", "--brain", "llm"])
+        self.assertEqual(_resolve_brain(args_explicit), "llm")
 
         with (
             patch.dict(
@@ -140,7 +140,7 @@ class TestMobilerunCli(unittest.TestCase):
                 {"TYPESAFE_API_KEY": "sk-test-jev", "LLM_API_KEY": "sk-test-llm"},
                 clear=False,
             ),
-            patch("harmony_mobile_jev.cli.main._has_llm_credentials", return_value=True),
+            patch("harmony_mobile_jev.cli.helpers.has_llm_credentials", return_value=True),
         ):
             args_auto = parser.parse_args(["run", "打开拼多多并搜索山地自行车"])
             self.assertEqual(_resolve_brain(args_auto), "hybrid")
@@ -226,19 +226,16 @@ class TestMobilerunCli(unittest.TestCase):
         )
         res = agent.run_goal("打开设置并进入 WLAN 页面")
         self.assertTrue(res.success)
-        self.assertEqual(events[:3], ["step_start", "decision", "tool_result"])
-        self.assertEqual(events[-1], "tool_result")
+        core = [e for e in events if e in {"step_start", "decision", "tool_result"}]
+        self.assertEqual(events[0], "start")
+        self.assertEqual(core[:3], ["step_start", "decision", "tool_result"])
+        self.assertEqual(core[-1], "tool_result")
+        self.assertEqual(events[-1], "result")
 
     def test_cli_works_without_pillow_installed(self) -> None:
-        import importlib
         import sys
 
         with patch.dict(sys.modules, {"PIL": None, "PIL.Image": None, "PIL.ImageDraw": None, "PIL.ImageFont": None}):
-            import harmony_mobile_jev.perception.grid_overlay as grid_mod
-            import harmony_mobile_jev.perception.ocr_extractor as ocr_mod
-
-            importlib.reload(grid_mod)
-            importlib.reload(ocr_mod)
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = main(["ping", "--mock"])

@@ -121,7 +121,6 @@ class TestManagerJevLoop(unittest.TestCase):
             brain="hybrid",
             max_steps=8,
             step_delay_sec=0.0,
-            execution_arch="manager",
             on_event=events.append,
         )
         res = agent.run_goal("打开设置并进入 WLAN 页面")
@@ -167,7 +166,6 @@ class TestManagerJevLoop(unittest.TestCase):
             brain="hybrid",
             max_steps=8,
             step_delay_sec=0.0,
-            execution_arch="manager",
             on_event=events.append,
         )
         res = agent.run_goal("打开设置并进入 WLAN 页面")
@@ -209,7 +207,6 @@ class TestManagerJevLoop(unittest.TestCase):
             brain="hybrid",
             max_steps=8,
             step_delay_sec=0.0,
-            execution_arch="manager",
             on_event=events.append,
         )
         res = agent.run_goal("打开设置并进入 WLAN 页面")

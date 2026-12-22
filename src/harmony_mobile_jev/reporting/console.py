@@ -7,6 +7,7 @@ import sys
 from typing import Any, TextIO
 
 from ..core.models import ActionType, AgentAction, ComplianceFinding, NormalizedScreen, RunResult, UIElement
+from .reporter import format_duration_ms
 
 
 def _supports_color(stream: TextIO) -> bool:
@@ -23,8 +24,6 @@ def describe_action(action: AgentAction, el: UIElement | None = None) -> str:
         if el is not None:
             label = el.text or el.description or el.element_id or "(unnamed)"
             return f"{verb}(idx={action.target_index}, '{label}')"
-        if action.grid_cell:
-            return f"{verb}(cell={action.grid_cell}, xy={action.tap_xy})"
         if action.tap_xy:
             return f"{verb}(xy={action.tap_xy})"
         return f"{verb}(idx={action.target_index})"
@@ -53,11 +52,14 @@ def format_tool_output(
         verb = "Long-pressed" if act == ActionType.LONG_PRESS else "Clicked"
         el = screen.find_by_index(action.target_index) if action.target_index is not None else None
         if el is not None:
-            label = el.text or el.description or el.element_id or "(unnamed)"
+            label = el.text or el.description or el.element_id
+            if not label:
+                from ..core.screen_format import infer_borrowed_text_map
+
+                borrowed = infer_borrowed_text_map(screen).get(el.index)
+                label = f"icon({borrowed})" if borrowed else "(unnamed)"
             cx, cy = el.bounds.center
             return f"{verb} on Text: '{label}' | Type: {el.node_type} | Coordinates: ({cx}, {cy})"
-        if action.grid_cell and action.tap_xy:
-            return f"{verb} on GridCell: {action.grid_cell} | Coordinates: {action.tap_xy}"
         if action.tap_xy:
             return f"{verb} at Coordinates: {action.tap_xy}"
         return f"{verb} index {action.target_index}"
@@ -96,8 +98,6 @@ class MobilerunConsole:
         "jev": "direct execution (brain=jev · System One)",
         "llm": "generative planner (brain=llm · System Two)",
         "hybrid": "reasoning hybrid (brain=hybrid · Jev + LLM)",
-        "grid_vlm": "pure-vision grid (brain=grid_vlm)",
-        "ocr_hybrid": "ocr+jev hybrid (brain=ocr_hybrid)",
     }
 
     def __init__(
@@ -379,13 +379,29 @@ class MobilerunConsole:
             if res.avg_server_decide_ms is not None
             else ""
         )
+        dur_summary = format_duration_ms(res.total_duration_ms)
         self._write(
             self._c(
                 "2",
-                f"📊 Steps: {len(res.steps)} | Screens: {res.visited_screens} | "
+                f"📊 Steps: {len(res.steps)} | Screens: {res.visited_screens} | Duration: {dur_summary} | "
                 f"Avg decide: {res.avg_decide_ms:.0f}ms{srv_summary} | "
                 f"Tokens(Jev/LLM): {res.total_input_tokens}/{res.total_llm_tokens}",
             )
         )
+        tb = res.timing_breakdown or {}
+        if tb and res.total_duration_ms > 0:
+            segs = [
+                f"观测 {format_duration_ms(float(tb.get('observe_ms', 0.0) or 0.0))}",
+                f"决策 {format_duration_ms(float(tb.get('decide_ms', 0.0) or 0.0))}"
+                f" (Jev {format_duration_ms(float(tb.get('jev_ms', 0.0) or 0.0))} / LLM {format_duration_ms(float(tb.get('llm_ms', 0.0) or 0.0))})",
+                f"执行 {format_duration_ms(float(tb.get('execute_ms', 0.0) or 0.0))}",
+            ]
+            if float(tb.get("init_ms", 0.0) or 0.0) >= 1.0:
+                segs.insert(0, f"初始化 {format_duration_ms(float(tb['init_ms']))}")
+            if float(tb.get("sleep_ms", 0.0) or 0.0) > 0:
+                segs.append(f"等待 {format_duration_ms(float(tb['sleep_ms']))}")
+            if float(tb.get("overhead_ms", 0.0) or 0.0) >= 100.0:
+                segs.append(f"调度 {format_duration_ms(float(tb['overhead_ms']))}")
+            self._write(self._c("2", "⏱️  Timing: " + " | ".join(segs)))
         if res.report_html_path:
             self._write(f"📄 Report: {res.report_html_path}")

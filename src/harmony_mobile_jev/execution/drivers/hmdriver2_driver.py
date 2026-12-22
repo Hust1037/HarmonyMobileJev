@@ -10,6 +10,7 @@ from typing import Any
 
 from .base import resolve_app_bundle_with_lookup
 from .hdc_driver import (
+    _AUXILIARY_FG_BUNDLES,
     HdcUitestDriver,
     match_bundle_label_in_meta,
     parse_foreground_from_aa_dump,
@@ -84,6 +85,38 @@ def _install_framed_recv_patch(client: Any) -> bool:
     client._recv_msg = _framed_recv_msg
     client._hmjev_framed_recv_installed = True
     return True
+
+
+def _dominant_bundle_from_layout(tree: dict[str, Any]) -> tuple[str, str]:
+    """Infer active non-auxiliary `(bundle, ability)` directly from a raw layout tree."""
+    counts: dict[str, int] = {}
+    abilities: dict[str, str] = {}
+    stack: list[Any] = [tree]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        attrs = node.get("attributes") or {}
+        if attrs.get("visible") is not False:
+            bundle = str(attrs.get("bundleName") or "").strip()
+            low_b = bundle.lower()
+            if (
+                bundle
+                and bundle not in _AUXILIARY_FG_BUNDLES
+                and "permissionmanager" not in low_b
+                and not any(tok in low_b for tok in ("inputmethod", "keyboard", ".ime"))
+            ):
+                counts[bundle] = counts.get(bundle, 0) + 1
+                ab = str(attrs.get("abilityName") or "").strip()
+                if ab and bundle not in abilities:
+                    abilities[bundle] = ab
+        children = node.get("children")
+        if isinstance(children, list):
+            stack.extend(children)
+    if not counts:
+        return "", ""
+    best = max(counts, key=lambda b: counts[b])
+    return best, abilities.get(best, "")
 
 
 class HmDriver2Adapter:
@@ -213,12 +246,12 @@ class HmDriver2Adapter:
                     str(info.get("abilityName", "")),
                 )
         # hmdriver2's current_app() returns `results[0]`, which can pick an auxiliary
-        # shell_assistant `#FOREGROUND` mission ahead of the active user app.
-        if fg_bundle == "com.huawei.shell_assistant":
+        # system/shell `#FOREGROUND` mission ahead of the active user app.
+        if fg_bundle in _AUXILIARY_FG_BUNDLES:
             aa_text = self._run_driver_shell("aa dump -l")
             if aa_text:
                 alt_b, alt_a = parse_foreground_from_aa_dump(aa_text)
-                if alt_b and alt_b != "com.huawei.shell_assistant":
+                if alt_b and alt_b not in _AUXILIARY_FG_BUNDLES:
                     return alt_b, alt_a
         return fg_bundle, fg_ability
 
@@ -279,6 +312,10 @@ class HmDriver2Adapter:
         if type(self).dump_layout is HmDriver2Adapter.dump_layout:
             sock_layout = self._dump_layout_via_socket()
             if sock_layout is not None:
+                if type(self).get_foreground_app is HmDriver2Adapter.get_foreground_app:
+                    tree_b, tree_a = _dominant_bundle_from_layout(sock_layout)
+                    if tree_b:
+                        return tree_b, tree_a, sock_layout
                 fg_bundle, fg_ability = self.get_foreground_app()
                 return fg_bundle, fg_ability, sock_layout
         if (

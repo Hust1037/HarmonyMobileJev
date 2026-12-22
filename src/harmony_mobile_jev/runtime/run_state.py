@@ -10,6 +10,7 @@ slots with one Mobilerun-style `RunState`:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import time
 from typing import Any
 
 from ..cognition.planner import PlanStep
@@ -56,6 +57,7 @@ class RunState:
     consecutive_abstains: int = 0
     active_backend: str = "jev"  # "jev" | "llm"
     fallback_locked: bool = False
+    fallback_tripped_step: int = 0
     err_to_manager_thresh: int = 2
 
     # --- External user messages (in-flight intervention) ---
@@ -69,10 +71,19 @@ class RunState:
     item_escalations: dict[int, int] = field(default_factory=dict)
     item_manager_turns: dict[int, int] = field(default_factory=dict)
     item_llm_owned: set[int] = field(default_factory=set)
+    item_lock_steps: dict[int, int] = field(default_factory=dict)
     item_dropped_ids: set[int] = field(default_factory=set)
     observed_texts: list[str] = field(default_factory=list)
 
+    # --- Speculative lookahead pipelining state ---
+    speculative_active: bool = False
+    speculative_steps_count: int = 0
+    speculative_hits: int = 0
+    speculative_rollbacks: int = 0
+
     # --- Telemetry ---
+    started_perf: float = field(default_factory=time.perf_counter)
+    init_ms: float = 0.0
     session_summary: str = ""
     total_jev_tokens: int = 0
     total_llm_tokens: int = 0

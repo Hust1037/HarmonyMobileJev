@@ -1,0 +1,375 @@
+"""Stateless cognitive-invocation, step-recording, and Jev history formatting helpers."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import warnings
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from ..cognition.criteria import rank_installed_apps_for_llm, shrink_for_token_budget
+from ..cognition.jev_client import JevClientError
+from ..cognition.llm_client import LLMDecision
+from ..cognition.router import WorkingMemory
+from ..core.models import ActionType, AgentAction, NormalizedScreen, StepTrace
+from ..reporting.console import format_tool_output
+
+if TYPE_CHECKING:
+    from .agent import HarmonyMobileJevAgent
+
+
+def env_flag(name: str) -> bool:
+    return (os.getenv(name, "") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def env_int(name: str, default: int, *, lo: int, hi: int) -> int:
+    raw = (os.getenv(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(lo, min(int(raw), hi))
+    except ValueError:
+        return default
+
+
+def env_float(name: str, default: float, *, lo: float, hi: float) -> float:
+    raw = (os.getenv(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(lo, min(float(raw), hi))
+    except ValueError:
+        return default
+
+
+def encode_shot_for_jev(enabled: bool, shot_path: str | None) -> list[str] | None:
+    """Encode screenshot as compact base64 JPEG data URL when Jev vision is enabled."""
+    if not enabled or not shot_path:
+        return None
+    p = Path(shot_path)
+    if not p.is_file():
+        return None
+    try:
+        from PIL import Image
+
+        with Image.open(p) as im:
+            rgb = im.convert("RGB")
+            rgb.thumbnail((768, 768))
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=80)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            return [f"data:image/jpeg;base64,{b64}"]
+    except Exception as exc:
+        warnings.warn(
+            f"Failed to encode screenshot {shot_path} for Jev: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+
+
+def call_jev_with_retry(
+    agent: HarmonyMobileJevAgent,
+    state_payload: str | dict[str, Any],
+    questions: dict[str, dict[str, Any]],
+    shot_path: str | None,
+) -> Any:
+    """Call System One Jev client with automatic 32k token-budget shrink fallback."""
+    assert agent.jev is not None
+    shot_imgs = encode_shot_for_jev(agent.jev_images, shot_path)
+    kwargs: dict[str, Any] = {"images": shot_imgs, "enable_images": True} if shot_imgs else {}
+    try:
+        return agent.jev.system_one(state_payload, questions, **kwargs)
+    except JevClientError as exc:
+        msg = str(exc)
+        if "token_budget_exceeded" not in msg and "32768" not in msg:
+            raise
+        compact_state, compact_qs = shrink_for_token_budget(state_payload, questions)
+        return agent.jev.system_one(compact_state, compact_qs, **kwargs)
+
+
+def execute_and_record_step(
+    agent: HarmonyMobileJevAgent,
+    *,
+    steps: list[StepTrace],
+    step_num: int,
+    screen: NormalizedScreen,
+    action: AgentAction,
+    obs_ms: float,
+    decide_ms: float = 0.0,
+    server_decide_ms: float | None = None,
+    jev_in_tok: int = 0,
+    llm_in_tok: int = 0,
+    llm_out_tok: int = 0,
+    jev_nouls: dict[str, float] | None = None,
+    shot_path: str | None = None,
+) -> StepTrace:
+    """Execute `action`, emit decision/tool events, append `StepTrace` & write trace.jsonl."""
+    target_el = (
+        screen.find_by_index(action.target_index) if action.target_index is not None else None
+    )
+    agent._emit(
+        "decision",
+        step=step_num,
+        action=action,
+        target_element=target_el,
+        decide_ms=decide_ms,
+        server_decide_ms=server_decide_ms,
+        jev_tokens=jev_in_tok,
+        llm_tokens=llm_in_tok + llm_out_tok,
+    )
+    executed, exec_ms, err = agent._execute_action(action, screen, decide_ms=decide_ms)
+    target_label = target_el.to_jev_label(max_text_len=24) if target_el is not None else ""
+    trace = StepTrace(
+        step=step_num,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        screen_fingerprint=screen.fingerprint,
+        foreground_bundle=screen.foreground_bundle,
+        element_count=len(screen.elements),
+        action=action,
+        executed=executed,
+        observe_ms=obs_ms,
+        decide_ms=decide_ms,
+        server_decide_ms=server_decide_ms,
+        execute_ms=exec_ms,
+        jev_input_tokens=jev_in_tok,
+        llm_input_tokens=llm_in_tok,
+        llm_output_tokens=llm_out_tok,
+        jev_nouls=jev_nouls or {},
+        sanitizer_alerts=list(screen.sanitizer_alerts),
+        screenshot_path=shot_path,
+        error=err,
+        target_label=target_label,
+    )
+    steps.append(trace)
+    if agent.trace_dir is not None:
+        try:
+            agent.trace_dir.mkdir(parents=True, exist_ok=True)
+            with (agent.trace_dir / "trace.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(trace.to_dict(), ensure_ascii=False) + "\n")
+        except Exception as exc:
+            warnings.warn(
+                f"Failed to append trace.jsonl step {step_num}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+    agent._emit(
+        "tool_result",
+        step=step_num,
+        step_trace=trace,
+        target_element=target_el,
+        output=format_tool_output(action, screen, executed, err),
+    )
+    return trace
+
+
+def decide_with_llm(
+    agent: HarmonyMobileJevAgent,
+    *,
+    mode: str,
+    goal: str,
+    screen: NormalizedScreen,
+    steps: list[StepTrace],
+    installed_apps: list[str] | None,
+    shot_path: str | None,
+    hybrid_hint: str = "",
+    working_memory: WorkingMemory | None = None,
+    plan_steps: list[dict[str, Any]] | None = None,
+    force_vision: bool = False,
+    role: str = "executor",
+    expected_app_bundles: set[str] | None = None,
+    session_summary: str = "",
+    manager_protocol: bool = False,
+    plan_text: str = "",
+    progress_summary: str = "",
+    current_subgoal: str = "",
+    device_date: str = "",
+    previous_screen_state: str = "",
+    error_history: list[str] | None = None,
+    pending_user_messages: list[str] | None = None,
+    backend_note: str = "",
+    checklist_mode: bool = False,
+    checklist_text: str = "",
+    escalation_note: str = "",
+    mutate_memory: bool = True,
+) -> tuple[AgentAction, LLMDecision]:
+    """Build compacted Mobilerun state, invoke System Two LLM, and optionally mutate memory."""
+    assert agent.llm is not None
+    app_limit = 80 if role == "manager" else 25
+    ranked_apps = (
+        rank_installed_apps_for_llm(installed_apps, goal, limit=app_limit) if installed_apps else None
+    )
+    mem_snap = working_memory.snapshot() if working_memory is not None else None
+    if working_memory is not None and working_memory.text_bindings:
+        mem_snap = list(mem_snap or []) + [
+            f"[bind]{k}={v}" for k, v in working_memory.text_bindings.items()
+        ]
+    mob_state = agent.context_manager.prepare_llm_state(
+        mode=mode,
+        goal=goal,
+        screen=screen,
+        steps=steps,
+        installed_apps=ranked_apps,
+        launcher_bundles=agent.LAUNCHER_BUNDLES,
+        expected_app_bundles=expected_app_bundles,
+        hybrid_hint=hybrid_hint,
+        working_memory=mem_snap,
+        plan_steps=plan_steps,
+        role=role,
+        session_summary=session_summary or agent._active_session_summary,
+    )
+    kwargs: dict[str, Any] = {
+        "mode": mob_state.mode,
+        "goal": mob_state.goal,
+        "screen_state": mob_state.screen_state,
+        "recent_actions": mob_state.action_history,
+        "installed_apps": mob_state.installed_apps,
+        "screenshot_path": Path(shot_path) if shot_path else None,
+        "hybrid_hint": mob_state.hybrid_hint,
+    }
+    accepts_var_kw = agent._llm_accepts_var_kw
+    params = agent._llm_decide_param_names
+    if working_memory is not None and (accepts_var_kw or "working_memory" in params):
+        kwargs["working_memory"] = mob_state.working_memory
+    if mob_state.plan_steps is not None and (accepts_var_kw or "plan_steps" in params):
+        kwargs["plan_steps"] = mob_state.plan_steps
+    if accepts_var_kw or "force_vision" in params:
+        kwargs["force_vision"] = force_vision
+    if accepts_var_kw or "role" in params:
+        kwargs["role"] = mob_state.role
+    if mob_state.app_hints and (accepts_var_kw or "app_hints" in params):
+        kwargs["app_hints"] = mob_state.app_hints
+    if mob_state.session_summary and (accepts_var_kw or "session_summary" in params):
+        kwargs["session_summary"] = mob_state.session_summary
+    if accepts_var_kw or "max_context_chars" in params:
+        kwargs["max_context_chars"] = agent.context_manager.max_prompt_chars
+    if manager_protocol and (accepts_var_kw or "manager_protocol" in params):
+        kwargs["manager_protocol"] = True
+        kwargs["plan_text"] = plan_text
+        kwargs["progress_summary"] = progress_summary
+        kwargs["current_subgoal"] = current_subgoal
+        kwargs["device_date"] = device_date
+        kwargs["previous_screen_state"] = previous_screen_state
+        kwargs["error_history"] = error_history or []
+        kwargs["pending_user_messages"] = pending_user_messages or []
+        kwargs["backend_note"] = backend_note
+        if checklist_mode or checklist_text or escalation_note:
+            if accepts_var_kw or "checklist_mode" in params:
+                kwargs["checklist_mode"] = bool(checklist_mode)
+            if accepts_var_kw or "checklist_text" in params:
+                kwargs["checklist_text"] = checklist_text
+            if accepts_var_kw or "escalation_note" in params:
+                kwargs["escalation_note"] = escalation_note
+
+    dec = agent.llm.decide(**kwargs)
+    if mutate_memory and working_memory is not None:
+        if dec.memory:
+            working_memory.update(dec.memory)
+        add_mem = getattr(dec, "add_memory", "")
+        if add_mem:
+            working_memory.update([add_mem])
+        dec_bindings = getattr(dec, "text_bindings", None)
+        if dec_bindings:
+            working_memory.bind_texts(dec_bindings)
+        if (
+            dec.action == ActionType.TAP.value
+            and dec.target_index is None
+            and dec.tap_xy is not None
+        ):
+            working_memory.add_coord_hint(
+                screen.foreground_bundle,
+                dec.reasoning or "tap_xy",
+                dec.tap_xy[0],
+                dec.tap_xy[1],
+            )
+        agent._last_run_memory = working_memory.snapshot()
+
+    act_type = (
+        ActionType(dec.action)
+        if dec.action in ActionType._value2member_map_
+        else ActionType.WAIT
+    )
+    note = dec.reasoning.strip()
+    if hybrid_hint and not note:
+        note = f"[{hybrid_hint}]"
+    elif hybrid_hint:
+        note = f"{note} [{hybrid_hint}]"
+    action = AgentAction(
+        action=act_type,
+        target_index=dec.target_index,
+        tap_xy=dec.tap_xy,
+        text=dec.text,
+        bundle_name=dec.bundle_name,
+        submit=dec.submit,
+        confidence=0.90,
+        source="llm",
+        note=note,
+    )
+    return action, dec
+
+
+def unchanged_screen_warning(steps: list[StepTrace], screen: NormalizedScreen) -> str | None:
+    if not steps:
+        return None
+    last = steps[-1]
+    if last.screen_fingerprint == screen.fingerprint:
+        idx_part = f"#{last.action.target_index}" if last.action.target_index is not None else ""
+        return f"No change after {last.action.action.value}{idx_part}; avoid repeat."
+    return None
+
+
+def compact_recent_actions_for_jev(
+    steps: list[StepTrace],
+    limit: int = 2,
+    *,
+    current_fingerprint: str = "",
+    current_element_count: int | None = None,
+    current_bundle: str = "",
+) -> list[dict[str, Any]]:
+    if not steps or limit <= 0:
+        return []
+    obs_ids: dict[str, str] = {}
+
+    def _obs_tag(fp: str) -> str:
+        if not fp:
+            return ""
+        if fp not in obs_ids:
+            obs_ids[fp] = f"o{len(obs_ids) + 1}"
+        return obs_ids[fp]
+
+    for s_all in steps:
+        _obs_tag(s_all.screen_fingerprint)
+    if current_fingerprint:
+        _obs_tag(current_fingerprint)
+
+    out: list[dict[str, Any]] = []
+    for i in range(max(0, len(steps) - limit), len(steps)):
+        s = steps[i]
+        entry: dict[str, Any] = {"src": s.action.source, "action": s.action.action.value}
+        if s.action.target_index is not None:
+            entry["idx"] = s.action.target_index
+        if s.target_label:
+            entry["target"] = s.target_label[:14]
+        if s.action.action == ActionType.TYPE_TEXT and s.action.text:
+            entry["text"] = s.action.text[:12]
+        has_next = i + 1 < len(steps)
+        next_fp = steps[i + 1].screen_fingerprint if has_next else current_fingerprint
+        next_cnt = steps[i + 1].element_count if has_next else current_element_count
+        next_bnd = steps[i + 1].foreground_bundle if has_next else current_bundle
+        o_prev, o_next = _obs_tag(s.screen_fingerprint), _obs_tag(next_fp)
+        if o_prev and o_next:
+            entry["obs"] = f"{o_prev}->{o_next}"
+        if not s.executed:
+            entry["effect"] = "failed"
+        elif next_fp and s.action.action != ActionType.WAIT:
+            entry["effect"] = "same" if next_fp == s.screen_fingerprint else "changed"
+            if next_bnd and s.foreground_bundle and next_bnd != s.foreground_bundle:
+                entry["delta"] = f"app:{next_bnd.split('.')[-1]}"
+            elif next_cnt is not None and next_fp != s.screen_fingerprint:
+                entry["delta"] = f"el:{s.element_count}->{next_cnt}"
+        out.append(entry)
+    return out

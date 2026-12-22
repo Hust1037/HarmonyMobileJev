@@ -101,9 +101,14 @@ class StepKind(str, Enum):
     LAUNCH = "launch"       # Deterministic app launch via system driver
     NAVIGATE = "navigate"   # UI navigation (tap / scroll / back) — System One (Jev) primary
     INPUT = "input"         # Type known text into a search/input box
+    GESTURE = "gesture"     # Long-press / drag / select-all / copy — System Two (LLM) primary
+    WAIT = "wait"           # Passive stay / settle / observe screen — deterministic WAIT
     EXTRACT = "extract"     # Read/extract visible screen facts into WorkingMemory — System Two (LLM) primary
     LOOP = "loop"           # Repeat an action rhythm N times — Jev executes, runtime counts deterministically
     WRITE = "write"         # Compose/write synthesized text from WorkingMemory — System Two (LLM) primary
+
+
+EXECUTOR_ROUTES: frozenset[str] = frozenset({"auto", "jev", "llm"})
 
 
 @dataclass
@@ -124,6 +129,7 @@ class PlanStep:
     status: str = "pending"  # "pending" | "in_progress" | "done" | "skipped"
     result: str = ""
     # --- Checklist mode (manager_loop checklist) fields ---
+    executor: str = "auto"  # "auto" | "jev" | "llm"
     tick_rule: dict[str, Any] | None = None
     ticked_at_step: int | None = None
     tick_evidence: str = ""
@@ -150,6 +156,8 @@ class PlanStep:
             d["target_app"] = self.target_app
         if self.input_text:
             d["input_text"] = self.input_text
+        if self.executor != "auto":
+            d["executor"] = self.executor
         if self.kind == StepKind.LOOP:
             d["progress"] = f"{self.completed_count}/{self.target_count}"
             if self.wait_sec is not None:
@@ -179,6 +187,8 @@ class PlanStep:
         intent = str(raw.get("intent") or raw.get("description") or "").strip()[:140]
         target_app = str(raw.get("target_app") or "").strip() or None
         input_text = str(raw.get("input_text") or "").strip() or None
+        raw_executor = str(raw.get("executor") or "auto").strip().lower()
+        executor = raw_executor if raw_executor in EXECUTOR_ROUTES else "auto"
         if kind == StepKind.INPUT and is_non_keyboard_selection_step(intent, input_text):
             kind = StepKind.NAVIGATE
             input_text = None
@@ -212,6 +222,7 @@ class PlanStep:
             wait_sec=wait_sec,
             done_when=str(raw.get("done_when") or "").strip()[:60],
             step_budget=budget,
+            executor=executor,
         )
 
 

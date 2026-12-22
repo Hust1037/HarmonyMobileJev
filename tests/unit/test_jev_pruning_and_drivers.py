@@ -75,7 +75,7 @@ class TestJevPruningAndDrivers(unittest.TestCase):
         self.assertNotIn("1260x2720", state_str)
         self.assertLessEqual(len(state_str.splitlines()), 15)
 
-    def test_goal_runner_prunes_redundant_jev_fields_and_action_criteria(self) -> None:
+    def test_jev_loop_prunes_redundant_jev_fields_and_action_criteria(self) -> None:
         captured: list[dict] = []
 
         class CaptureJev(MockJevClient):

@@ -13,6 +13,19 @@ _RUN_ARTIFACT_FILES = ("trace.jsonl", "summary.json", "report.html", "jev_record
 _RUN_ARTIFACT_DIRS = ("screenshots",)
 
 
+def format_duration_ms(ms: float) -> str:
+    """Format elapsed milliseconds into concise human-readable duration (`850ms` / `12.4s` / `4m00.7s`)."""
+    val = max(0.0, float(ms or 0.0))
+    if val < 1000.0:
+        return f"{val:.0f}ms"
+    sec = val / 1000.0
+    if sec < 60.0:
+        return f"{sec:.2f}s" if sec < 10.0 else f"{sec:.1f}s"
+    mins = int(sec // 60)
+    rem = sec - mins * 60
+    return f"{mins}m{rem:04.1f}s ({sec:.1f}s)"
+
+
 def reset_run_artifacts(trace_dir: Path) -> None:
     """Drop artifacts left by a previous run so a reused `--trace-dir` cannot mix two runs.
 
@@ -40,6 +53,9 @@ def write_run_artifacts(result: RunResult, trace_dir: Path) -> None:
         for step in result.steps:
             fh.write(json.dumps(step.to_dict(), ensure_ascii=False) + "\n")
 
+    result.trace_jsonl_path = str(jsonl_path)
+    result.report_html_path = str(html_path)
+
     summary_path = trace_dir / "summary.json"
     summary_path.write_text(
         json.dumps(result.to_dict(), ensure_ascii=False, indent=2),
@@ -47,8 +63,6 @@ def write_run_artifacts(result: RunResult, trace_dir: Path) -> None:
     )
 
     html_path.write_text(_render_html_report(result), encoding="utf-8")
-    result.trace_jsonl_path = str(jsonl_path)
-    result.report_html_path = str(html_path)
 
 
 def _render_html_report(result: RunResult) -> str:
@@ -97,6 +111,21 @@ def _render_html_report(result: RunResult) -> str:
         )
 
     avg_srv_str = f"{result.avg_server_decide_ms:.0f}ms" if result.avg_server_decide_ms is not None else "-"
+    dur_str = format_duration_ms(result.total_duration_ms)
+    tb = result.timing_breakdown or {}
+    dur_parts: list[str] = []
+    if tb:
+        if float(tb.get("init_ms", 0.0) or 0.0) > 0:
+            dur_parts.append(f"初始化 {format_duration_ms(float(tb['init_ms']))}")
+        dur_parts.append(f"观测 {format_duration_ms(float(tb.get('observe_ms', 0.0) or 0.0))}")
+        if float(tb.get("jev_ms", 0.0) or 0.0) > 0:
+            dur_parts.append(f"Jev {format_duration_ms(float(tb['jev_ms']))}")
+        if float(tb.get("llm_ms", 0.0) or 0.0) > 0:
+            dur_parts.append(f"LLM {format_duration_ms(float(tb['llm_ms']))}")
+        dur_parts.append(f"执行 {format_duration_ms(float(tb.get('execute_ms', 0.0) or 0.0))}")
+        if float(tb.get("sleep_ms", 0.0) or 0.0) > 0:
+            dur_parts.append(f"等待 {format_duration_ms(float(tb['sleep_ms']))}")
+    dur_sub = f"（{' · '.join(dur_parts)}）" if dur_parts else ""
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -107,7 +136,7 @@ def _render_html_report(result: RunResult) -> str:
     .wrap {{ max-width: 1180px; margin: 0 auto; }}
     h1 {{ margin: 0 0 6px; font-size: 24px; }}
     .sub {{ color: #64748b; margin-bottom: 20px; font-size: 14px; }}
-    .kpis {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 22px; }}
+    .kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 14px; margin-bottom: 22px; }}
     .card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; }}
     .kpi-v {{ font-size: 26px; font-weight: 700; color: #2563eb; }}
     .kpi-l {{ font-size: 12px; color: #64748b; margin-top: 4px; }}
@@ -129,6 +158,7 @@ def _render_html_report(result: RunResult) -> str:
     <div class="sub">模式：<code>{html.escape(result.mode)}</code> · 决策大脑：<code>{html.escape(result.brain)}</code> · 目标：{html.escape(result.goal)} · 终止原因：<code>{html.escape(result.stop_reason)}</code></div>
     <div class="kpis">
       <div class="card"><div class="kpi-v">{len(result.steps)}</div><div class="kpi-l">执行步数</div></div>
+      <div class="card"><div class="kpi-v">{html.escape(dur_str)}</div><div class="kpi-l">端到端完成耗时{html.escape(dur_sub)}</div></div>
       <div class="card"><div class="kpi-v">{result.visited_screens}</div><div class="kpi-l">覆盖唯一页面数</div></div>
       <div class="card"><div class="kpi-v">{result.avg_decide_ms:.0f}ms / {avg_srv_str}</div><div class="kpi-l">均决策耗时 (含网 / 纯服务端)</div></div>
       <div class="card"><div class="kpi-v">{result.total_input_tokens} / {result.total_llm_tokens}</div><div class="kpi-l">Jev / LLM 累计 Tokens</div></div>

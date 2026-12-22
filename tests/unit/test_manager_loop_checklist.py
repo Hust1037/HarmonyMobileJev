@@ -195,7 +195,6 @@ def _make_agent(
         brain="hybrid",
         max_steps=max_steps,
         step_delay_sec=0.0,
-        execution_arch="manager",
         auto_launch_app=True,
         allow_ondemand_screenshots=False,
         checklist_mode=True,
@@ -641,6 +640,206 @@ class TestChecklistLoop(unittest.TestCase):
         self.assertEqual(len(res.steps), 1)
         self.assertGreater(seen_target_counts[0], 50)
         self.assertIn("剪贴板", seen_goals[0])
+
+    def test_locked_item_empty_manager_decision_rescued_without_empty_spins(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        driver = ChecklistDriver()
+        jev = ScriptedJev(pick="更多连接")
+        manager_notes: list[str] = []
+        escalation_turns = 0
+
+        def mgr_and_exec(turn_no: int, kwargs: dict[str, Any]) -> LLMDecision:
+            nonlocal escalation_turns
+            role = kwargs.get("role", "manager")
+            if role == "executor":
+                idx = _index_of(kwargs.get("screen_state", ""), "更多连接")
+                return LLMDecision(action="TAP", target_index=idx, reasoning="llm rescue tap", latency_ms=10.0)
+            note = str(kwargs.get("escalation_note") or "")
+            if note and "reason=init" not in note and "reason=final_review" not in note:
+                manager_notes.append(note)
+                escalation_turns += 1
+            if driver.state == "bluetooth_page":
+                return LLMDecision(action="", request_accomplished=True, answer="done", reasoning="done")
+            if turn_no == 1:
+                return LLMDecision(
+                    action="",
+                    reasoning="init",
+                    checklist=[{"id": 1, "intent": "长按并点击更多连接", "tick_rule": {"type": "left_screen"}}],
+                )
+            # Manager forgets direct `action=""` even though item is router-locked; runtime must rescue via LlmBackend.
+            return LLMDecision(
+                action="",
+                reasoning="updated subgoal without direct action",
+                subgoal="点击更多连接",
+                checklist=[{"id": 1, "intent": "长按并点击更多连接", "tick_rule": {"type": "left_screen"}}],
+            )
+
+        with patch.dict(os.environ, {"HMJEV_ROUTER": "1"}, clear=False):
+            agent = _make_agent(driver, jev, ScriptedManager(mgr_and_exec), max_steps=4)
+            res = agent.run_goal("打开设置并点击更多连接进入蓝牙页")
+        self.assertTrue(res.success)
+        self.assertEqual(len(jev.calls), 0)
+        self.assertEqual(escalation_turns, 1)  # rescued on first escalation without multi-step Manager spin
+        self.assertEqual(len(res.steps), 1)
+        self.assertEqual(res.metrics["llm_executor_steps"], 1)
+        self.assertTrue(any("JEV_LOCKED_OUT" in n for n in manager_notes))
+
+    def test_manager_rewriting_intent_same_id_hands_back_to_jev_same_step(self) -> None:
+        from harmony_mobile_jev.runtime.checklist_step import escalate_checklist_item_turn
+        from harmony_mobile_jev.runtime.checklist_helpers import ChecklistManagerResult
+
+        driver = ChecklistDriver()
+        driver.start_app("com.huawei.hmos.settings")
+        agent = _make_agent(driver, ScriptedJev(pick="更多连接"), ScriptedManager(), max_steps=3)
+        screen, _ = agent._observe()
+
+        from harmony_mobile_jev.cognition.checklist import apply_manager_checklist_update
+        from harmony_mobile_jev.cognition.planner import PlanStep, StepKind
+
+        item = PlanStep(id=1, kind=StepKind.NAVIGATE, intent="点击旧标题", tick_rule={"type": "left_screen"})
+        item.attempts = 2
+        state = RunState(goal="打开设置进入 蓝牙 页面", checklist_mode=True)
+        state.steps_plan = [item]
+        state.item_llm_owned.add(1)
+        state.metrics = {"llm_manager_calls": 0, "llm_executor_steps": 0}
+
+        def fake_turn(_agent, *, state, screen, shot_path, step_num, obs_ms, reason, item):
+            dec = LLMDecision(
+                action="",
+                reasoning="rewrite intent keeping id=1",
+                checklist=[{"id": 1, "intent": "点击更多连接", "tick_rule": {"type": "left_screen"}}],
+            )
+            apply_manager_checklist_update(state, dec, screen=screen)
+            return ChecklistManagerResult(acted=False, updated=True)
+
+        status, _ret = escalate_checklist_item_turn(
+            agent,
+            state=state,
+            screen=screen,
+            shot_path=None,
+            step_num=2,
+            obs_ms=5.0,
+            reason="item_manager_owned",
+            item=item,
+            turn_fn=fake_turn,
+        )
+        self.assertEqual(status, "continue")
+        self.assertEqual(state.current_subgoal, "点击更多连接")
+        self.assertNotIn(1, state.item_llm_owned)
+        self.assertEqual(state.metrics["llm_executor_steps"], 0)
+
+    def test_passive_clipboard_trigger_not_routed_to_router_needs_llm(self) -> None:
+        from harmony_mobile_jev.cognition.planner import PlanStep, StepKind
+        from harmony_mobile_jev.runtime.checklist_helpers import free_router_reason
+
+        state = RunState(goal="g")
+        state.metrics = {}
+        passive = PlanStep(id=1, kind=StepKind.NAVIGATE, intent="停留在推荐与搜索列表页触发剪贴板读取检测")
+        active = PlanStep(id=2, kind=StepKind.NAVIGATE, intent="长按备忘录正文并全选复制到剪切板")
+        self.assertIsNone(free_router_reason(state, passive))
+        self.assertEqual(free_router_reason(state, active), "router_needs_llm")
+
+    def test_premature_open_app_blocked_before_notepad_copy_runs(self) -> None:
+        class NotepadCopyDriver(MockHarmonyDriver):
+            def __init__(self) -> None:
+                super().__init__(scenario="compliant")
+                self.foreground_bundle = "com.huawei.hmos.notepad"
+                self.menu_open = False
+                self.copied = False
+
+            def list_installed_apps(self) -> list[str]:
+                return ["com.huawei.hmos.notepad", "com.taobao.taobao4hmos"]
+
+            def start_app(self, bundle_name: str, ability_name: str = "EntryAbility") -> None:
+                self.history.append(f"START:{bundle_name}")
+                self.foreground_bundle = bundle_name
+
+            def dump_layout(self) -> dict[str, Any]:
+                if self.foreground_bundle == "com.huawei.hmos.notepad":
+                    children = [
+                        _node("Text", "[40,260][1180,460]", el_id="note_body", text="先说一个结论：测试内容", clickable=True),
+                    ]
+                    if self.menu_open:
+                        children.append(_node("Button", "[120,160][280,240]", el_id="btn_sel_all", text="全选", clickable=True))
+                        children.append(_node("Button", "[320,160][480,240]", el_id="btn_copy", text="复制", clickable=True))
+                    return _node("RootNode", "[0,0][1260,2720]", bundle=self.foreground_bundle, children=children)
+                return _node(
+                    "RootNode", "[0,0][1260,2720]", bundle=self.foreground_bundle,
+                    children=[_node("Text", "[60,140][900,220]", text="淘宝首页")],
+                )
+
+            def long_press(self, x: int, y: int) -> None:
+                self.history.append(f"LONG_PRESS:{x},{y}")
+                self.menu_open = True
+
+            def tap(self, x: int, y: int) -> None:
+                self.history.append(f"TAP:{x},{y}")
+                if self.foreground_bundle == "com.huawei.hmos.notepad" and self.menu_open and 320 <= x <= 480:
+                    self.copied = True
+                    self.menu_open = False
+
+        driver = NotepadCopyDriver()
+        seen_memories_in_exec: list[list[str]] = []
+
+        def mgr_and_exec(turn_no: int, kwargs: dict[str, Any]) -> LLMDecision:
+            role = kwargs.get("role", "manager")
+            scr_str = str(kwargs.get("screen_state") or "")
+            if role == "executor":
+                seen_memories_in_exec.append(list(kwargs.get("working_memory") or []))
+                if driver.menu_open:
+                    return LLMDecision(action="TAP", target_index=_index_of(scr_str, "复制"), reasoning="tap copy", latency_ms=5.0)
+                return LLMDecision(action="LONG_PRESS", target_index=_index_of(scr_str, "先说一个结论"), reasoning="long press body", latency_ms=5.0)
+            if driver.foreground_bundle == "com.taobao.taobao4hmos":
+                return LLMDecision(action="", request_accomplished=True, answer="done", reasoning="ok")
+            if driver.copied:
+                return LLMDecision(action="OPEN_APP", bundle_name="com.taobao.taobao4hmos", reasoning="now open taobao")
+            if driver.menu_open:
+                return LLMDecision(action="TAP", target_index=_index_of(scr_str, "复制"), reasoning="tap copy", latency_ms=5.0)
+            # Simulate Step 1 hallucinated premature skip straight to Taobao!
+            return LLMDecision(
+                action="OPEN_APP",
+                bundle_name="com.taobao.taobao4hmos",
+                reasoning="备忘录复制已完成，直接打开淘宝",
+                memory=["备忘录第一条正文已复制到剪贴板"],
+                checklist=[{"id": 1, "intent": "在淘宝首页进入搜索页", "tick_rule": {"type": "left_screen"}}],
+            )
+
+        agent = _make_agent(driver, ScriptedJev(), ScriptedManager(mgr_and_exec), max_steps=6)
+        res = agent.run_goal(
+            "打开备忘录进入第一条笔记长按全选并点击复制，然后打开淘宝进入首页和搜索页点击搜索框，停留在推荐与搜索列表页触发剪贴板读取检测"
+        )
+        self.assertTrue(res.success)
+        self.assertTrue(driver.copied)
+        self.assertGreaterEqual(res.metrics["escalations"].get("copy_prereq_blocked", 0), 1)
+        self.assertTrue(any(h.startswith("LONG_PRESS:") for h in driver.history))
+        self.assertLess(
+            next(i for i, h in enumerate(driver.history) if h.startswith("LONG_PRESS:")),
+            next(i for i, h in enumerate(driver.history) if h == "START:com.taobao.taobao4hmos"),
+        )
+        self.assertFalse(any("已复制到剪贴板" in m for m in seen_memories_in_exec[0]))
+
+    def test_copy_intent_rejects_early_auto_tick_rules(self) -> None:
+        from harmony_mobile_jev.cognition.checklist import apply_manager_checklist_update
+
+        driver = ChecklistDriver()
+        driver.start_app("com.huawei.hmos.settings")
+        agent = _make_agent(driver, ScriptedJev(), ScriptedManager(), max_steps=2)
+        screen, _ = agent._observe()
+        state = RunState(goal="打开备忘录长按全选并复制然后打开淘宝", checklist_mode=True)
+        info = apply_manager_checklist_update(
+            state,
+            LLMDecision(
+                action="",
+                checklist=[
+                    {"id": 1, "intent": "长按正文并点击复制", "tick_rule": {"type": "left_screen"}},
+                ],
+            ),
+            screen=screen,
+        )
+        self.assertIsNone(state.steps_plan[0].tick_rule)
+        self.assertEqual(info["rejected"], [(1, "manual_review_for_copy")])
 
 
 class TestChecklistSwitchOff(unittest.TestCase):

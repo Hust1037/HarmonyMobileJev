@@ -1,19 +1,9 @@
-"""Pluggable single-action executor backends for the Manager–Executor loop.
-
-- `JevBackend`: default executor. Jev is a fast, stateless choice model that takes ONE
-  atomic subgoal + the current candidate element table and returns one action + target
-  + calibrated confidence + explicit abstain reason. It never loops, never plans, and
-  never decides task completion.
-- `LlmBackend`: Mobilerun-style single-action LLM executor used as a fallback when Jev
-  is unavailable / errors / abstains repeatedly (run-level circuit breaker decides).
-"""
+"""Pluggable single-action executor backends (`JevBackend` and `LlmBackend`)."""
 
 from __future__ import annotations
 
 import re
-import time
 import uuid
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ..cognition.criteria import (
@@ -22,6 +12,13 @@ from ..cognition.criteria import (
     resolve_jev_max_elements,
 )
 from ..cognition.jev_client import JevClientError, make_choice
+from ..cognition.jev_prompts import (
+    BLOCKED_CRITERION_TEXT,
+    build_jev_action_instructions,
+    build_jev_progress_note,
+    build_jev_target_instructions,
+    extract_global_constraints,
+)
 from ..cognition.llm_client import LLMClientError
 from ..cognition.router import ProgressWatchdog
 from ..core.intent import extract_input_text_from_goal, extract_target_literals, literal_matches_text
@@ -29,215 +26,41 @@ from ..core.models import (
     ActionType,
     AgentAction,
     NormalizedScreen,
-    UIElement,
-    compact_pipe_text,
     compute_page_signature,
+)
+from ..core.screen_format import apply_borrowed_jev_label, infer_borrowed_text_map
+
+_BACK_SUBGOAL_RE = re.compile(
+    r"(?:返回|上一页|后退|退回|退出|关闭|取消|关掉|收起|\b(?:back|return|close|dismiss|exit|cancel)\b)",
+    re.IGNORECASE,
+)
+_CONDITIONAL_SUBGOAL_RE = re.compile(
+    r"^(?:如果|假如|若|当|如遇)|^if\s+(?:a\s+)?(?:popup|dialog|login|permission|overlay)",
+    re.IGNORECASE,
+)
+_POPUP_SCREEN_CUE_RE = re.compile(
+    r"(?:登录|放弃|取消|关闭|跳过|允许|拒绝|同意|稍后|广告|不再提示|暂不|以后再说|login|cancel|close|skip|allow|deny|dismiss)",
+    re.IGNORECASE,
+)
+from .jev_ranking import (
+    BackendDecision,
+    JevRanking,
+    _excluded_targets,
+    build_jev_ranking,
+    build_jev_raw_action,
+    compare_screens,
+    datetime_ms,
+    describe_action_for_ledger,
+    evaluate_jev_confidence_gate,
+    format_screen_diff,
+    resolve_jev_chosen_target,
+    resolve_ranked_pick,
+    stable_element_identity,
 )
 
 if TYPE_CHECKING:
     from .agent import HarmonyMobileJevAgent
     from .run_state import RunState
-
-
-@dataclass
-class BackendDecision:
-    """Outcome of one single-action executor backend call (before device execution)."""
-
-    action: AgentAction | None = None
-    backend: str = "jev"
-    abstain: bool = False
-    abstain_reason: str = ""
-    error: str | None = None
-    confidence: float = 0.0
-    selected_label: str = ""
-    confidence_raw: float = 0.0
-    latency_ms: float = 0.0
-    server_latency_ms: float | None = None
-    jev_tokens: int = 0
-    llm_input_tokens: int = 0
-    llm_output_tokens: int = 0
-    description: str = ""
-    thought: str = ""
-    raw_action: dict[str, Any] = field(default_factory=dict)
-
-
-_HEX_PTR_RE = re.compile(r"@0x[0-9a-fA-F]+")
-
-
-def stable_element_identity(el: UIElement, screen: NormalizedScreen) -> str:
-    """Stable target identity surviving minor index shifts across renders.
-
-    Uses `(role, mode, normalized_label_or_id, quantized_pos_cluster)` rather than
-    transient `target_index` or unstable ArkUI `View(...)@0x...` pointer suffixes.
-    """
-    role = (el.node_type or "Node").split(".")[-1]
-    mode = "input" if el.editable else "tap"
-    raw_lbl = (el.text or el.description or "").strip()
-    if raw_lbl:
-        lbl = compact_pipe_text(raw_lbl, max_len=36).lower()
-    else:
-        lbl = _HEX_PTR_RE.sub("", str(el.element_id or "")).strip().lower()[:24] or "(icon)"
-    w = max(1, int(screen.screen_width or 1260))
-    h = max(1, int(screen.screen_height or 2844))
-    cx, cy = el.bounds.center
-    qx = max(0, min(19, (cx * 20) // w))
-    qy = max(0, min(19, (cy * 20) // h))
-    return f"{role}|{mode}|{lbl}|@{qx},{qy}"
-
-
-@dataclass
-class JevRanking:
-    """One Jev response's full candidate ranking, stored by stable element identity.
-
-    Jev returns calibrated probabilities over every candidate for free; keeping them
-    lets a later step (or a same-step mismatch fallback) pick the next-best candidate
-    without paying another Jev round-trip.
-    """
-
-    fingerprint: str
-    page_sig: str
-    item_key: str
-    ranked: list[tuple[str, float]] = field(default_factory=list)
-    action_probs: dict[str, float] = field(default_factory=dict)
-    created_step: int = 0
-    tried_stable_ids: set[str] = field(default_factory=set)
-    reuses: int = 0
-
-
-def build_jev_ranking(
-    *,
-    screen: NormalizedScreen,
-    item_key: str,
-    step_num: int,
-    target_probs: dict[str, float],
-    action_probs: dict[str, float],
-    chosen_target_index: int | None = None,
-) -> JevRanking | None:
-    """Convert a `target` question's probability map into a stable-id ranking.
-
-    `chosen_target_index` is the target this same response is about to execute; it is
-    recorded as already tried so a later reuse walks past it instead of re-picking
-    `ranked[0]`. Returns None when the response carried no usable probabilities (e.g. the
-    API omitted them, or the token-budget retry shrank the candidate set to a subset).
-    """
-    if not target_probs:
-        return None
-    by_index = {el.index: el for el in screen.elements if el.clickable or el.editable}
-    best: dict[str, float] = {}
-    for key, prob in target_probs.items():
-        if not str(key).isdigit():
-            continue
-        el = by_index.get(int(key))
-        if el is None:
-            continue
-        sid = stable_element_identity(el, screen)
-        best[sid] = max(best.get(sid, 0.0), float(prob))
-    if not best:
-        return None
-    ranked = sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))
-    tried: set[str] = set()
-    chosen = by_index.get(chosen_target_index) if chosen_target_index is not None else None
-    if chosen is not None:
-        tried.add(stable_element_identity(chosen, screen))
-    return JevRanking(
-        fingerprint=screen.fingerprint,
-        page_sig=compute_page_signature(screen),
-        item_key=item_key,
-        ranked=ranked,
-        action_probs=dict(action_probs),
-        created_step=step_num,
-        tried_stable_ids=tried,
-    )
-
-
-def resolve_ranked_pick(
-    ranking: JevRanking,
-    *,
-    screen: NormalizedScreen,
-    excluded: set[int],
-    extra_tried: set[str],
-    require_non_editable: bool = True,
-) -> tuple[int, float] | None:
-    """Return `(element_index, probability)` for the best untried candidate still on screen.
-
-    An identity that matches more than one element is skipped rather than guessed: two
-    rows sharing a label and a quantized position bucket cannot be told apart safely.
-    """
-    buckets: dict[str, list[UIElement]] = {}
-    for el in screen.elements:
-        if el.clickable or el.editable:
-            buckets.setdefault(stable_element_identity(el, screen), []).append(el)
-    for sid, prob in ranking.ranked:
-        if sid in extra_tried:
-            continue
-        hits = buckets.get(sid) or []
-        if len(hits) != 1:
-            continue
-        el = hits[0]
-        if el.index in excluded:
-            continue
-        if require_non_editable and el.editable:
-            continue
-        return el.index, prob
-    return None
-
-
-def _excluded_targets(state: RunState, screen: NormalizedScreen) -> set[int]:
-    """Avoid repeating immediately useless or failed TAP targets by index + stable identity."""
-    excluded: set[int] = set()
-    if not state.steps:
-        return excluded
-
-    ineffective_stable_ids: set[str] = set()
-    hist_by_step = {
-        int(item["step"]): item
-        for item in (state.action_history or [])
-        if isinstance(item, dict) and item.get("step") is not None
-    }
-    cur_sig = compute_page_signature(screen)
-
-    last = state.steps[-1]
-    if last.screen_fingerprint == screen.fingerprint and last.action.action == ActionType.TAP:
-        if last.action.target_index is not None:
-            excluded.add(last.action.target_index)
-        h_last = hist_by_step.get(last.step)
-        if h_last and h_last.get("stable_id"):
-            ineffective_stable_ids.add(str(h_last["stable_id"]))
-
-    # Exclude failed TAPs or non-progress TAPs on the same screen/page signature
-    recent_steps = state.steps[-6:]
-    for offset, st in enumerate(recent_steps):
-        if st.action.action != ActionType.TAP:
-            continue
-        failed = (not st.executed) or bool(st.error)
-        next_same_fp = (
-            offset + 1 < len(recent_steps)
-            and recent_steps[offset + 1].screen_fingerprint == st.screen_fingerprint
-        )
-        same_context = (
-            st.screen_fingerprint == screen.fingerprint
-            or (
-                st.foreground_bundle == screen.foreground_bundle
-                and (
-                    (failed and offset >= len(recent_steps) - 2)
-                    or (cur_sig != "generic" and (hist_by_step.get(st.step) or {}).get("page_sig") == cur_sig)
-                )
-            )
-        )
-        if not same_context:
-            continue
-        if failed or next_same_fp:
-            if st.screen_fingerprint == screen.fingerprint and st.action.target_index is not None:
-                excluded.add(st.action.target_index)
-            h_item = hist_by_step.get(st.step)
-            if h_item and h_item.get("stable_id"):
-                ineffective_stable_ids.add(str(h_item["stable_id"]))
-
-    if ineffective_stable_ids:
-        for el in screen.elements:
-            if (el.clickable or el.editable) and stable_element_identity(el, screen) in ineffective_stable_ids:
-                excluded.add(el.index)
-    return excluded
 
 
 class JevBackend:
@@ -255,6 +78,7 @@ class JevBackend:
         input_text: str | None,
         step_num: int,
         shot_path: str | None,
+        allow_input_extract: bool = True,
     ) -> BackendDecision:
         served = datetime_ms()
         if agent.jev is None:
@@ -265,14 +89,13 @@ class JevBackend:
                 abstain_reason="unsupported",
             )
 
-        input_text = input_text or extract_input_text_from_goal(subgoal)
-        excluded = _excluded_targets(state, screen)
+        if allow_input_extract:
+            input_text = input_text or extract_input_text_from_goal(subgoal)
+        excluded = _excluded_targets(state, screen, subgoal=subgoal)
         visited_targets = [s.target_label for s in state.steps if s.target_label]
         editable_els = [e for e in screen.elements if e.editable and e.index not in excluded]
         need_input = bool(input_text and editable_els)
 
-        # Option A: clean structural leaves up to JEV_MAX_CANDIDATES (default 50), no heuristic shrinkage/scoring.
-        # On >50 screens, literal matches are prioritized in this single batch; BLOCKED escalates to Manager.
         max_items = resolve_jev_max_candidates()
         interactive_criteria = build_jev_candidates(
             screen,
@@ -307,75 +130,139 @@ class JevBackend:
                     idx, prob = pick
                     el = screen.find_by_index(idx)
                     if el is not None:
-                        entry.reuses += 1
-                        entry.tried_stable_ids.add(stable_element_identity(el, screen))
-                        state.metrics["jev_reused_steps"] = (
-                            int(state.metrics.get("jev_reused_steps", 0)) + 1
+                        min_conf_override = float(getattr(agent, "jev_min_confidence", 0.0) or 0.0)
+                        enforce_calibrated = bool(
+                            min_conf_override > 0.0
+                            or (getattr(agent, "brain", "") == "hybrid" and getattr(agent, "llm", None) is not None)
                         )
-                        state.last_decision_source = "jev_reused"
-                        return BackendDecision(
-                            action=AgentAction(
-                                action=ActionType.TAP,
-                                target_index=idx,
+                        gate_abstain = None
+                        if enforce_calibrated:
+                            base_thresh = (
+                                min_conf_override
+                                if min_conf_override > 0.0
+                                else float(getattr(agent, "hybrid_conf_threshold", 0.35) or 0.35)
+                            )
+                            act_conf_cached = float(entry.action_probs.get(ActionType.TAP.value, prob))
+                            rem_probs = {
+                                f"k{i}": float(p)
+                                for i, (sid, p) in enumerate(entry.ranked)
+                                if sid not in entry.tried_stable_ids
+                            }
+                            if not rem_probs:
+                                rem_probs = {str(idx): float(prob)}
+                            dense_cells = ProgressWatchdog.count_homogeneous_grid_cells(screen)
+                            gate_abstain, _, _ = evaluate_jev_confidence_gate(
+                                chosen_act=ActionType.TAP.value,
+                                act_conf=act_conf_cached,
+                                action_probs=entry.action_probs,
+                                target_conf=float(prob),
+                                target_probs=rem_probs,
+                                target_count=max(2, len(rem_probs)),
+                                picked_element=el,
+                                dense_grid_cells=dense_cells,
+                                base_thresh=base_thresh,
+                            )
+                        if gate_abstain is None:
+                            entry.reuses += 1
+                            entry.tried_stable_ids.add(stable_element_identity(el, screen))
+                            state.metrics["jev_reused_steps"] = (
+                                int(state.metrics.get("jev_reused_steps", 0)) + 1
+                            )
+                            state.last_decision_source = "jev_reused"
+                            return BackendDecision(
+                                action=AgentAction(
+                                    action=ActionType.TAP,
+                                    target_index=idx,
+                                    confidence=prob,
+                                    source="jev",
+                                    note=f"jev_reuse:{subgoal[:32]}"[:80],
+                                ),
+                                backend=self.name,
+                                abstain=False,
                                 confidence=prob,
-                                source="jev",
-                                note=f"jev_reuse:{subgoal[:32]}"[:80],
-                            ),
-                            backend=self.name,
-                            abstain=False,
-                            confidence=prob,
-                            confidence_raw=prob,
-                            selected_label=el.to_jev_label(max_text_len=18),
-                            latency_ms=0.0,
-                            jev_tokens=0,
-                            description=f"Jev ranking reused (#{entry.reuses}) target={idx}",
-                            raw_action={
-                                "action": ActionType.TAP.value,
-                                "target_index": idx,
-                                "confidence": prob,
-                                "reused": True,
-                                "reuse_of_step": entry.created_step,
-                            },
-                        )
+                                confidence_raw=prob,
+                                selected_label=el.to_jev_label(max_text_len=24),
+                                latency_ms=0.0,
+                                jev_tokens=0,
+                                description=f"Jev ranking reused (#{entry.reuses}) target={idx}",
+                                raw_action={
+                                    "action": ActionType.TAP.value,
+                                    "target_index": idx,
+                                    "confidence": prob,
+                                    "reused": True,
+                                    "reuse_of_step": entry.created_step,
+                                },
+                            )
 
-        # Diagnostic only: do NOT hard-abstain Jev before asking it; let Jev return TAP/SCROLL/BACK/BLOCKED.
         literal_tokens = extract_target_literals(subgoal)
         literal_missing_diag = False
         if literal_tokens and interactive_criteria and not need_input:
             label_blob = " ".join(interactive_criteria.values())
             literal_missing_diag = not any(literal_matches_text(tok, label_blob) for tok in literal_tokens)
 
-        action_criteria: dict[str, str] = {}
-        if interactive_criteria:
-            action_criteria[ActionType.TAP.value] = "Tap target"
-        if need_input:
-            action_criteria[ActionType.TYPE_TEXT.value] = f"Type '{input_text[:16]}'"
-        action_criteria[ActionType.SCROLL_DOWN.value] = "Scroll down"
-        action_criteria[ActionType.SCROLL_UP.value] = "Scroll up"
-        action_criteria[ActionType.BACK.value] = "Back"
-        action_criteria["BLOCKED"] = "Blocked / cannot locate target; abstain"
+        single_choice = bool(getattr(agent, "jev_single_choice", False) and interactive_criteria)
+        allow_long_press = bool(re.search(r"(?:长按|long[\s_-]*press)", subgoal, re.IGNORECASE))
+        constraints = extract_global_constraints(state.goal, subgoal)
+        progress_note = build_jev_progress_note(state.steps, screen, state.action_history)
 
+        action_criteria: dict[str, str] = {}
+        if single_choice:
+            sc_cap = min(len(interactive_criteria), 248)
+            for idx_str, desc in list(interactive_criteria.items())[:sc_cap]:
+                el_obj = screen.find_by_index(int(idx_str)) if idx_str.isdigit() else None
+                if need_input and el_obj is not None and el_obj.editable:
+                    action_criteria[f"type:{idx_str}"] = f"type_into [{idx_str}] {desc[:52]} text='{input_text[:16]}'"
+                elif allow_long_press and el_obj is not None:
+                    action_criteria[f"long_press:{idx_str}"] = f"long_press [{idx_str}] {desc[:64]}"
+                else:
+                    action_criteria[f"tap:{idx_str}"] = f"tap_element [{idx_str}] {desc[:68]}"
+        else:
+            if interactive_criteria:
+                action_criteria[ActionType.TAP.value] = "tap_element: tap one listed candidate control"
+                if allow_long_press:
+                    action_criteria[ActionType.LONG_PRESS.value] = "long_press: long-press a listed control"
+            if need_input:
+                action_criteria[ActionType.TYPE_TEXT.value] = f"type_into field with '{input_text[:16]}'"
+
+        action_criteria[ActionType.SCROLL_DOWN.value] = "scroll down (show content further down; finger moves up)"
+        action_criteria[ActionType.SCROLL_UP.value] = "scroll up (show content further up; finger moves down)"
+        action_criteria[ActionType.BACK.value] = "press back (return to previous screen)"
+        action_criteria["BLOCKED"] = BLOCKED_CRITERION_TEXT
+
+        action_instructions = build_jev_action_instructions(
+            subgoal,
+            can_type=need_input,
+            can_scroll=True,
+            single_choice=single_choice,
+            has_constraints=bool(constraints),
+        )
         questions: dict[str, dict[str, Any]] = {
-            "action": make_choice(f"Goal: {subgoal[:180]}", action_criteria),
+            "action": make_choice(action_instructions, action_criteria),
         }
-        if len(interactive_criteria) >= 2:
+        if not single_choice and len(interactive_criteria) >= 2:
             questions["target"] = make_choice(
-                "Pick target element for the atomic instruction",
+                build_jev_target_instructions(),
                 interactive_criteria,
             )
 
         prio_indices = {int(k) for k in interactive_criteria if k.isdigit()}
         has_target_q = "target" in questions
-        jev_max_elements = resolve_jev_max_elements(default=8 if has_target_q else 12)
+        jev_max_elements = resolve_jev_max_elements(default=32 if has_target_q else 40)
         state_payload: dict[str, Any] = {
             "goal": subgoal[:180],
             "screen": screen.to_jev_state(
                 max_elements=jev_max_elements,
-                max_text_len=24,
-                priority_indices=None if has_target_q else prio_indices,
-                exclude_indices=prio_indices if has_target_q else None,
+                max_text_len=28,
+                priority_indices=prio_indices,
+                exclude_indices=excluded or None,
             ),
         }
+        if state.goal and state.goal.strip() != subgoal.strip():
+            state_payload["overall_goal"] = state.goal[:180]
+        if constraints:
+            state_payload["goal_constraints"] = constraints
+        if progress_note:
+            state_payload["previous_action"] = progress_note
         if literal_missing_diag:
             state_payload["candidate_note"] = "literal_not_in_batch"
         recent = agent._compact_recent_actions_for_jev(
@@ -416,7 +303,7 @@ class JevBackend:
                 confidence=0.0,
                 latency_ms=max(0.0, datetime_ms() - served),
             )
-        except Exception as exc:  # defensive: never crash loop on executor parsing issue
+        except Exception as exc:
             return BackendDecision(
                 backend=self.name,
                 error=f"Jev invocation failed: {exc}"[:200],
@@ -426,37 +313,60 @@ class JevBackend:
             )
 
         act_res = jev_resp.choices.get("action")
-        chosen_act = act_res.choice if act_res else ""
+        raw_choice = act_res.choice if act_res else ""
+        chosen_act = raw_choice
         confidence = act_res.confidence if act_res else 0.0
-
         t_res = jev_resp.choices.get("target")
         target_probs = dict(t_res.probabilities) if t_res is not None else {}
         action_probs = dict(act_res.probabilities) if act_res is not None else {}
         ranking_on = bool(getattr(agent, "jev_ranking_cache", False))
 
+        single_choice_target_idx: int | None = None
+        if single_choice and ":" in raw_choice:
+            prefix_kind, idx_part = raw_choice.split(":", 1)
+            prefix_map = {
+                "tap": ActionType.TAP.value,
+                "type": ActionType.TYPE_TEXT.value,
+                "long_press": ActionType.LONG_PRESS.value,
+            }
+            if prefix_kind in prefix_map and idx_part.isdigit():
+                chosen_act = prefix_map[prefix_kind]
+                single_choice_target_idx = int(idx_part)
+                target_probs = {
+                    k.split(":", 1)[1]: float(v)
+                    for k, v in action_probs.items()
+                    if ":" in k and k.split(":", 1)[1].isdigit()
+                }
+
+        confidence_raw = confidence
+        act_margin: float | None = None
+        target_margin: float | None = None
+
         def _abstain(reason: str) -> BackendDecision:
+            raw = (
+                build_jev_raw_action(
+                    action=chosen_act,
+                    target_index=None,
+                    confidence=confidence,
+                    ranking_on=True,
+                    target_probs=target_probs,
+                    action_probs=action_probs,
+                    act_margin=act_margin,
+                    target_margin=target_margin,
+                )
+                if ranking_on
+                else {}
+            )
             return BackendDecision(
                 backend=self.name,
                 abstain=True,
                 abstain_reason=reason,
                 confidence=confidence,
-                confidence_raw=confidence,
+                confidence_raw=confidence_raw,
                 latency_ms=jev_resp.latency_ms,
                 server_latency_ms=jev_resp.server_latency_ms,
                 jev_tokens=jev_resp.input_tokens,
-                # Gated: _emit_jev_telemetry reads raw_action, so an always-populated
-                # abstain payload would change the emitted event on a default run.
-                raw_action=(
-                    {
-                        "action": chosen_act,
-                        "target_index": None,
-                        "confidence": confidence,
-                        "target_probs": target_probs,
-                        "action_probs": action_probs,
-                    }
-                    if ranking_on
-                    else {}
-                ),
+                raw_action=raw,
             )
 
         if chosen_act == "BLOCKED":
@@ -464,44 +374,111 @@ class JevBackend:
         if chosen_act not in {a.value for a in ActionType}:
             return _abstain("no_action")
 
-        target_idx: int | None = None
-        confidence_raw = confidence
-        if chosen_act in {ActionType.TAP.value, ActionType.TYPE_TEXT.value}:
-            t_res = jev_resp.choices.get("target")
-            if t_res is not None:
-                if t_res.choice.isdigit():
-                    target_idx = int(t_res.choice)
-                    confidence = min(confidence, t_res.confidence)
-                else:
-                    return _abstain("unsupported_target")
-            elif len(interactive_criteria) == 1:
-                only_key = next(iter(interactive_criteria))
-                if only_key.isdigit():
-                    target_idx = int(only_key)
-            if target_idx is None:
-                return _abstain("missing_target")
-            picked = screen.find_by_index(target_idx)
+        if single_choice_target_idx is not None:
+            picked = screen.find_by_index(single_choice_target_idx)
             if picked is None or not (picked.clickable or picked.editable):
                 return _abstain("invalid_target")
-            if chosen_act == ActionType.TYPE_TEXT.value:
-                if not picked.editable:
-                    if editable_els:
-                        target_idx = editable_els[0].index
-                    else:
-                        return _abstain("no_editable_target")
-                picked = screen.find_by_index(target_idx) or picked
-            selected_label = picked.to_jev_label(max_text_len=18)
+            if chosen_act == ActionType.TYPE_TEXT.value and not picked.editable:
+                if editable_els:
+                    single_choice_target_idx = editable_els[0].index
+                    picked = editable_els[0]
+                else:
+                    return _abstain("no_editable_target")
+            target_idx = single_choice_target_idx
+            selected_label = picked.to_jev_label(max_text_len=24)
+            if not (picked.text or picked.hint or picked.description or "").strip():
+                selected_label = apply_borrowed_jev_label(
+                    selected_label, picked, infer_borrowed_text_map(screen)
+                )
         else:
-            selected_label = ""
+            target_idx, confidence, selected_label, abstain_reason = resolve_jev_chosen_target(
+                chosen_act=chosen_act,
+                t_res=t_res,
+                interactive_criteria=interactive_criteria,
+                screen=screen,
+                editable_els=editable_els,
+                confidence=confidence,
+            )
+            if abstain_reason is not None:
+                return _abstain(abstain_reason)
 
-        # Explicit calibrated abstain threshold (default 0.0 -> only BLOCKED/invalid abstain)
-        min_conf = float(getattr(agent, "jev_min_confidence", 0.0) or 0.0)
-        if min_conf > 0.0 and confidence < min_conf:
-            return _abstain("low_confidence")
+        if (
+            chosen_act == ActionType.BACK.value
+            and _CONDITIONAL_SUBGOAL_RE.search(subgoal)
+            and getattr(agent, "brain", "") == "hybrid"
+            and getattr(agent, "llm", None) is not None
+        ):
+            has_popup_cues = (
+                screen.overlay_window_visible
+                or screen.window_count > 1
+                or (
+                    len(screen.elements) <= 28
+                    and any(
+                        _POPUP_SCREEN_CUE_RE.search(f"{el.text} {el.description}")
+                        for el in screen.elements
+                    )
+                )
+            )
+            if not has_popup_cues:
+                return _abstain("conditional_guard_untriggered")
 
-        # Cached only once the executed target is known, so reuse can skip past it. Abstain
-        # paths above return first: they escalate to the Manager, which clears the cache.
-        if ranking_on:
+        if (
+            chosen_act == ActionType.BACK.value
+            and getattr(agent, "brain", "") == "hybrid"
+            and getattr(agent, "llm", None) is not None
+            and not screen.needs_visual_fallback
+            and len(interactive_criteria) >= 2
+            and not _BACK_SUBGOAL_RE.search(subgoal)
+        ):
+            root_blocked = bool(
+                state.nav_guard is not None
+                and state.nav_guard.would_exit_expected_app(
+                    AgentAction(action=ActionType.BACK),
+                    screen,
+                    expected_app_bundles=state.expected_app_bundles,
+                )
+            )
+            if not root_blocked:
+                return _abstain("semantic_back_mismatch")
+
+        min_conf_override = float(getattr(agent, "jev_min_confidence", 0.0) or 0.0)
+        enforce_calibrated = bool(
+            min_conf_override > 0.0
+            or (getattr(agent, "brain", "") == "hybrid" and getattr(agent, "llm", None) is not None)
+        )
+        if enforce_calibrated:
+            base_thresh = (
+                min_conf_override
+                if min_conf_override > 0.0
+                else float(getattr(agent, "hybrid_conf_threshold", 0.35) or 0.35)
+            )
+            needs_target = chosen_act in {
+                ActionType.TAP.value,
+                ActionType.LONG_PRESS.value,
+                ActionType.TYPE_TEXT.value,
+            }
+            picked_el = screen.find_by_index(target_idx) if (needs_target and target_idx is not None) else None
+            dense_cells = ProgressWatchdog.count_homogeneous_grid_cells(screen)
+            t_conf_arg = (
+                confidence_raw
+                if (needs_target and single_choice_target_idx is not None)
+                else (t_res.confidence if (needs_target and t_res is not None) else None)
+            )
+            gate_abstain, act_margin, target_margin = evaluate_jev_confidence_gate(
+                chosen_act=chosen_act,
+                act_conf=confidence_raw,
+                action_probs=action_probs,
+                target_conf=t_conf_arg,
+                target_probs=(target_probs if needs_target else {}),
+                target_count=(len(interactive_criteria) if needs_target else 0),
+                picked_element=picked_el,
+                dense_grid_cells=dense_cells,
+                base_thresh=base_thresh,
+            )
+            if gate_abstain is not None:
+                return _abstain(gate_abstain)
+
+        if ranking_on and chosen_act == ActionType.TAP.value and target_idx is not None and not need_input:
             ranking = build_jev_ranking(
                 screen=screen,
                 item_key=f"{subgoal}|{input_text or ''}",
@@ -521,7 +498,7 @@ class JevBackend:
             source="jev",
             note=f"subgoal:{subgoal[:40]}"[:80],
         )
-        decision = BackendDecision(
+        return BackendDecision(
             action=action,
             backend=self.name,
             abstain=False,
@@ -531,21 +508,18 @@ class JevBackend:
             latency_ms=jev_resp.latency_ms,
             server_latency_ms=jev_resp.server_latency_ms,
             jev_tokens=jev_resp.input_tokens,
-            description=f"Jev chose {chosen_act}"
-            + (f" target={target_idx}" if target_idx is not None else ""),
-            raw_action=(
-                {
-                    "action": chosen_act,
-                    "target_index": target_idx,
-                    "confidence": confidence,
-                    "target_probs": target_probs,
-                    "action_probs": action_probs,
-                }
-                if ranking_on
-                else {"action": chosen_act, "target_index": target_idx, "confidence": confidence}
+            description=f"Jev chose {chosen_act}" + (f" target={target_idx}" if target_idx is not None else ""),
+            raw_action=build_jev_raw_action(
+                action=chosen_act,
+                target_index=target_idx,
+                confidence=confidence,
+                ranking_on=ranking_on,
+                target_probs=target_probs,
+                action_probs=action_probs,
+                act_margin=act_margin,
+                target_margin=target_margin,
             ),
         )
-        return decision
 
 
 class LlmBackend:
@@ -575,6 +549,8 @@ class LlmBackend:
             hint += f" Literal input_text for TYPE_TEXT: {input_text!r}."
         if fallback_reason:
             hint += f" (fallback reason: {fallback_reason})"
+            if "premature" in fallback_reason or "copy" in fallback_reason:
+                hint += " Do NOT return DONE or OPEN_APP; execute LONG_PRESS or TAP on the current screen now."
         try:
             action, dec = agent._decide_with_llm(
                 mode="goal",
@@ -605,8 +581,6 @@ class LlmBackend:
             )
         if action.action == ActionType.TYPE_TEXT and not action.text:
             action.text = input_text
-        if not action.text and input_text and action.action == ActionType.TYPE_TEXT:
-            action.text = input_text
         action.source = "llm"
         return BackendDecision(
             action=action,
@@ -623,79 +597,9 @@ class LlmBackend:
         )
 
 
-def datetime_ms() -> float:
-    return time.perf_counter() * 1000.0
-
-
-def compare_screens(prev: NormalizedScreen | None, cur: NormalizedScreen) -> dict[str, Any]:
-    """Compute a compact deterministic UI diff between two normalized screens."""
-    if prev is None:
-        return {"added": [], "removed": [], "changed": [], "fingerprint_changed": True}
-    prev_map = {el.index: (el.text, el.description, el.checked, el.enabled) for el in prev.elements}
-    cur_map = {el.index: (el.text, el.description, el.checked, el.enabled) for el in cur.elements}
-
-    def _label(el_tuple: tuple[str, str, bool, bool]) -> str:
-        t = (el_tuple[0] or el_tuple[1] or "").strip()
-        return t[:24] or "(unnamed)"
-
-    added = [
-        _label(cur_map[i])
-        for i in sorted(cur_map.keys() - prev_map.keys())
-    ][:8]
-    removed = [
-        _label(prev_map[i])
-        for i in sorted(prev_map.keys() - cur_map.keys())
-    ][:8]
-    changed = [
-        _label(cur_map[i])
-        for i in sorted(prev_map.keys() & cur_map.keys())
-        if prev_map[i] != cur_map[i]
-    ][:8]
-    return {
-        "added": added,
-        "removed": removed,
-        "changed": changed,
-        "fingerprint_changed": prev.fingerprint != cur.fingerprint,
-        "prev_fingerprint": prev.fingerprint,
-        "fingerprint": cur.fingerprint,
-        "foreground_changed": prev.foreground_bundle != cur.foreground_bundle,
-        "prev_bundle": prev.foreground_bundle,
-        "bundle": cur.foreground_bundle,
-        "element_count": f"{len(prev.elements)}->{len(cur.elements)}",
-    }
-
-
-def format_screen_diff(diff: dict[str, Any]) -> str:
-    if not diff.get("fingerprint_changed"):
-        return "Screen unchanged (same fingerprint)."
-    parts: list[str] = []
-    if diff.get("foreground_changed"):
-        parts.append(f"app: {diff.get('prev_bundle')} -> {diff.get('bundle')}")
-    parts.append(f"elements: {diff.get('element_count')}")
-    if diff.get("added"):
-        parts.append("added: " + ", ".join(diff["added"]))
-    if diff.get("removed"):
-        parts.append("removed: " + ", ".join(diff["removed"]))
-    if diff.get("changed"):
-        parts.append("changed: " + ", ".join(diff["changed"]))
-    return "; ".join(parts)
-
-
-def describe_action_for_ledger(action: AgentAction, screen: NormalizedScreen | None = None) -> str:
-    if action.action == ActionType.TAP and action.target_index is not None and screen is not None:
-        el = screen.find_by_index(action.target_index)
-        label = (el.text or el.description or el.element_id or "").strip() if el is not None else ""
-        return f"TAP({action.target_index}{':' + label[:20] if label else ''})"
-    return action.action.value
-
-
-# Re-export helper for tests/backends
 __all__ = [
-    "BackendDecision",
-    "JevBackend",
-    "LlmBackend",
-    "compare_screens",
-    "describe_action_for_ledger",
-    "format_screen_diff",
-    "ProgressWatchdog",
+    "BackendDecision", "JevBackend", "JevRanking", "LlmBackend", "ProgressWatchdog",
+    "_excluded_targets", "build_jev_ranking", "compare_screens",
+    "describe_action_for_ledger", "format_screen_diff", "resolve_ranked_pick",
+    "stable_element_identity",
 ]

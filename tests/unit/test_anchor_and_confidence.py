@@ -132,110 +132,6 @@ class TestAnchorAndConfidence(unittest.TestCase):
         q0 = captured[0]["questions"]
         self.assertEqual(q0["action"]["criteria"]["BACK"], "Back (close popup/keyboard)")
 
-    def test_extract_delegates_multi_turn(self) -> None:
-        class JitterAndMultiStepDriver(MockHarmonyDriver):
-            def __init__(self) -> None:
-                super().__init__(scenario="compliant")
-                self.tick = 0
-                self.stage = 0
-
-            def list_installed_apps(self):
-                return ["com.demo.app"]
-
-            def get_foreground_app(self):
-                return ("com.demo.app", "MainAbility")
-
-            def tap(self, x: int, y: int) -> bool:
-                if self.stage == 0 and y > 400:
-                    self.stage = 1
-                elif self.stage == 1 and y > 400:
-                    self.stage = 2
-                return True
-
-            def dump_layout(self):
-                self.tick += 1
-                if self.stage == 0:
-                    return {
-                        "attributes": {"type": "root", "bounds": "[0,0][1260,2720]"},
-                        "children": [
-                            {"attributes": {"type": "Row", "id": "top_bar", "text": "静态顶栏", "clickable": True, "bounds": "[40,120][900,210]"}, "children": []},
-                            {"attributes": {"type": "Button", "id": "step1_btn", "text": "进入子列表", "clickable": True, "bounds": "[40,500][600,620]"}, "children": []},
-                            {"attributes": {"type": "Text", "text": f"动态广告_{self.tick}", "clickable": False, "bounds": "[40,900][600,1000]"}, "children": []},
-                        ],
-                    }
-                if self.stage == 1:
-                    return {
-                        "attributes": {"type": "root", "bounds": "[0,0][1260,2720]"},
-                        "children": [
-                            {"attributes": {"type": "Text", "text": "子列表页", "clickable": False, "bounds": "[40,120][600,210]"}, "children": []},
-                            {"attributes": {"type": "Button", "id": "step2_btn", "text": "打开最终页", "clickable": True, "bounds": "[40,500][600,620]"}, "children": []},
-                        ],
-                    }
-                return {
-                    "attributes": {"type": "root", "bounds": "[0,0][1260,2720]"},
-                    "children": [
-                        {"attributes": {"type": "Text", "text": "最终结果: 99元", "clickable": False, "bounds": "[40,300][800,420]"}, "children": []},
-                    ],
-                }
-
-        class ExtractPlanLLM(MockLLMClient):
-            def plan(self, *, goal, installed_apps=None):
-                return (
-                    [{"kind": "extract", "intent": "进入最终页并提取价格", "target_app": "com.demo.app", "step_budget": 6}],
-                    100,
-                    30,
-                    10.0,
-                )
-
-            def decide(self, *, mode, goal, screen_state, recent_actions, **kwargs):
-                self.call_count += 1
-                if "最终结果: 99元" in screen_state:
-                    return LLMDecision(action="DONE", step_status="done", step_result="99元", reasoning="提取完成")
-                if self.call_count == 1:
-                    return LLMDecision(
-                        action="TAP",
-                        target_index=0,
-                        handoff="jev",
-                        subgoal="先进入子列表再打开最终页",
-                        executor_steps=3,
-                        reasoning="尝试点击并委派Jev继续导航",
-                    )
-                return LLMDecision(action="TAP", target_index=1, handoff="jev", subgoal="打开最终页", executor_steps=2)
-
-        class MultiTurnNavJev(MockJevClient):
-            def system_one(self, state, questions, **kwargs):
-                act_c = questions.get("action", {}).get("criteria", {})
-                tgt_c = questions.get("target", {}).get("criteria", {})
-                if "最终结果" in state.get("screen", "") and "DONE" in act_c:
-                    return JevResponse("mock", {"action": JevChoiceResult("DONE", {"DONE": 0.95}, 0.95)}, input_tokens=50)
-                for k, v in tgt_c.items():
-                    if "进入子列表" in v or "打开最终页" in v:
-                        return JevResponse(
-                            "mock",
-                            {
-                                "action": JevChoiceResult("TAP", {"TAP": 0.92}, 0.92),
-                                "target": JevChoiceResult(k, {k: 0.90}, 0.90),
-                            },
-                            input_tokens=50,
-                        )
-                return super().system_one(state, questions, **kwargs)
-
-        drv = JitterAndMultiStepDriver()
-        llm = ExtractPlanLLM()
-        agent = HarmonyMobileJevAgent(
-            driver=drv,
-            jev_client=MultiTurnNavJev(),
-            llm_client=llm,
-            brain="hybrid",
-            max_steps=8,
-            step_delay_sec=0.0,
-        )
-        res = agent.run_goal("进入最终页并提取价格")
-        self.assertTrue(res.success)
-        # Jev ran consecutive multi-turn navigation inside EXTRACT and handed back to LLM once on final page
-        self.assertEqual([s.action.source for s in res.steps], ["llm", "jev", "jev", "llm"])
-        self.assertEqual(llm.call_count, 2)
-
     def test_positional_row_slot_tags_and_far_right_bottom_icon_survival(self) -> None:
         elements = [
             UIElement(i, "Button", f"商品卡{i}", "", "", Bounds(60, 400 + i * 80, 1100, 460 + i * 80), True, False, False)
@@ -281,6 +177,177 @@ class TestAnchorAndConfidence(unittest.TestCase):
         self.assertIn("[79] Button(click)", prompt_state)
         self.assertIn("确定筛选", prompt_state)
         self.assertIn("共1晚 ¥389", prompt_state)
+
+    def test_calibrated_dense_ui_confidence_gate_uses_margin_not_only_top1(self) -> None:
+        from harmony_mobile_jev.runtime.executor_backends import JevBackend
+        from harmony_mobile_jev.runtime.jev_ranking import evaluate_jev_confidence_gate
+        from harmony_mobile_jev.runtime.run_state import RunState
+
+        dense_el = UIElement(0, "Row", "热卖商品", "item_0", "", Bounds(40, 400, 600, 560), True, False, False)
+        unnamed_el = UIElement(1, "Image", "", "icon_btn", "", Bounds(900, 120, 980, 200), True, False, False)
+
+        # 1. Dense N=36 diluted Top-1 (0.22 < 0.35) WITH clear Top-2 lead (0.18) must pass
+        reason_clear, _, margin_clear = evaluate_jev_confidence_gate(
+            chosen_act="TAP",
+            act_conf=0.80,
+            action_probs={"TAP": 0.80, "BACK": 0.12},
+            target_conf=0.22,
+            target_probs={"0": 0.22, "1": 0.04, "2": 0.03},
+            target_count=36,
+            picked_element=dense_el,
+            dense_grid_cells=0,
+            base_thresh=0.35,
+        )
+        self.assertIsNone(reason_clear)
+        self.assertAlmostEqual(margin_clear or 0.0, 0.18, places=4)
+
+        # 2. Dense N=36 near-uniform noise (Step 13 style: conf=0.0521) must abstain low_confidence
+        reason_noise, _, _ = evaluate_jev_confidence_gate(
+            chosen_act="TAP",
+            act_conf=0.80,
+            action_probs={"TAP": 0.80, "BACK": 0.10},
+            target_conf=0.0521,
+            target_probs={"0": 0.0521, "1": 0.049, "2": 0.045},
+            target_count=36,
+            picked_element=dense_el,
+            dense_grid_cells=0,
+            base_thresh=0.35,
+        )
+        self.assertEqual(reason_noise, "low_confidence")
+
+        # 3. Dense N=40 Top-1/Top-2 tie (0.24 vs 0.21) must abstain ambiguous_target
+        reason_tie, _, _ = evaluate_jev_confidence_gate(
+            chosen_act="TAP",
+            act_conf=0.75,
+            action_probs={"TAP": 0.75, "BACK": 0.15},
+            target_conf=0.24,
+            target_probs={"0": 0.24, "1": 0.21, "2": 0.08},
+            target_count=40,
+            picked_element=dense_el,
+            dense_grid_cells=0,
+            base_thresh=0.35,
+        )
+        self.assertEqual(reason_tie, "ambiguous_target")
+
+        # 4. Dense unnamed icon mid-confidence tie (0.42 vs 0.38) must abstain ambiguous_target
+        reason_icon_tie, _, _ = evaluate_jev_confidence_gate(
+            chosen_act="TAP",
+            act_conf=0.80,
+            action_probs={"TAP": 0.80, "BACK": 0.10},
+            target_conf=0.42,
+            target_probs={"1": 0.42, "2": 0.38},
+            target_count=24,
+            picked_element=unnamed_el,
+            dense_grid_cells=12,
+            base_thresh=0.35,
+        )
+        self.assertEqual(reason_icon_tie, "ambiguous_target")
+
+        # 5. Sparse N=5 low confidence (Step 3 style: 0.288) must abstain low_confidence
+        reason_sparse, _, _ = evaluate_jev_confidence_gate(
+            chosen_act="TAP",
+            act_conf=0.70,
+            action_probs={"TAP": 0.70, "BACK": 0.20},
+            target_conf=0.288,
+            target_probs={"0": 0.288, "1": 0.25},
+            target_count=5,
+            picked_element=dense_el,
+            dense_grid_cells=0,
+            base_thresh=0.35,
+        )
+        self.assertEqual(reason_sparse, "low_confidence")
+
+        # 6. End-to-end JevBackend honors margin calibration in hybrid mode
+        class DilutedJev(MockJevClient):
+            def __init__(self, target_probs: dict[str, float]) -> None:
+                super().__init__()
+                self._tp = target_probs
+
+            def system_one(self, state, questions, **kwargs):
+                keys = list((questions.get("target") or {}).get("criteria") or {})
+                probs = dict(self._tp)
+                top_k = max(probs, key=lambda k: probs[k]) if probs else keys[0]
+                return JevResponse(
+                    model="diluted",
+                    choices={
+                        "action": JevChoiceResult("TAP", {"TAP": 0.85, "BACK": 0.10}, 0.85),
+                        "target": JevChoiceResult(top_k, probs, probs[top_k]),
+                    },
+                    input_tokens=50,
+                )
+
+        els36 = [
+            UIElement(i, "Row", f"推荐商品_{i}", f"row_{i}", "", Bounds(40, 200 + i * 50, 800, 240 + i * 50), True, False, False)
+            for i in range(36)
+        ]
+        scr36 = NormalizedScreen(elements=els36, fingerprint="fp36", foreground_bundle="com.taobao.taobao4hmos")
+        clear_probs = {str(i): (0.22 if i == 0 else (0.04 if i == 1 else 0.02)) for i in range(36)}
+        tie_probs = {str(i): (0.22 if i == 0 else (0.19 if i == 1 else 0.02)) for i in range(36)}
+
+        agent_clear = HarmonyMobileJevAgent(
+            driver=MockHarmonyDriver(), jev_client=DilutedJev(clear_probs), llm_client=MockLLMClient(), brain="hybrid"
+        )
+        dec_ok = JevBackend().decide(
+            agent=agent_clear, state=RunState(goal="g"), screen=scr36, subgoal="点推荐商品_0", input_text=None, step_num=1, shot_path=None
+        )
+        self.assertFalse(dec_ok.abstain)
+        self.assertAlmostEqual(dec_ok.raw_action.get("target_margin", 0.0), 0.18, places=4)
+
+        agent_tie = HarmonyMobileJevAgent(
+            driver=MockHarmonyDriver(), jev_client=DilutedJev(tie_probs), llm_client=MockLLMClient(), brain="hybrid"
+        )
+        dec_tie = JevBackend().decide(
+            agent=agent_tie, state=RunState(goal="g"), screen=scr36, subgoal="点推荐商品_0", input_text=None, step_num=1, shot_path=None
+        )
+        self.assertTrue(dec_tie.abstain)
+        self.assertEqual(dec_tie.abstain_reason, "ambiguous_target")
+
+    def test_jev_backend_offers_long_press_only_for_long_press_subgoals(self) -> None:
+        from harmony_mobile_jev.runtime.executor_backends import JevBackend
+        from harmony_mobile_jev.runtime.run_state import RunState
+
+        captured: list[dict] = []
+
+        class LpSpyJev(MockJevClient):
+            def system_one(self, state, questions, **kwargs):
+                captured.append(questions)
+                acts = list((questions.get("action") or {}).get("criteria") or {})
+                picked_act = "LONG_PRESS" if "LONG_PRESS" in acts else "TAP"
+                return JevResponse(
+                    model="lp",
+                    choices={
+                        "action": JevChoiceResult(picked_act, {picked_act: 0.90, "TAP": 0.05}, 0.90),
+                        "target": JevChoiceResult("0", {"0": 0.90, "1": 0.05}, 0.90),
+                    },
+                    input_tokens=20,
+                )
+
+        scr = NormalizedScreen(
+            elements=[
+                UIElement(0, "Text", "笔记正文内容", "note_body", "", Bounds(40, 240, 900, 420), True, False, False),
+                UIElement(1, "Button", "完成", "done", "", Bounds(960, 120, 1180, 200), True, False, False),
+            ],
+            fingerprint="fp_lp",
+            foreground_bundle="com.huawei.hmos.notepad",
+        )
+        agent = HarmonyMobileJevAgent(
+            driver=MockHarmonyDriver(), jev_client=LpSpyJev(), llm_client=MockLLMClient(), brain="hybrid"
+        )
+        dec_lp = JevBackend().decide(
+            agent=agent, state=RunState(goal="g"), screen=scr, subgoal="长按笔记正文弹出菜单", input_text=None, step_num=1, shot_path=None
+        )
+        self.assertIn("LONG_PRESS", captured[0]["action"]["criteria"])
+        self.assertIsNotNone(dec_lp.action)
+        assert dec_lp.action is not None
+        self.assertEqual(dec_lp.action.action, ActionType.LONG_PRESS)
+        self.assertEqual(dec_lp.action.target_index, 0)
+
+        dec_tap = JevBackend().decide(
+            agent=agent, state=RunState(goal="g"), screen=scr, subgoal="点击完成按钮", input_text=None, step_num=2, shot_path=None
+        )
+        self.assertNotIn("LONG_PRESS", captured[1]["action"]["criteria"])
+        assert dec_tap.action is not None
+        self.assertEqual(dec_tap.action.action, ActionType.TAP)
 
 
 if __name__ == "__main__":

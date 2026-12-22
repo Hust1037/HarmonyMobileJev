@@ -22,7 +22,6 @@ class TestMobilerunOutputConstraints(unittest.TestCase):
         self.assertEqual(resolve_output_token_budget(mode="goal", role="executor", has_plan=False), 256)
         self.assertEqual(resolve_output_token_budget(mode="goal", role="manager", has_plan=True), 400)
         self.assertEqual(resolve_output_token_budget(mode="audit", role="executor", has_plan=False), 480)
-        self.assertEqual(resolve_output_token_budget(mode="goal", role="executor", grid_mode=True), 240)
 
     def test_validator_rejects_invalid_index_missing_text_and_premature_done(self) -> None:
         with self.assertRaises(OutputValidationError):
@@ -169,19 +168,32 @@ class TestMobilerunOutputConstraints(unittest.TestCase):
                     ],
                 }
 
+        class ChecklistBlindSpotLLM(MockLLMClient):
+            def decide(self, **kwargs) -> LLMDecision:
+                self.call_count += 1
+                esc_note = str(kwargs.get("escalation_note") or "")
+                if "blind_spot" in esc_note:
+                    return LLMDecision(action="TAP", tap_xy=(600, 1200), reasoning="visual_fallback tap")
+                return LLMDecision(
+                    action="",
+                    reasoning="init checklist",
+                    checklist=[{"id": 1, "intent": "点击确认按钮"}],
+                )
+
         jev = SpyJev()
-        llm = MockLLMClient()
+        llm = ChecklistBlindSpotLLM()
         agent = HarmonyMobileJevAgent(
             driver=WebViewOnlyDriver(),
             jev_client=jev,
             llm_client=llm,
             brain="hybrid",
+            checklist_mode=True,
             max_steps=2,
             step_delay_sec=0.0,
             auto_launch_app=False,
         )
         res = agent.run_goal("完成H5页面确认")
-        # Visual fallback screen skips Jev HTTP call and routes directly to LLM
+        # Visual fallback screen skips Jev HTTP call and routes directly to Manager LLM
         self.assertEqual(jev.calls, 0)
         self.assertGreater(llm.call_count, 0)
         self.assertTrue(any("visual_fallback" in s.action.note for s in res.steps))
@@ -290,48 +302,80 @@ class TestMobilerunOutputConstraints(unittest.TestCase):
                 self.question_keys.append(set(questions.keys()))
                 return super().system_one(state, questions, **kwargs)
 
-        class WriteLLM(MockLLMClient):
-            def plan(self, *, goal, installed_apps=None):
-                return (
-                    [
-                        {"kind": "navigate", "intent": "点击搜索框进入搜索页", "target_app": "com.demo.shop"},
-                        {"kind": "write", "intent": "写入目标词并提交", "target_app": "com.demo.shop"},
-                    ],
-                    80,
-                    30,
-                    10.0,
-                )
-
+        class ChecklistWriteLLM(MockLLMClient):
             def decide(self, **kwargs) -> LLMDecision:
                 self.call_count += 1
+                if self.call_count == 1:
+                    return LLMDecision(
+                        action="",
+                        reasoning="创建搜索清单",
+                        checklist=[
+                            {
+                                "id": 1,
+                                "intent": "点击搜索框进入搜索页",
+                                "tick_rule": {"type": "left_screen"},
+                            },
+                            {
+                                "id": 2,
+                                "intent": "在输入框中输入\"耳机\"并提交",
+                                "tick_rule": {"type": "input_filled", "text": "耳机"},
+                            },
+                        ],
+                    )
                 return LLMDecision(
                     action="TYPE_TEXT",
                     target_index=0,
                     text="耳机",
                     submit=True,
-                    step_status="done",
                     reasoning="输入并搜索耳机",
                 )
 
-        jev = SpyNoArrivedJev()
-        llm = WriteLLM()
+        class PickFirstJev(SpyNoArrivedJev):
+            def system_one(self, state, questions, **kwargs):
+                self.question_keys.append(set(questions.keys()))
+                tgt_c = questions.get("target", {}).get("criteria", {})
+                if tgt_c and "TAP" in questions.get("action", {}).get("criteria", {}):
+                    from harmony_mobile_jev.core.models import JevChoiceResult, JevResponse
+
+                    k = next(iter(tgt_c))
+                    return JevResponse(
+                        model="mock",
+                        choices={
+                            "action": JevChoiceResult("TAP", {"TAP": 0.9}, 0.9),
+                            "target": JevChoiceResult(k, {k: 0.9}, 0.9),
+                        },
+                        input_tokens=40,
+                    )
+                if "TYPE_TEXT" in questions.get("action", {}).get("criteria", {}):
+                    from harmony_mobile_jev.core.models import JevChoiceResult, JevResponse
+
+                    return JevResponse(
+                        model="mock",
+                        choices={"action": JevChoiceResult("TYPE_TEXT", {"TYPE_TEXT": 0.9}, 0.9)},
+                        input_tokens=40,
+                    )
+                return super().system_one(state, questions, **kwargs)
+
+        jev = PickFirstJev()
+        llm = ChecklistWriteLLM()
+        drv = SearchFlowDriver()
         agent = HarmonyMobileJevAgent(
-            driver=SearchFlowDriver(),
+            driver=drv,
             jev_client=jev,
             llm_client=llm,
             brain="hybrid",
+            checklist_mode=True,
             auto_launch_app=False,
             max_steps=4,
             step_delay_sec=0.0,
         )
-        res = agent.run_goal("搜索剪贴板耳机")
+        res = agent.run_goal("搜索耳机")
         self.assertGreaterEqual(len(res.steps), 2)
-        # `arrived` question removed to save ~1K expanded Jev tokens per step
+        # `arrived` question omitted to save Jev tokens
         self.assertTrue(all("arrived" not in qs for qs in jev.question_keys))
-        # Step 1: Jev taps search bar -> Step 2: TextInput visible -> auto-advances NAVIGATE -> LLM WRITE directly!
         self.assertEqual(res.steps[0].action.source, "jev")
-        self.assertEqual(res.steps[1].action.source, "llm")
         self.assertEqual(res.steps[1].action.action.value, "TYPE_TEXT")
+        self.assertEqual(drv.typed, "耳机")
 
     def test_thinking_starvation_empty_output_recovers_with_headroom_and_tool_fallback(self) -> None:
         client = GenerativeLLMClient(provider="anthropic", api_key="sk-test", model="MiniMax-M2.5")
@@ -385,27 +429,12 @@ class TestMobilerunOutputConstraints(unittest.TestCase):
         self.assertEqual(dec.target_index, 0)
 
     def test_non_keyboard_selections_coerced_to_navigate_and_unconfirmed_done_rejected(self) -> None:
-        from harmony_mobile_jev.cognition.output_schema import validate_and_sanitize_plan
         from harmony_mobile_jev.cognition.planner import PlanStep, StepKind
         from harmony_mobile_jev.cognition.router import WorkingMemory
         from harmony_mobile_jev.core.models import Bounds, NormalizedScreen, UIElement
-        from harmony_mobile_jev.runtime.goal_runner import _screen_matches_completion_cues
-
-        plan = validate_and_sanitize_plan(
-            {
-                "steps": [
-                    {"kind": "input", "intent": "将入住日期设置为下周五", "input_text": "下周五"},
-                    {"kind": "input", "intent": "按价格从低到高排序筛选", "input_text": "价格从低到高"},
-                    {"kind": "input", "intent": "勾选同意协议单选框", "input_text": "同意"},
-                    {"kind": "input", "intent": "在搜索框输入\"全季酒店\"", "input_text": "全季酒店"},
-                ]
-            }
+        from harmony_mobile_jev.runtime.loop_finalize import (
+            screen_matches_completion_cues as _screen_matches_completion_cues,
         )
-        self.assertEqual([s["kind"] for s in plan], ["navigate", "navigate", "navigate", "input"])
-        self.assertIsNone(plan[0]["input_text"])
-        self.assertIsNone(plan[1]["input_text"])
-        self.assertIsNone(plan[2]["input_text"])
-        self.assertEqual(plan[3]["input_text"], "全季酒店")
 
         st_pick = PlanStep.from_dict({"kind": "input", "intent": "选择明天入住", "input_text": "明天"}, 1)
         self.assertEqual(st_pick.kind, StepKind.NAVIGATE)
@@ -461,6 +490,25 @@ class TestMobilerunOutputConstraints(unittest.TestCase):
                 goal="看下全季酒店最低价格",
             )
         )
+
+    def test_schema_sanitizes_done_when_and_text_bindings(self) -> None:
+        dec = validate_and_sanitize_decision(
+            {
+                "action": "TAP",
+                "target_index": 0,
+                "subgoal": "进入回答页",
+                "done_when": "出现回答正文",
+                "text_bindings": [{"slot": "搜索词", "value": "鸿蒙智行"}],
+                "handoff": "jev",
+                "reasoning": "继续",
+            },
+            mode="goal",
+            role="manager",
+            has_plan=True,
+            valid_indices={0},
+        )
+        self.assertEqual(dec["done_when"], "出现回答正文")
+        self.assertEqual(dec["text_bindings"], {"搜索词": "鸿蒙智行"})
 
 
 if __name__ == "__main__":

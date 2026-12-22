@@ -9,28 +9,10 @@ from .context_manager import fit_context_to_budget, resolve_context_char_budget
 
 def _build_system_prompt(
     mode: str,
-    grid_mode: bool = False,
     *,
     role: str = "manager",
     has_plan: bool = True,
 ) -> str:
-    if grid_mode:
-        base = (
-            "You are a HarmonyOS NEXT pure-vision GUI agent operating WITHOUT an accessibility tree.\n"
-            "You will receive a phone screenshot overlaid with a 6-column (A..F) by 12-row (1..12) coordinate grid.\n"
-            "Each cell has a dark badge in its top-left corner (e.g. A1, B2, F12).\n\n"
-            "Allowed actions:\n"
-            "- TAP: tap the center of `grid_cell` (e.g. \"A2\"). If the target sits near an edge/corner of a cell, "
-            "you may optionally add a sub-offset suffix: .T (top), .B (bottom), .L (left), .R (right), .TL, .TR, .BL, .BR (e.g. \"D8.B\").\n"
-            "  Note: The top half of row 1 (A1..F1) is usually the OS status bar; for top search bars or back arrows near the bottom of row 1, use `.B` (e.g. `C1.B`, `A1.B`).\n"
-            "- TYPE_TEXT: tap `grid_cell` and type `text`.\n"
-            "- SCROLL_DOWN / SCROLL_UP / BACK / HOME / WAIT / DONE.\n\n"
-            "Return ONLY a single valid JSON object:\n"
-            '{"action": "TAP|TYPE_TEXT|SCROLL_DOWN|SCROLL_UP|BACK|HOME|WAIT|DONE", '
-            '"grid_cell": "A1_or_null", "text": str_or_null, "reasoning": "concise visual observation"}'
-        )
-        return base
-
     if role == "executor" and not has_plan and mode != "audit":
         return (
             "You are a HarmonyOS NEXT GUI ExecutorAgent. Given the ArkUI elements ([idx], type, text, id), "
@@ -173,7 +155,7 @@ def _build_user_prompt(
     if compacted["working_memory"]:
         parts.append("Memory: " + " | ".join(str(m) for m in compacted["working_memory"]))
     if compacted["installed_apps"]:
-        parts.append(f"InstalledApps: {', '.join(compacted['installed_apps'][:15])}")
+        parts.append(f"InstalledApps: {', '.join(compacted['installed_apps'][:80])}")
     if compacted["recent_actions"]:
         parts.append("Recent: " + _format_flat_history(compacted["recent_actions"]))
     parts.append("CurrentScreen:\n" + compacted["screen_state"])
@@ -235,17 +217,37 @@ def _build_manager_system_prompt(
         "'policy update').\n"
         "6. If the user injected an external message, it overrides prior assumptions; incorporate "
         "it before completing.\n"
+        "7. NEVER skip multi-app copy/long-press/select-all prerequisites: if the goal asks to "
+        "copy or select-all in a source app (e.g. Notepad) before opening another app, NEVER emit "
+        "OPEN_APP to jump ahead or claim it is done from Memory/AppHints/text previews unless "
+        "`Recent` already contains executed LONG_PRESS/copy actions in THIS run.\n"
         f"{extra}"
     ) + (_CHECKLIST_SYSTEM_ADDENDUM if checklist_mode else "")
 
 
 _CHECKLIST_SYSTEM_ADDENDUM = (
     "\n\nCHECKLIST PROTOCOL (active):\n"
-    "The runtime drives the fast Jev executor from a checklist of atomic items. Each item is ticked ONLY by "
-    "a closed deterministic rule; items whose completion requires semantic judgement must use tick_rule=null "
-    "and are verified by YOU at final_review.\n"
+    "The runtime drives execution from a structured checklist of atomic items (`kind`, optional `executor`, "
+    "`target_app`, `input_text`, `tick_rule`). ALWAYS set explicit structured fields instead of burying actions "
+    "in Chinese prose so the runtime routes without guessing:\n"
+    "- `kind`: "
+    "`launch` (open app cleanly via `target_app` -> driver OPEN_APP, pair with `app_visited`), "
+    "`navigate` (tap/scroll/back — default for clicking tabs, form fields, city/date selectors, list rows, "
+    "permission buttons, and search buttons via fast Jev executor), "
+    "`input` (type `input_text` into search/text box, pair with `input_filled`), "
+    "`gesture` (long_press/select_all/copy/clipboard/drag -> auto-routed to LLM, set `tick_rule=null`), "
+    "`wait` (passive stay/observe on target page -> deterministic WAIT & auto-tick, set `tick_rule=null`), "
+    "`extract` (read/verify screen state -> LLM, set `tick_rule=null`).\n"
+    "- `executor`: optional `llm` | `jev` | `auto` (default `auto`). Keep `auto`/`jev` for ALL standard button/field/"
+    "date/list clicks so Jev runs fast; ONLY set `executor=\"llm\"` when UI gestures (`long_press`/`copy`/`drag`) or "
+    "semantic content judgement genuinely fail for Jev (Jev cannot supply free-form text or write answers).\n"
+    "- `target_app`: app display name or bundle when `kind=\"launch\"`. "
+    "`input_text`: exact literal text to type when `kind=\"input\"`.\n"
+    "Each item is ticked ONLY by a closed deterministic rule; items requiring semantic judgement (or `gesture`/`extract`) "
+    "must use tick_rule=null and are verified by YOU at final_review.\n"
     "When you create or revise the checklist, output `checklist` as the COMPLETE remaining list (do NOT repeat "
-    "completed items). Keep the original `id` and `tick_rule` for retained items (use ids from RemainingChecklist). "
+    "completed items). Keep the original `id`, `kind`, `executor`, `target_app`, `input_text`, and `tick_rule` for "
+    "retained items (use ids from RemainingChecklist). "
     "Omit `checklist` entirely when you do not want to change it. If a completed item was ticked by a wrong rule, "
     "pass its id in `reopen_ids` (it loses its rule unless you also re-emit it with a new rule). Never pass "
     "reopen_ids for brand-new items.\n"
@@ -258,10 +260,26 @@ _CHECKLIST_SYSTEM_ADDENDUM = (
     "- {\"type\":\"app_visited\",\"bundle\":\"...\"}: foreground switches to that installed bundle (not the initial app).\n"
     "- {\"type\":\"left_screen\"}: current popup/page is left (screen signature changes, keyboard ignored).\n"
     "If unsure, set tick_rule to null. Invalid rules are silently dropped to null.\n"
-    "Split UI navigation (`click/open` = fast Jev item) cleanly from `long_press`/`copy`/clipboard or extraction steps; "
-    "prefer `app_visited`/`left_screen`/`input_filled` or visible grounded labels over guessing unseen `text_visible` strings.\n"
+    "Split app launch (`kind=\"launch\"`), UI navigation (`kind=\"navigate\"`), text typing (`kind=\"input\"`), "
+    "`long_press`/`copy`/clipboard (`kind=\"gesture\"`), and passive observation (`kind=\"wait\"`) cleanly; "
+    "NEVER write conditional popup items (`若出现.../如果...弹窗`) into `checklist` (Jev executes blindly when no popup exists); handle popups only when visible right now; "
+    "prefer `app_visited`/`left_screen`/`input_filled` (never use `text_visible` for option/city names inside a picker or `input` step) over guessing unseen `text_visible` strings. "
+    "Never add redundant items that only verify or confirm work already visible on screen; after repeated failure on a step, "
+    "change the approach rather than rewording the same intent.\n"
     "Jev executes the first unfinished item alone (bounded steps). You are called at init, final_review, and when "
-    "an item is blocked/budget-exhausted/stalled; then update the checklist, give a direct action, or finish."
+    "an item is blocked/budget-exhausted/stalled; then update the checklist, give a direct action, or finish.\n"
+    "CRITICAL RULES:\n"
+    "1. If Escalation contains `JEV_LOCKED_OUT` (e.g. `item_manager_owned`, `router_needs_llm`, `blind_spot`, "
+    "`guard_blocked`), Jev will NOT run that front item — you MUST output a concrete direct `action` right now, "
+    "replace/skip the front item in `checklist`, or finish (`request_accomplished=true`). Do NOT emit `action=\"\"` "
+    "while leaving the same front item.\n"
+    "2. NEVER mark cross-app copy, long-press, select-all, or clipboard preparation steps done from `Memory`, "
+    "`AppHints`, or list preview text (`备忘录复制已完成（内存记录）`) unless the corresponding actions actually "
+    "executed in `Recent` of THIS run.\n"
+    "3. For `OPEN_APP` or `kind=\"launch\"`, ALWAYS emit an exact reverse-DNS package ID from `InstalledApps` "
+    "(e.g. `com.antgroup.aijk.hmos`, NEVER a Chinese display name like `蚂蚁阿福`). HarmonyOS bundle IDs often "
+    "abbreviate brand/product names (`antgroup`/`aijk`, `xhs`, `aweme`, `hmeituan`). Never tap third-party "
+    "store/search widgets (`搜应用`, `卓易通`) to re-download apps already installed on the device."
 )
 
 
@@ -287,17 +305,30 @@ def _build_manager_user_prompt(
     escalation_note: str = "",
 ) -> str:
     budget_chars = max_context_chars or resolve_context_char_budget()
+    trimmed_plan = plan_text[:1200] if plan_text else ""
+    trimmed_prev_scr = previous_screen_state[:2000] if previous_screen_state else ""
+    extra_reserved = (
+        len(trimmed_plan)
+        + len(current_subgoal)
+        + len(progress_summary)
+        + len(checklist_text)
+        + len(escalation_note)
+        + len(trimmed_prev_scr)
+        + sum(len(str(e)) for e in (error_history or []))
+    )
     compacted = fit_context_to_budget(
         goal=goal,
         screen_state=screen_state,
         recent_actions=recent_actions,
         installed_apps=installed_apps,
-        hybrid_hint="",
+        hybrid_hint=escalation_note or "",
         working_memory=working_memory,
         plan_steps=None,
         app_hints=app_hints,
         session_summary=session_summary,
         max_chars=budget_chars,
+        extra_reserved_chars=extra_reserved,
+        checklist_text=checklist_text,
     )
     parts = [f"Mode: goal | Goal: {goal}"]
     if device_date:
@@ -311,7 +342,7 @@ def _build_manager_user_prompt(
     if compacted["app_hints"]:
         parts.append("AppHints: " + " | ".join(compacted["app_hints"]))
     if compacted["installed_apps"]:
-        parts.append(f"InstalledApps: {', '.join(compacted['installed_apps'][:15])}")
+        parts.append(f"InstalledApps: {', '.join(compacted['installed_apps'][:80])}")
     if error_history:
         parts.append("ErrorHistory (previous approach failing — rewrite plan):\n- " + "\n- ".join(error_history))
     if plan_text:
@@ -332,28 +363,3 @@ def _build_manager_user_prompt(
         parts.append("PreviousScreen:\n" + previous_screen_state[:2000])
     parts.append("CurrentScreen:\n" + compacted["screen_state"])
     return "\n\n".join(parts)
-
-
-_PLANNER_SYSTEM_PROMPT = (
-    "You are a HarmonyOS NEXT task planner. Decompose the user's goal into a minimal, ordered list of atomic steps "
-    "so a fast System One executor (Jev) handles routine navigation/loops while System Two (LLM) handles info extraction, gestures, and dynamic writing.\n\n"
-    "Step kinds:\n"
-    "- `launch`: directly start an app using an exact bundle name from `InstalledApps` (set `target_app`).\n"
-    "- `navigate`: click/scroll/select/toggle to reach a target page or pick a UI option such as date/calendar/filter/sort/radio/checkbox (Jev executes; set `input_text` to null; keep free of `long_press`/`copy`).\n"
-    "- `input`: focus an editable text/search box and type fixed `input_text` on the keyboard (ONLY for text entry; NEVER for picking dates, filters, sort tabs, or checkboxes).\n"
-    "- `extract`: read/record visible facts from the current screen into memory, or perform `long_press` + copy menu on that item (LLM executes).\n"
-    "- `loop`: repeat a feed/browsing action N times (set `target_count` and optional `wait_sec`, e.g. 3 videos x 3s; Jev executes & runtime counts).\n"
-    "- `write`: paste/compose/submit dynamic results from memory into an editor or search input box (LLM executes).\n\n"
-    "Rules:\n"
-    "1. Cover EVERY explicitly named app and action clause in STRICT chronological order (e.g. App A -> launch App B -> open/copy item -> launch App A -> conditional permission/search). NEVER skip intermediate apps/copy steps or jump ahead to the final search clause. Keep the plan minimal (2 to 8 steps). NEVER merge two distinct entities/constraints (such as location/address + brand/keyword) into one compound `input_text`. Complete prerequisite selector/filter `navigate` steps BEFORE downstream search `input` steps. For conditional observation clauses (e.g. '观察是否索权……如果索取就拒绝'), fold handling into the follow-up `navigate`/`input` step ('进入搜索框并观察权限弹窗，若弹出则拒绝，无弹窗则继续') instead of a blocking mandatory popup step. For `input` (fixed single-field `input_text`), merge focusing the search bar and typing into ONE `input` step. "
-    "However, NEVER merge opening an item/detail page (`navigate`) together with `long_press`/`extract`/`copy` into one step — split entering the item as an atomic `navigate` step for Jev first! "
-    "Likewise, before a `write` step in an app whose landing screen has no visible editor/search input box yet (e.g. searching or creating a note), add an atomic `navigate` step to open the search bar/editor first.\n"
-    "2. Include the topic/subject in search-result `navigate` intents (e.g. '打开与<主题>相关的结果并进入第1个回答') so the executor targets content cards rather than top tabs.\n"
-    "3. Whenever the goal requires copying to clipboard (`复制/剪切板`) inside a detail page before switching apps, include `长按选中并点击复制` inside the `extract` step (or a single `write` step if ending on copying in that app) rather than emitting a separate trailing `navigate` step containing `复制`.\n"
-    "4. Pick `target_app` ONLY from the exact bundle names listed in `InstalledApps` (or null if unknown).\n"
-    "5. NEVER invent placeholder text (e.g. '商品关键词', 'query') for `input_text`; if the text must be read/copied dynamically from an app or memory, set `input_text` to null and use `kind='write'`.\n"
-    "6. Optionally set short literal `done_when` keywords on `navigate` steps (e.g. '公共交通', 'WLAN', never abstract prose like '处于选中态'); for display-only/show-list goals without reading or copying details, end on `navigate` instead of adding a trailing `extract` step.\n"
-    "7. Output ONLY valid JSON: "
-    '{"steps": [{"kind": "launch|navigate|input|extract|loop|write", "intent": "short atomic intent", '
-    '"target_app": "bundle_or_null", "input_text": "str_or_null", "target_count": 1, "wait_sec": null, "done_when": "str_or_null"}]}'
-)

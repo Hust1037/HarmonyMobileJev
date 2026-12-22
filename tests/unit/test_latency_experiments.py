@@ -134,7 +134,6 @@ def _make_agent(
         "brain": "hybrid",
         "max_steps": max_steps,
         "step_delay_sec": 0.0,
-        "execution_arch": "manager",
         "auto_launch_app": True,
         "allow_ondemand_screenshots": False,
         "checklist_mode": True,

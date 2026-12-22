@@ -19,7 +19,7 @@ from ..core.config import (
 )
 from ..execution.drivers.hdc_driver import HdcUitestDriver, resolve_hdc_bin
 
-VALID_SETUP_BRAINS = ("hybrid", "jev", "llm", "grid_vlm", "ocr_hybrid")
+VALID_SETUP_BRAINS = ("hybrid", "jev", "llm")
 
 
 def list_online_devices() -> dict[str, Any]:

@@ -25,9 +25,10 @@ CONFIG_TO_ENV: dict[str, str] = {
     "max_steps": "HMJEV_MAX_STEPS",
     "hybrid_conf": "HMJEV_HYBRID_CONF",
     "context_window": "HMJEV_CONTEXT_WINDOW",
-    "execution_arch": "HMJEV_EXECUTION_ARCH",
     "jev_min_confidence": "HMJEV_JEV_MIN_CONF",
     "checklist_mode": "HMJEV_CHECKLIST_MODE",
+    "speculative": "HMJEV_SPECULATIVE",
+    "speculative_max_steps": "HMJEV_SPECULATIVE_MAX_STEPS",
     "danger_keywords": "HMJEV_DANGER_KEYWORDS",
     "danger_policy": "HMJEV_DANGER_POLICY",
     # Latency-experiment switches (all default off; see runtime/executor_backends.py)
@@ -35,6 +36,7 @@ CONFIG_TO_ENV: dict[str, str] = {
     "jev_mismatch_fallback": "HMJEV_JEV_MISMATCH_FALLBACK",
     "jev_reuse": "HMJEV_JEV_REUSE",
     "jev_reuse_max": "HMJEV_JEV_REUSE_MAX",
+    "jev_single_choice": "HMJEV_JEV_SINGLE_CHOICE",
     "jev_max_candidates": "HMJEV_JEV_MAX_CANDIDATES",
     "jev_max_elements": "HMJEV_JEV_MAX_ELEMENTS",
     "jev_no_public": "HMJEV_JEV_NO_PUBLIC",
@@ -220,6 +222,10 @@ def apply_runtime_config(
         val = cfg[cfg_key]
         if isinstance(val, bool):
             os.environ[env_key] = "true" if val else "false"
+        elif isinstance(val, (list, tuple)):
+            joined = ",".join(str(x).strip() for x in val if str(x).strip())
+            if joined:
+                os.environ[env_key] = joined
         elif val is not None and str(val) != "":
             os.environ[env_key] = str(val)
     try:

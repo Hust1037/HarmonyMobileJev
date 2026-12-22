@@ -17,9 +17,14 @@ def resolve_app_bundle_with_lookup(
     if not q:
         return None
     non_atomic = [b for b in installed_apps if not b.startswith("com.atomicservice.")]
-    third_party = [
-        b for b in non_atomic if not b.startswith(("com.ohos.", "com.huawei.ohos."))
+    third_party_user = [
+        b for b in non_atomic if not b.startswith(("com.ohos.", "com.huawei."))
     ]
+    third_party_hw = [
+        b for b in non_atomic
+        if b.startswith("com.huawei.") and not b.startswith(("com.huawei.ohos.", "com.huawei.msdp.", "com.huawei.hmsapp."))
+    ]
+    third_party = third_party_user + third_party_hw
 
     # 1. Fast path: substring match against third-party bundle names (zero device overhead)
     for b in third_party:
