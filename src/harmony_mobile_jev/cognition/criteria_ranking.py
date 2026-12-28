@@ -208,7 +208,15 @@ def _is_visited_element(el: UIElement, visited_set: set[str]) -> bool:
     )
 
 
-from ..core.screen_format import apply_borrowed_jev_label, infer_borrowed_text_map
+from ..core.screen_format import (
+    _duplicate_interactive_labels,
+    apply_borrowed_jev_label,
+    compute_jev_row_anchors,
+    compute_jev_row_layout,
+    compute_jev_row_unnamed_slots,
+    infer_borrowed_text_map,
+    jev_region_slot_tag,
+)
 
 
 def _format_jev_candidate_label(
@@ -220,6 +228,11 @@ def _format_jev_candidate_label(
     max_text_len: int = 36,
     compact: bool = True,
     borrowed_map: dict[int, str] | None = None,
+    regions: dict[int, str] | None = None,
+    row_pos: dict[int, tuple[int, int]] | None = None,
+    dup_labels: set[str] | None = None,
+    row_anchors: dict[int, str] | None = None,
+    row_unnamed_slots: dict[int, tuple[int, int]] | None = None,
 ) -> str:
     label = (
         el.to_jev_label(max_text_len=max_text_len)
@@ -232,15 +245,18 @@ def _format_jev_candidate_label(
     if _is_visited_element(el, visited_set) or el.to_jev_label(max_text_len=max_text_len) in visited_set:
         label = f"{label} [visited]"
     if compact and screen.screen_height > 0:
-        ztag = screen.element_zone_tag(el, compact_for_jev=True)
-        if ztag and ztag not in label:
-            label = f"{label} {ztag}"
-        elif not ztag:
-            cy = el.bounds.center[1]
-            if cy <= int(screen.screen_height * 0.14):
-                label = f"{label} [top]"
-            elif cy >= int(screen.screen_height * 0.86):
-                label = f"{label} [bottom]"
+        rtag = jev_region_slot_tag(
+            screen,
+            el,
+            label=label,
+            regions=regions,
+            row_pos=row_pos,
+            dup_labels=dup_labels,
+            row_anchors=row_anchors,
+            row_unnamed_slots=row_unnamed_slots,
+        )
+        if rtag and rtag not in label:
+            label = f"{label} {rtag}"
     return label
 
 
@@ -265,7 +281,7 @@ def build_jev_candidates(
         return {}
 
     goal_ordinal = extract_goal_ordinal(goal)
-    ordinals = compute_goal_ordinals(screen, goal)
+    ordinals = compute_goal_ordinals(screen, goal) if goal_ordinal is not None else {}
     visited_set = set(visited_targets or ())
 
     if len(interactive) <= cap:
@@ -291,6 +307,10 @@ def build_jev_candidates(
         selected = sorted(picked, key=lambda el: el.index)
 
     borrowed_map = infer_borrowed_text_map(screen) if compact else None
+    ordered_rows, regions, row_pos = compute_jev_row_layout(screen) if compact else ([], {}, {})
+    row_anchors = compute_jev_row_anchors(ordered_rows) if compact else None
+    row_unnamed_slots = compute_jev_row_unnamed_slots(ordered_rows) if compact else None
+    dup_labels = _duplicate_interactive_labels(screen) if compact else None
     return {
         str(el.index): _format_jev_candidate_label(
             el,
@@ -300,6 +320,11 @@ def build_jev_candidates(
             max_text_len=max_text_len,
             compact=compact,
             borrowed_map=borrowed_map,
+            regions=regions,
+            row_pos=row_pos,
+            dup_labels=dup_labels,
+            row_anchors=row_anchors,
+            row_unnamed_slots=row_unnamed_slots,
         )
         for el in selected
     }

@@ -26,6 +26,7 @@ from .tree_pruner import (
     evaluate_candidate_slot,
     evaluate_node_emission,
     extract_node_info,
+    filter_unnamed_indicator_clusters,
     make_candidate_dict,
 )
 from .window_filter import (
@@ -66,11 +67,16 @@ def _collect_layout_candidates(
         "window_overlay_bundles": set(),
         "window_perm_ids": set(),
         "same_window_occs": [],
+        "parent_uid_chain": {},
     }
     seen_clickable_bounds: dict[tuple[int, int, int, int], int] = {}
     dfs_seq = 0
 
-    def _walk(node: dict[str, Any], inside_clickable_parent: bool = False) -> None:
+    def _walk(
+        node: dict[str, Any],
+        inside_clickable_parent: bool = False,
+        parent_cand_uid: int | None = None,
+    ) -> None:
         nonlocal dfs_seq
         if not isinstance(node, dict):
             return
@@ -160,8 +166,11 @@ def _collect_layout_candidates(
 
         candidates = state["candidates"]
         tracked_idx: int | None = None
+        child_parent_uid = parent_cand_uid
         if replace_idx is not None and bounds is not None:
             prev = candidates[replace_idx]
+            eff_uid = int(prev.get("_cand_uid") or pre_seq)
+            eff_parent_uid = prev.get("_parent_uid")
             candidates[replace_idx] = make_candidate_dict(
                 node_type=node_type,
                 raw_text=effective_text or prev["raw_text"],
@@ -178,8 +187,12 @@ def _collect_layout_candidates(
                 bundle_name=info["node_bundle"] or prev["bundle_name"],
                 window_id=wid or prev.get("window_id", ""),
                 post_seq=pre_seq,
+                cand_uid=eff_uid,
+                parent_uid=eff_parent_uid,
             )
+            state["parent_uid_chain"].setdefault(eff_uid, eff_parent_uid)
             tracked_idx = replace_idx
+            child_parent_uid = eff_uid
         elif should_emit and bounds is not None:
             tracked_idx = len(candidates)
             candidates.append(
@@ -199,8 +212,12 @@ def _collect_layout_candidates(
                     bundle_name=info["node_bundle"],
                     window_id=wid,
                     post_seq=pre_seq,
+                    cand_uid=pre_seq,
+                    parent_uid=parent_cand_uid,
                 )
             )
+            state["parent_uid_chain"][pre_seq] = parent_cand_uid
+            child_parent_uid = pre_seq
 
         child_inside = inside_clickable_parent or (
             should_emit
@@ -212,7 +229,7 @@ def _collect_layout_candidates(
             )
         )
         for child in node.get("children") or []:
-            _walk(child, inside_clickable_parent=child_inside)
+            _walk(child, inside_clickable_parent=child_inside, parent_cand_uid=child_parent_uid)
         if tracked_idx is not None and tracked_idx < len(candidates):
             candidates[tracked_idx]["_post_seq"] = dfs_seq
 
@@ -233,7 +250,12 @@ def _collect_layout_candidates(
                     or (info["interactive_desc_count"] >= 2 and (info["own_semantic"] or info["has_descendant_text"]))
                 )
             )
-            if explicit_modal or blocking_scrim or solid_floating_panel:
+            explicit_tab_bar = bool(
+                node_type == "TabBar"
+                and bounds.width >= int(screen_w * 0.60)
+                and bounds.height >= 60
+            )
+            if explicit_modal or blocking_scrim or solid_floating_panel or explicit_tab_bar:
                 state["same_window_occs"].append((bounds, pre_seq, wid))
 
     _walk(layout_tree, inside_clickable_parent=False)
@@ -301,9 +323,32 @@ def normalize_harmony_layout(
         same_window_occs=collected["same_window_occs"],
         screen_area=screen_area,
     )
+    candidates = filter_unnamed_indicator_clusters(
+        candidates,
+        screen_w=screen_w,
+        screen_h=screen_h,
+    )
 
     candidates.sort(key=lambda c: (c["bounds"].top // 24, c["bounds"].left))
     candidates = _sample_candidates(candidates, max_elements)
+
+    uid_chain: dict[int, int | None] = collected["parent_uid_chain"]
+    uid_to_idx = {
+        int(c["_cand_uid"]): idx for idx, c in enumerate(candidates) if c.get("_cand_uid")
+    }
+
+    def _resolve_parent_index(cand: dict[str, Any], my_idx: int) -> int | None:
+        cur_p = cand.get("_parent_uid")
+        seen: set[int] = set()
+        if cand.get("_cand_uid"):
+            seen.add(int(cand["_cand_uid"]))
+        while cur_p is not None and cur_p not in seen:
+            seen.add(cur_p)
+            hit = uid_to_idx.get(cur_p)
+            if hit is not None and hit != my_idx:
+                return hit
+            cur_p = uid_chain.get(cur_p)
+        return None
 
     elements: list[UIElement] = []
     for idx, cand in enumerate(candidates):
@@ -331,6 +376,7 @@ def normalize_harmony_layout(
                 window_id=cand.get("window_id", ""),
                 raw_text_sanitized=(san1 or san2 or san3),
                 hint=clean_hint,
+                parent_index=_resolve_parent_index(cand, idx),
             )
         )
 

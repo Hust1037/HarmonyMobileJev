@@ -10,6 +10,7 @@ from .tree_pruner import (
     _compute_screen_fingerprint,
     _most_inside,
     _sample_candidates,
+    filter_unnamed_indicator_clusters,
 )
 
 DEFAULT_MAX_ELEMENTS = 120
@@ -130,6 +131,7 @@ def normalize_portal_state(
             }
         )
     filtered = _filter_portal_wrappers(raw_candidates, screen_w=screen_w, screen_h=screen_h)
+    filtered = filter_unnamed_indicator_clusters(filtered, screen_w=screen_w, screen_h=screen_h)
     sampled = _sample_candidates(filtered, max_elements)
     for raw_el in sampled:
         idx = len(elements)

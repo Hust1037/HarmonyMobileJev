@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import TYPE_CHECKING, Any
 
 _logger = logging.getLogger(__name__)
 
 from ..cognition.checklist import (
+    _QUOTED_ENTITY_RE,
+    _norm,
     apply_manager_checklist_update,
     evaluate_mismatch,
     format_checklist_for_prompt,
 )
+from ..cognition.criteria import is_top_search_candidate
 from ..cognition.planner import PlanStep, StepKind
+from ..core.intent import resolve_target_app_bundle
 from ..core.models import ActionType, NormalizedScreen, compute_page_signature
+from ..core.screen_format import apply_borrowed_jev_label, infer_borrowed_text_map
 from ..execution.guard import match_dangerous_action
 from .checklist_helpers import (
     CHECKLIST_MATCH_COUNT_RE,
@@ -66,6 +72,110 @@ from .run_state import RunState
 if TYPE_CHECKING:
     from .agent import HarmonyMobileJevAgent
 
+_MULTI_STEP_INTENT_RE = re.compile(
+    r"(?:并点击|并输入|并选择|并切换|然后|随后|后点击|接着|再点击|再输入)"
+)
+_INPUT_ENTRY_CUES = (
+    "输入", "搜索", "查找", "起点", "终点", "出发", "到达", "目的", "地址", "关键词",
+    "search", "input", "hint:", "query", "keyword", "destination", "origin",
+)
+
+
+def _match_manager_direct_tap_item(
+    front: PlanStep,
+    screen: NormalizedScreen,
+    target_index: int | None,
+    fallback_label: str = "",
+) -> str | None:
+    """Return matched quoted label if a Manager direct TAP fulfilled a single-target rule-less navigate item."""
+    if (
+        front.tick_rule is not None
+        or front.kind != StepKind.NAVIGATE
+        or is_gesture_or_copy_item(front)
+        or target_index is None
+        or _MULTI_STEP_INTENT_RE.search(front.intent or "")
+    ):
+        return None
+    quoted = [m.group(1).strip() for m in _QUOTED_ENTITY_RE.finditer(front.intent or "") if m.group(1).strip()]
+    if len(quoted) != 1:
+        return None
+    q_raw = quoted[0]
+    q_norm = _norm(q_raw.rstrip(".…"))
+    if not q_norm:
+        return None
+    el = screen.find_by_index(target_index)
+    lbl_raw = f"{el.text} {el.description}" if el is not None else fallback_label
+    lbl_norm = _norm(lbl_raw.rstrip(".…"))
+    if not lbl_norm and fallback_label:
+        lbl_norm = _norm(fallback_label.rstrip(".…"))
+    if not lbl_norm:
+        return None
+    matched = (
+        q_norm == lbl_norm
+        or (len(q_norm) >= 3 and q_norm in lbl_norm)
+        or (len(lbl_norm) >= 4 and lbl_norm in q_norm)
+    )
+    return q_raw if matched else None
+
+
+def _is_unrelated_tap_for_input(
+    item: PlanStep,
+    input_text: str | None,
+    action: Any,
+    screen: NormalizedScreen,
+) -> bool:
+    """Return True when Jev taps an unrelated non-input button during an explicit INPUT step."""
+    if (
+        item.kind != StepKind.INPUT
+        or not input_text
+        or action.action != ActionType.TAP
+        or action.target_index is None
+    ):
+        return False
+    selected = screen.find_by_index(action.target_index)
+    if selected is None:
+        return False
+    if getattr(selected, "editable", False) or is_top_search_candidate(selected, screen):
+        return False
+    if any(getattr(el, "editable", False) for el in screen.elements):
+        return True
+    raw_lbl = f"{selected.text} {selected.description} {getattr(selected, 'hint', '')}".strip().lower()
+    return bool(raw_lbl) and not any(cue in raw_lbl for cue in _INPUT_ENTRY_CUES)
+
+
+_ICON_INTENT_EXEMPT_RE = re.compile(
+    r"(?:图标|返回|关闭|更多|菜单|箭头|互换|搜索(?:图标|按钮|框)|\b(?:icon|back|close|dismiss|more|menu|arrow|swap|search\s+(?:icon|button|bar))\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_unnamed_target_for_literal(
+    item: PlanStep,
+    action: Any,
+    screen: NormalizedScreen,
+) -> bool:
+    """Block Jev tapping a label-less `(icon)`/`(unnamed)`/synthetic node when intent names a quoted text target."""
+    if (
+        item.kind == StepKind.INPUT
+        or action.action != ActionType.TAP
+        or action.target_index is None
+    ):
+        return False
+    intent = item.intent or ""
+    if _ICON_INTENT_EXEMPT_RE.search(intent):
+        return False
+    quoted = [m.group(1).strip() for m in _QUOTED_ENTITY_RE.finditer(intent) if m.group(1).strip()]
+    if not quoted:
+        return False
+    selected = screen.find_by_index(action.target_index)
+    if selected is None or getattr(selected, "editable", False):
+        return False
+    borrowed_map = infer_borrowed_text_map(screen)
+    label = apply_borrowed_jev_label(
+        selected.to_jev_label(max_text_len=24), selected, borrowed_map
+    )
+    return label in {"(icon)", "(unnamed)"} or label.endswith(":(icon)")
+
 
 def manager_turn_checklist(
     agent: HarmonyMobileJevAgent,
@@ -81,6 +191,7 @@ def manager_turn_checklist(
     metrics = state.metrics
     metrics["llm_manager_calls"] = int(metrics.get("llm_manager_calls", 0)) + 1
     state.jev_ranking_cache.clear()
+    is_final_review = reason == "final_review"
     llm_only = getattr(agent, "brain", "") == "llm" or getattr(agent, "jev", None) is None
     escalation_note = checklist_escalation_note(reason, item, state, llm_only=llm_only)
     checklist_text = format_checklist_for_prompt(state.steps_plan)
@@ -98,19 +209,74 @@ def manager_turn_checklist(
             escalation_note=escalation_note,
             checklist_mode=True,
             checklist_text=checklist_text,
+            final_review_mode=is_final_review,
         )
     except Exception as exc:
         fail_ms = (time.perf_counter() - t_mgr) * 1000.0
         metrics["llm_ms"] = float(metrics.get("llm_ms", 0.0)) + fail_ms
         metrics["manager_error_ms"] = float(metrics.get("manager_error_ms", 0.0)) + fail_ms
+        if is_final_review:
+            metrics["final_review_count"] = int(metrics.get("final_review_count", 0)) + 1
+            metrics["final_review_ms"] = float(metrics.get("final_review_ms", 0.0)) + fail_ms
         emit_event(agent, ErrorEvent(step=step_num, scope="manager", error=str(exc)[:200]))
         return ChecklistManagerResult(finished=True, success=False, stop_reason="manager_error")
 
     metrics["llm_ms"] = float(metrics.get("llm_ms", 0.0)) + float(decide_ms or 0.0)
+    if is_final_review:
+        fr_tok = int(getattr(dec, "input_tokens", 0) or 0) + int(getattr(dec, "output_tokens", 0) or 0)
+        metrics["final_review_count"] = int(metrics.get("final_review_count", 0)) + 1
+        metrics["final_review_ms"] = float(metrics.get("final_review_ms", 0.0)) + float(decide_ms or 0.0)
+        metrics["final_review_tokens"] = int(metrics.get("final_review_tokens", 0)) + fr_tok
     accomplished = bool(getattr(dec, "request_accomplished", False)) or str(
         getattr(dec, "action", "") or ""
     ).strip().upper() == "DONE"
     action = direct_action_from_decision(dec)
+    if (
+        is_final_review
+        and action is not None
+        and action.action == ActionType.OPEN_APP
+        and state.installed_apps
+        and (not action.bundle_name or action.bundle_name not in state.installed_apps)
+    ):
+        resolved_b = (
+            resolve_target_app_bundle(
+                agent.driver,
+                action.bundle_name or "",
+                state.installed_apps,
+                allow_device_scan=False,
+            )
+            if action.bundle_name
+            else None
+        )
+        if resolved_b:
+            action.bundle_name = resolved_b
+        else:
+            metrics["llm_manager_calls"] = int(metrics.get("llm_manager_calls", 0)) + 1
+            t_fb = time.perf_counter()
+            try:
+                dec, decide_ms, server_ms, shot_path = run_manager_turn(
+                    agent,
+                    state=state,
+                    screen=screen,
+                    step_num=step_num,
+                    shot_path=shot_path,
+                    obs_ms=obs_ms,
+                    escalation_note=escalation_note,
+                    checklist_mode=True,
+                    checklist_text=checklist_text,
+                    final_review_mode=False,
+                )
+            except Exception as exc:
+                fail_ms = (time.perf_counter() - t_fb) * 1000.0
+                metrics["llm_ms"] = float(metrics.get("llm_ms", 0.0)) + fail_ms
+                metrics["manager_error_ms"] = float(metrics.get("manager_error_ms", 0.0)) + fail_ms
+                emit_event(agent, ErrorEvent(step=step_num, scope="manager", error=str(exc)[:200]))
+                return ChecklistManagerResult(finished=True, success=False, stop_reason="manager_error")
+            metrics["llm_ms"] = float(metrics.get("llm_ms", 0.0)) + float(decide_ms or 0.0)
+            accomplished = bool(getattr(dec, "request_accomplished", False)) or str(
+                getattr(dec, "action", "") or ""
+            ).strip().upper() == "DONE"
+            action = direct_action_from_decision(dec)
     blocked_skip, block_reason, src_app, src_bundle = check_premature_copy_skip(
         agent, state=state, screen=screen, action=action, accomplished=accomplished
     )
@@ -210,6 +376,33 @@ def manager_turn_checklist(
                         evidence=front.tick_evidence,
                     ),
                 )
+        elif (
+            action.action == ActionType.TAP
+            and direct_trace.executed
+            and not direct_trace.error
+        ):
+            front = next((it for it in state.steps_plan if it.status not in {"done", "skipped"}), None)
+            if front is not None:
+                matched_q = _match_manager_direct_tap_item(
+                    front, screen, action.target_index, direct_trace.target_label
+                )
+                if matched_q:
+                    front.status = "done"
+                    front.ticked_at_step = step_num
+                    front.tick_evidence = f"manager_direct_tap:{matched_q[:24]}"
+                    state.pending_input_text = None
+                    metrics["items_ticked_by_manager_tap"] = int(
+                        metrics.get("items_ticked_by_manager_tap", 0)
+                    ) + 1
+                    emit_event(
+                        agent,
+                        ChecklistItemTickedEvent(
+                            step=step_num,
+                            item_id=front.id,
+                            rule_type="manager_direct_tap",
+                            evidence=front.tick_evidence,
+                        ),
+                    )
         return ChecklistManagerResult(acted=True, updated=bool(info.get("changed")))
     return ChecklistManagerResult(updated=bool(info.get("changed")))
 
@@ -368,6 +561,14 @@ def run_llm_rescue_for_gated_item(
         if decision.abstain_reason == "executor_done_refused" and _try_advance_on_executor_done(
             agent, state=state, item=item, step_num=step_num
         ):
+            metrics["executor_done_ms"] = (
+                float(metrics.get("executor_done_ms", 0.0)) + float(decision.latency_ms or 0.0)
+            )
+            metrics["executor_done_tokens"] = (
+                int(metrics.get("executor_done_tokens", 0))
+                + int(decision.llm_input_tokens)
+                + int(decision.llm_output_tokens)
+            )
             return False
         fail_reason = str(decision.error or decision.abstain_reason or "executor_abstain")
         metrics["executor_fallback_failures"] = int(metrics.get("executor_fallback_failures", 0)) + 1
@@ -632,6 +833,36 @@ def run_checklist_executor_turn(
     action = decision.action
     if decision.abstain or action is None:
         escalation_reason = decision.abstain_reason or ("jev_error" if decision.error else "no_action")
+    if escalation_reason is None and action is not None and decision.backend == "jev":
+        if _is_unrelated_tap_for_input(current, input_text, action, screen):
+            chosen_el = screen.find_by_index(action.target_index) if action.target_index is not None else None
+            chosen_label = chosen_el.to_jev_label(max_text_len=18) if chosen_el is not None else ""
+            emit_event(
+                agent,
+                MismatchBlockedEvent(
+                    step=step_num,
+                    item_id=current.id,
+                    chosen_index=action.target_index,
+                    chosen_label=chosen_label,
+                    matched_candidates=0,
+                ),
+            )
+            escalation_reason = "input_target_mismatch"
+    if escalation_reason is None and action is not None and decision.backend == "jev":
+        if _is_unnamed_target_for_literal(current, action, screen):
+            chosen_el = screen.find_by_index(action.target_index) if action.target_index is not None else None
+            chosen_label = chosen_el.to_jev_label(max_text_len=18) if chosen_el is not None else ""
+            emit_event(
+                agent,
+                MismatchBlockedEvent(
+                    step=step_num,
+                    item_id=current.id,
+                    chosen_index=action.target_index,
+                    chosen_label=chosen_label,
+                    matched_candidates=0,
+                ),
+            )
+            escalation_reason = "unnamed_target_for_literal"
     if escalation_reason is None and action is not None and decision.backend == "jev":
         mismatch, matched_indices = evaluate_mismatch(current, decision, screen)
         if mismatch:

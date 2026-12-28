@@ -81,6 +81,7 @@ class LLMClient(Protocol):
         checklist_mode: bool = False,
         checklist_text: str = "",
         escalation_note: str = "",
+        final_review_mode: bool = False,
     ) -> LLMDecision:
         ...
 

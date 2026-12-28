@@ -10,6 +10,7 @@ from .manager_schema import (
     PLAN_STEP_KINDS,
     ROLE_OUTPUT_TOKEN_BUDGETS,
     OutputValidationError,
+    build_final_review_tool,
     build_manager_tool,
     extract_valid_screen_indices,
     parse_audit_findings,

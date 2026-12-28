@@ -133,11 +133,11 @@ class TestOrdinalAwareCriteria(unittest.TestCase):
         self.assertIn("[#2]", criteria["3"])
         self.assertTrue(any("[#1]" in v for v in criteria.values()))
 
-    def test_labels_carry_ordinals_without_ordinal_goal(self) -> None:
+    def test_labels_omit_ordinals_without_ordinal_goal(self) -> None:
         screen = _results_screen(body_count=6)
         criteria = build_interactive_criteria(screen, max_items=8, goal="浏览列表", compact=True)
         tagged = [v for v in criteria.values() if "[#" in v]
-        self.assertTrue(tagged)
+        self.assertFalse(tagged)
 
     def test_two_tall_cards_tagged_when_goal_requests_ordinal(self) -> None:
         screen = _results_screen(body_count=2)

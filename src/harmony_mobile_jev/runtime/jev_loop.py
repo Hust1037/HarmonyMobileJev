@@ -120,8 +120,8 @@ def _decide_pure_jev_step(
         "screen": screen.to_jev_state(
             max_elements=jev_max_elements,
             max_text_len=24,
-            priority_indices=None if has_target_q else prio_indices,
-            exclude_indices=(prio_indices | excluded) if has_target_q else (excluded or None),
+            priority_indices=prio_indices or None,
+            exclude_indices=excluded or None,
         ),
     }
     recent = agent._compact_recent_actions_for_jev(

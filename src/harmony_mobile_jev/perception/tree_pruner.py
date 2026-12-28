@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any
 
 from ..core.models import Bounds, UIElement
+from ..core.screen_format import _is_synthetic_element_id
 from .sanitizer import (
     _NOISE_TEXT_VALUES,
     CLICKABLE_HINT_TYPES,
@@ -148,6 +150,8 @@ def make_candidate_dict(
     window_id: str,
     post_seq: int,
     raw_hint: str = "",
+    cand_uid: int = 0,
+    parent_uid: int | None = None,
 ) -> dict[str, Any]:
     return {
         "node_type": node_type,
@@ -165,7 +169,163 @@ def make_candidate_dict(
         "bundle_name": bundle_name,
         "window_id": window_id,
         "_post_seq": post_seq,
+        "_cand_uid": cand_uid,
+        "_parent_uid": parent_uid,
     }
+
+
+_STATE_WIDGET_TYPES = frozenset({
+    "Toggle", "Switch", "Checkbox", "CheckBox", "Radio", "RadioButton",
+    "ToggleButton", "CheckedTextView",
+})
+_INDICATOR_PROTECTED_TYPES = frozenset({
+    "TextInput", "TextArea", "Search", "SearchField", "SearchView",
+    "Checkbox", "CheckBox", "Radio", "RadioButton", "Toggle", "Switch",
+    "ToggleButton", "CheckedTextView",
+})
+_LEAF_ICON_NODE_TYPES = frozenset({
+    "Image", "SymbolGlyph", "Path", "Canvas", "SVG", "ImageAnimator",
+})
+
+
+def _has_leaf_icon_descendant(node: dict[str, Any], *, max_depth: int = 3) -> bool:
+    """Return True if a clickable container wraps a visible graphic/icon leaf (e.g. `+`, back, more)."""
+    def _rec(cur: dict[str, Any], depth: int) -> bool:
+        if depth > max_depth:
+            return False
+        for ch in cur.get("children") or []:
+            if not isinstance(ch, dict):
+                continue
+            attrs = ch.get("attributes") or {}
+            if not _as_bool(attrs.get("visible"), default=True):
+                continue
+            if str(attrs.get("type") or "") in _LEAF_ICON_NODE_TYPES:
+                return True
+            if _rec(ch, depth + 1):
+                return True
+        return False
+
+    return _rec(node, 1)
+
+
+def _collect_descendant_state_flags(
+    node: dict[str, Any],
+    *,
+    max_depth: int = 4,
+) -> tuple[bool, bool]:
+    """Hoist `checked`/`selected` from visible child state widgets inside a single-control container."""
+    hoisted_checked = False
+    hoisted_selected = False
+
+    def _rec(cur: dict[str, Any], depth: int) -> None:
+        nonlocal hoisted_checked, hoisted_selected
+        if depth > max_depth or (hoisted_checked and hoisted_selected):
+            return
+        for ch in cur.get("children") or []:
+            if not isinstance(ch, dict):
+                continue
+            cattrs = ch.get("attributes") or {}
+            if not _as_bool(cattrs.get("visible"), default=True):
+                continue
+            ctype = str(cattrs.get("type") or "")
+            if _as_bool(cattrs.get("checked"), default=False):
+                hoisted_checked = True
+            if _as_bool(cattrs.get("selected"), default=False):
+                hoisted_selected = True
+            ch_interactive = (
+                _as_bool(cattrs.get("clickable"), default=False)
+                or _as_bool(cattrs.get("longClickable"), default=False)
+                or _as_bool(cattrs.get("editable"), default=False)
+                or ctype in EDITABLE_TYPES
+            )
+            if ch_interactive and ctype not in _STATE_WIDGET_TYPES:
+                continue
+            _rec(ch, depth + 1)
+
+    _rec(node, 1)
+    return hoisted_checked, hoisted_selected
+
+
+def filter_unnamed_indicator_clusters(
+    candidates: list[dict[str, Any]],
+    *,
+    screen_w: int,
+    screen_h: int,
+) -> list[dict[str, Any]]:
+    """Drop dense horizontal rows (>=4) of tiny unnamed dot/pagination indicators spaced <=5.5% apart."""
+    if len(candidates) < 4:
+        return candidates
+    max_w = max(24, int(screen_w * 0.08))
+    max_h = max(24, int(screen_h * 0.04))
+    row_tol = max(24, int(screen_h * 0.015))
+    max_dx = max(24, int(screen_w * 0.055))
+
+    dot_indices: list[int] = []
+    for i, c in enumerate(candidates):
+        if (
+            not c.get("clickable")
+            or c.get("editable")
+            or c.get("scrollable")
+            or c.get("checked")
+            or c.get("selected")
+            or str(c.get("node_type") or "") in _INDICATOR_PROTECTED_TYPES
+        ):
+            continue
+        if (
+            str(c.get("raw_text") or "").strip()
+            or str(c.get("raw_desc") or "").strip()
+            or str(c.get("raw_hint") or "").strip()
+        ):
+            continue
+        eid = str(c.get("element_id") or "").strip()
+        if eid and not _is_synthetic_element_id(eid):
+            continue
+        b = c.get("bounds")
+        if b is None or b.width <= 0 or b.height <= 0 or b.width > max_w or b.height > max_h:
+            continue
+        dot_indices.append(i)
+    if len(dot_indices) < 4:
+        return candidates
+
+    # Group by (window_id, vertical center band) then find contiguous x-spacing chains >=4.
+    groups: list[tuple[str, int, list[int]]] = []
+    for idx in sorted(dot_indices, key=lambda i: (str(candidates[i].get("window_id") or ""), candidates[i]["bounds"].center[1])):
+        wid = str(candidates[idx].get("window_id") or "")
+        cy = candidates[idx]["bounds"].center[1]
+        placed = False
+        for g_idx, (g_wid, g_cy, members) in enumerate(groups):
+            if g_wid == wid and abs(cy - g_cy) <= row_tol:
+                members.append(idx)
+                groups[g_idx] = (g_wid, int((g_cy * (len(members) - 1) + cy) / len(members)), members)
+                placed = True
+                break
+        if not placed:
+            groups.append((wid, cy, [idx]))
+
+    dropped: set[int] = set()
+    for _, _, members in groups:
+        if len(members) < 4:
+            continue
+        members_sorted = sorted(members, key=lambda i: candidates[i]["bounds"].center[0])
+        run = [members_sorted[0]]
+        for nxt in members_sorted[1:]:
+            prev_cx = candidates[run[-1]]["bounds"].center[0]
+            nxt_cx = candidates[nxt]["bounds"].center[0]
+            if nxt_cx - prev_cx <= max_dx:
+                run.append(nxt)
+            else:
+                if len(run) >= 4:
+                    dropped.update(run)
+                run = [nxt]
+        if len(run) >= 4:
+            dropped.update(run)
+
+    if not dropped:
+        return candidates
+    kept = [c for i, c in enumerate(candidates) if i not in dropped]
+    if not any(c.get("clickable") or c.get("editable") for c in kept):
+        return candidates
+    return kept
 
 
 def extract_node_info(node: dict[str, Any], attrs: dict[str, Any], *, foreground_bundle: str) -> dict[str, Any]:
@@ -194,6 +354,11 @@ def extract_node_info(node: dict[str, Any], attrs: dict[str, Any], *, foreground
 
     has_children = bool(node.get("children"))
     own_semantic = bool(own_text or desc)
+    interactive_desc_count = _count_interactive_descendants(node, max_count=2) if has_children else 0
+    if not editable and has_children and interactive_desc_count < 2 and (not checked or not selected):
+        h_chk, h_sel = _collect_descendant_state_flags(node)
+        checked = checked or h_chk
+        selected = selected or h_sel
     return {
         "node_type": node_type,
         "clickable": clickable,
@@ -211,10 +376,62 @@ def extract_node_info(node: dict[str, Any], attrs: dict[str, Any], *, foreground
         "has_children": has_children,
         "own_semantic": own_semantic,
         "is_interactive": enabled and (clickable or long_clickable or editable or scrollable),
-        "interactive_desc_count": _count_interactive_descendants(node, max_count=2) if has_children else 0,
+        "interactive_desc_count": interactive_desc_count,
         "has_descendant_text": bool(_collect_descendant_text(node, limit=1) if has_children and not own_semantic else []),
+        "has_leaf_icon_descendant": bool(
+            has_children
+            and not own_semantic
+            and interactive_desc_count == 0
+            and _has_leaf_icon_descendant(node)
+        ),
         "node_bundle": str(attrs.get("bundleName") or foreground_bundle),
     }
+
+
+_PURE_NUMBER_OR_PRICE_RE = re.compile(r"^[\d.,¥￥$€£%+\-/:\s]+$")
+
+
+def _collect_owned_non_interactive_text(node: dict[str, Any], limit: int = 6) -> list[str]:
+    """Collect visible semantic text owned directly by `node` without crossing into interactive children.
+
+    Skips pure numeric/price tokens (e.g. crossed-out original prices like `39.5`) so
+    multi-action cards do not get mislabelled with a stray static price.
+    """
+    texts: list[str] = []
+
+    def _walk(cur: dict[str, Any]) -> None:
+        if len(texts) >= limit:
+            return
+        for ch in cur.get("children") or []:
+            if len(texts) >= limit or not isinstance(ch, dict):
+                return
+            attrs = ch.get("attributes") or {}
+            if not _as_bool(attrs.get("visible"), default=True):
+                continue
+            ntype = str(attrs.get("type") or "")
+            if (
+                _as_bool(attrs.get("clickable"), default=False)
+                or _as_bool(attrs.get("longClickable"), default=False)
+                or _as_bool(attrs.get("editable"), default=False)
+                or ntype in EDITABLE_TYPES
+                or ntype in CLICKABLE_HINT_TYPES
+            ):
+                continue
+            for key in ("text", "description", "hint"):
+                val = (attrs.get(key) or "").strip()
+                if (
+                    val
+                    and val.lower() not in _NOISE_TEXT_VALUES
+                    and not _PURE_NUMBER_OR_PRICE_RE.match(val)
+                    and val not in texts
+                ):
+                    texts.append(val)
+                    if len(texts) >= limit:
+                        return
+            _walk(ch)
+
+    _walk(node)
+    return texts
 
 
 def evaluate_node_emission(
@@ -242,9 +459,34 @@ def evaluate_node_emission(
         if (not editable and not own_semantic and not info["el_id"] and has_children and bounds is not None and interactive_desc_count >= 1)
         else 0.0
     )
+    owned_texts = (
+        _collect_owned_non_interactive_text(node)
+        if (
+            is_interactive
+            and not editable
+            and not info["scrollable"]
+            and not own_semantic
+            and has_children
+            and interactive_desc_count >= 1
+            and bounds is not None
+            and bounds_area_ratio < 0.25
+            and bounds.height <= int(screen_h * 0.16)
+        )
+        else []
+    )
+    is_compound_owner = bool(
+        owned_texts
+        and is_interactive
+        and not editable
+        and not info["scrollable"]
+        and bounds is not None
+        and bounds_area_ratio < 0.25
+        and bounds.height <= int(screen_h * 0.16)
+    )
     is_wrapper_container = bool(
         is_interactive
         and not editable
+        and not is_compound_owner
         and has_children
         and interactive_desc_count >= 1
         and (
@@ -270,6 +512,7 @@ def evaluate_node_emission(
         and not own_semantic
         and node_type not in CLICKABLE_HINT_TYPES
         and node_type not in EDITABLE_TYPES
+        and not ((info["clickable"] or info["long_clickable"]) and node_type == "Image")
     )
 
     effective_text = info["effective_text"]
@@ -277,10 +520,14 @@ def evaluate_node_emission(
     desc = info["desc"]
     if is_interactive and not is_wrapper_container and bounds is not None and has_children:
         if not effective_text and not desc:
-            child_texts = _collect_descendant_text(node, limit=12)
-            if child_texts:
-                effective_text = " | ".join(child_texts)
+            if is_compound_owner:
+                effective_text = " | ".join(owned_texts)
                 hoisted = True
+            else:
+                child_texts = _collect_descendant_text(node, limit=12)
+                if child_texts:
+                    effective_text = " | ".join(child_texts)
+                    hoisted = True
         elif not editable and interactive_desc_count < 2:
             base_blob = f"{effective_text} {desc}".lower()
             extra_texts = [t for t in _collect_descendant_text(node, limit=12) if t.lower() not in base_blob]
@@ -301,6 +548,7 @@ def evaluate_node_emission(
     is_multi_action = (
         has_children
         and not editable
+        and not is_compound_owner
         and hoisted
         and node_type in LAYOUT_CONTAINER_TYPES
         and _count_interactive_descendants(node, max_count=2) >= 2
@@ -335,12 +583,26 @@ def evaluate_candidate_slot(
     node_type = info["node_type"]
     editable = info["editable"]
     is_fullscreen_wrapper = bounds.area >= screen_area * 0.80 and not editable and node_type in LAYOUT_CONTAINER_TYPES
-    is_redundant_icon = inside_clickable_parent and node_type == "Image" and not info["own_text"]
+    is_redundant_icon = (
+        inside_clickable_parent
+        and node_type == "Image"
+        and not info["own_text"]
+        and not info["clickable"]
+        and not info["long_clickable"]
+    )
     has_label = bool(effective_text or info["desc"] or info.get("hint"))
     is_unnamed_scroll_only = (
         info["scrollable"]
         and not (info["clickable"] or info["long_clickable"] or editable)
         and not has_label
+    )
+    is_leaf_icon_button = (
+        (info["clickable"] or info["long_clickable"])
+        and not info["scrollable"]
+        and not editable
+        and info["interactive_desc_count"] == 0
+        and bounds.area < screen_area * 0.04
+        and bool(info.get("has_leaf_icon_descendant"))
     )
     is_unnamed_container_wrapper = (
         info["has_children"]
@@ -348,6 +610,7 @@ def evaluate_candidate_slot(
         and node_type in LAYOUT_CONTAINER_TYPES
         and not has_label
         and not info["el_id"]
+        and not is_leaf_icon_button
     )
     if (
         info["is_interactive"]

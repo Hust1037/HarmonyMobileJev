@@ -295,6 +295,45 @@ def build_manager_tool(
     }
 
 
+def build_final_review_tool(*, allow_tap_xy: bool = False) -> dict[str, Any]:
+    """Build compact native tool schema for final_review verification only."""
+    props: dict[str, Any] = {
+        "reasoning": {"type": "string", "description": "Short verdict (<=30 chars)."},
+        "request_accomplished": {"type": "boolean"},
+        "answer": {"type": "string"},
+        "action": {"type": "string", "enum": list(DECISION_ACTIONS)},
+        "target_index": {"type": ["integer", "null"]},
+        "text": {"type": ["string", "null"]},
+        "submit": {"type": "boolean"},
+        "bundle_name": {"type": ["string", "null"]},
+        "reopen_ids": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {"type": "integer"},
+        },
+    }
+    if allow_tap_xy:
+        props["tap_xy"] = {
+            "type": ["array", "null"],
+            "items": {"type": "integer"},
+            "minItems": 2,
+            "maxItems": 2,
+        }
+    return {
+        "name": "emit_final_review",
+        "description": (
+            "Verify goal completion against Checklist and CurrentScreen; return "
+            "request_accomplished=true with answer, or a corrective action / reopen_ids."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": props,
+            "required": ["reasoning"],
+            "additionalProperties": False,
+        },
+    }
+
+
 def validate_and_sanitize_manager_response(
     parsed: dict[str, Any],
     *,

@@ -563,6 +563,95 @@ class TestUiNormalizer(unittest.TestCase):
         self.assertIn("允许", cw_texts)
         self.assertNotIn("底层被遮", cw_texts)
 
+    def test_compound_clickable_bar_preserves_owned_text_and_clickable_icon_children(self) -> None:
+        tree = {
+            "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2844]"},
+            "children": [
+                {
+                    "attributes": {"type": "Row", "clickable": True, "bounds": "[34,145][1226,305]"},
+                    "children": [
+                        {"attributes": {"type": "Image", "clickable": False, "bounds": "[67,185][148,266]"}, "children": []},
+                        {"attributes": {"type": "Text", "text": "查找地点、公交、地铁", "clickable": False, "bounds": "[181,198][998,253]"}, "children": []},
+                        {"attributes": {"type": "Image", "clickable": True, "bounds": "[998,185][1079,266]"}, "children": []},
+                        {
+                            "attributes": {"type": "Stack", "clickable": False, "bounds": "[1112,185][1193,266]"},
+                            "children": [
+                                {"attributes": {"type": "Image", "clickable": True, "bounds": "[1112,185][1193,266]"}, "children": []},
+                            ],
+                        },
+                    ],
+                },
+                {
+                    # Multi-action card whose only non-interactive child text is a crossed-out price must stay split.
+                    "attributes": {"type": "Stack", "clickable": True, "bounds": "[80,1580][600,1860]"},
+                    "children": [
+                        {"attributes": {"type": "Text", "text": "肯德基套餐", "clickable": True, "bounds": "[260,1600][560,1690]"}, "children": []},
+                        {"attributes": {"type": "Text", "text": "17.4", "clickable": True, "bounds": "[260,1750][380,1820]"}, "children": []},
+                        {"attributes": {"type": "Text", "text": "39.5", "clickable": False, "bounds": "[400,1750][520,1820]"}, "children": []},
+                    ],
+                },
+            ],
+        }
+        scr = normalize_harmony_layout(tree)
+        search_bars = [e for e in scr.elements if e.text == "查找地点、公交、地铁"]
+        self.assertEqual(len(search_bars), 1)
+        self.assertTrue(search_bars[0].clickable)
+        self.assertEqual(search_bars[0].node_type, "Row")
+        icons = [e for e in scr.elements if e.node_type == "Image" and e.clickable]
+        self.assertEqual(len(icons), 2)
+        self.assertTrue(all(ic.parent_index == search_bars[0].index for ic in icons))
+        self.assertFalse(any(e.text == "39.5" and e.clickable for e in scr.elements))
+        self.assertTrue(any(e.text == "肯德基套餐" and e.clickable for e in scr.elements))
+
+    def test_preserves_leaf_icon_button_and_prunes_tabbar_occluded_list_item(self) -> None:
+        tree = {
+            "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2844]"},
+            "children": [
+                {
+                    "attributes": {"type": "Stack", "clickable": True, "hostWindowId": "1", "bounds": "[1098,128][1260,277]"},
+                    "children": [
+                        {"attributes": {"type": "Image", "clickable": False, "hostWindowId": "1", "bounds": "[1125,162][1206,243]"}, "children": []},
+                    ],
+                },
+                {
+                    "attributes": {"type": "Stack", "clickable": True, "hostWindowId": "1", "bounds": "[900,128][1060,277]"},
+                    "children": [
+                        {"attributes": {"type": "Row", "clickable": False, "hostWindowId": "1", "bounds": "[920,162][1040,243]"}, "children": []},
+                    ],
+                },
+                {
+                    "attributes": {"type": "Column", "clickable": True, "hostWindowId": "1", "bounds": "[0,2658][1260,2844]"},
+                    "children": [
+                        {"attributes": {"type": "Text", "text": "被遮挡消息", "clickable": False, "hostWindowId": "1", "bounds": "[270,2701][500,2781]"}, "children": []},
+                    ],
+                },
+                {
+                    "attributes": {"type": "TabBar", "clickable": False, "hostWindowId": "1", "bounds": "[0,2561][1260,2844]"},
+                    "children": [
+                        {"attributes": {"type": "Column", "clickable": True, "hostWindowId": "1", "bounds": "[0,2561][420,2844]"}, "children": [
+                            {"attributes": {"type": "Text", "text": "首页", "clickable": False, "hostWindowId": "1", "bounds": "[160,2690][260,2760]"}, "children": []},
+                        ]},
+                        {"attributes": {"type": "Column", "clickable": True, "hostWindowId": "1", "bounds": "[420,2561][840,2844]"}, "children": [
+                            {"attributes": {"type": "Text", "text": "发现", "clickable": False, "hostWindowId": "1", "bounds": "[580,2690][680,2760]"}, "children": []},
+                        ]},
+                        {"attributes": {"type": "Column", "clickable": True, "hostWindowId": "1", "bounds": "[840,2561][1260,2844]"}, "children": [
+                            {"attributes": {"type": "Text", "text": "我", "clickable": False, "hostWindowId": "1", "bounds": "[1010,2690][1090,2760]"}, "children": []},
+                        ]},
+                    ],
+                },
+            ],
+        }
+        scr = normalize_harmony_layout(tree)
+        # Clickable Stack wrapping an Image icon must survive, empty Stack->Row must not.
+        unnamed_icons = [e for e in scr.elements if e.clickable and not e.text and e.node_type == "Stack"]
+        self.assertEqual(len(unnamed_icons), 1)
+        self.assertEqual(unnamed_icons[0].bounds.left, 1098)
+        # Item hidden behind later TabBar must be pruned; TabBar's own tabs must survive.
+        texts = [e.text for e in scr.elements]
+        self.assertNotIn("被遮挡消息", texts)
+        for tab in ("首页", "发现", "我"):
+            self.assertIn(tab, texts)
+
 
 if __name__ == "__main__":
     unittest.main()

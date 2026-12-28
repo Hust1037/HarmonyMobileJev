@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..cognition.context_manager import format_action_history_for_llm
 from ..cognition.criteria import rank_installed_apps_for_llm, shrink_for_token_budget
 from ..cognition.jev_client import JevClientError
 from ..cognition.llm_client import LLMDecision
@@ -197,16 +198,19 @@ def decide_with_llm(
     checklist_mode: bool = False,
     checklist_text: str = "",
     escalation_note: str = "",
+    final_review_mode: bool = False,
     mutate_memory: bool = True,
 ) -> tuple[AgentAction, LLMDecision]:
     """Build compacted Mobilerun state, invoke System Two LLM, and optionally mutate memory."""
     assert agent.llm is not None
     app_limit = 80 if role == "manager" else 25
     ranked_apps = (
-        rank_installed_apps_for_llm(installed_apps, goal, limit=app_limit) if installed_apps else None
+        rank_installed_apps_for_llm(installed_apps, goal, limit=app_limit)
+        if installed_apps and not final_review_mode
+        else None
     )
     mem_snap = working_memory.snapshot() if working_memory is not None else None
-    if working_memory is not None and working_memory.text_bindings:
+    if not final_review_mode and working_memory is not None and working_memory.text_bindings:
         mem_snap = list(mem_snap or []) + [
             f"[bind]{k}={v}" for k, v in working_memory.text_bindings.items()
         ]
@@ -218,47 +222,52 @@ def decide_with_llm(
         installed_apps=ranked_apps,
         launcher_bundles=agent.LAUNCHER_BUNDLES,
         expected_app_bundles=expected_app_bundles,
-        hybrid_hint=hybrid_hint,
+        hybrid_hint="" if final_review_mode else hybrid_hint,
         working_memory=mem_snap,
         plan_steps=plan_steps,
         role=role,
-        session_summary=session_summary or agent._active_session_summary,
+        session_summary="" if final_review_mode else (session_summary or agent._active_session_summary),
+    )
+    review_actions = (
+        format_action_history_for_llm(steps, limit=min(len(steps), 30), current_screen=screen)
+        if final_review_mode and len(steps) > 5
+        else mob_state.action_history
     )
     kwargs: dict[str, Any] = {
         "mode": mob_state.mode,
         "goal": mob_state.goal,
         "screen_state": mob_state.screen_state,
-        "recent_actions": mob_state.action_history,
-        "installed_apps": mob_state.installed_apps,
+        "recent_actions": review_actions,
+        "installed_apps": None if final_review_mode else mob_state.installed_apps,
         "screenshot_path": Path(shot_path) if shot_path else None,
-        "hybrid_hint": mob_state.hybrid_hint,
+        "hybrid_hint": "" if final_review_mode else mob_state.hybrid_hint,
     }
     accepts_var_kw = agent._llm_accepts_var_kw
     params = agent._llm_decide_param_names
     if working_memory is not None and (accepts_var_kw or "working_memory" in params):
         kwargs["working_memory"] = mob_state.working_memory
-    if mob_state.plan_steps is not None and (accepts_var_kw or "plan_steps" in params):
+    if not final_review_mode and mob_state.plan_steps is not None and (accepts_var_kw or "plan_steps" in params):
         kwargs["plan_steps"] = mob_state.plan_steps
     if accepts_var_kw or "force_vision" in params:
         kwargs["force_vision"] = force_vision
     if accepts_var_kw or "role" in params:
         kwargs["role"] = mob_state.role
-    if mob_state.app_hints and (accepts_var_kw or "app_hints" in params):
+    if not final_review_mode and mob_state.app_hints and (accepts_var_kw or "app_hints" in params):
         kwargs["app_hints"] = mob_state.app_hints
-    if mob_state.session_summary and (accepts_var_kw or "session_summary" in params):
+    if not final_review_mode and mob_state.session_summary and (accepts_var_kw or "session_summary" in params):
         kwargs["session_summary"] = mob_state.session_summary
     if accepts_var_kw or "max_context_chars" in params:
         kwargs["max_context_chars"] = agent.context_manager.max_prompt_chars
     if manager_protocol and (accepts_var_kw or "manager_protocol" in params):
         kwargs["manager_protocol"] = True
-        kwargs["plan_text"] = plan_text
-        kwargs["progress_summary"] = progress_summary
-        kwargs["current_subgoal"] = current_subgoal
+        kwargs["plan_text"] = "" if final_review_mode else plan_text
+        kwargs["progress_summary"] = "" if final_review_mode else progress_summary
+        kwargs["current_subgoal"] = "" if final_review_mode else current_subgoal
         kwargs["device_date"] = device_date
-        kwargs["previous_screen_state"] = previous_screen_state
-        kwargs["error_history"] = error_history or []
+        kwargs["previous_screen_state"] = "" if final_review_mode else previous_screen_state
+        kwargs["error_history"] = [] if final_review_mode else (error_history or [])
         kwargs["pending_user_messages"] = pending_user_messages or []
-        kwargs["backend_note"] = backend_note
+        kwargs["backend_note"] = "" if final_review_mode else backend_note
         if checklist_mode or checklist_text or escalation_note:
             if accepts_var_kw or "checklist_mode" in params:
                 kwargs["checklist_mode"] = bool(checklist_mode)
@@ -266,6 +275,8 @@ def decide_with_llm(
                 kwargs["checklist_text"] = checklist_text
             if accepts_var_kw or "escalation_note" in params:
                 kwargs["escalation_note"] = escalation_note
+        if final_review_mode and (accepts_var_kw or "final_review_mode" in params):
+            kwargs["final_review_mode"] = True
 
     dec = agent.llm.decide(**kwargs)
     if mutate_memory and working_memory is not None:

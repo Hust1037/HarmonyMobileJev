@@ -252,6 +252,7 @@ class GenerativeLLMClient:
         checklist_mode: bool = False,
         checklist_text: str = "",
         escalation_note: str = "",
+        final_review_mode: bool = False,
     ) -> LLMDecision:
         if manager_protocol:
             return self._decide_manager(
@@ -277,6 +278,7 @@ class GenerativeLLMClient:
                 checklist_mode=checklist_mode,
                 checklist_text=checklist_text,
                 escalation_note=escalation_note,
+                final_review_mode=final_review_mode,
             )
 
         has_plan = bool(plan_steps)

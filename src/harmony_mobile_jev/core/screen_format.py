@@ -84,6 +84,32 @@ def _duplicate_interactive_labels(screen: NormalizedScreen) -> set[str]:
     return {lbl for lbl, cnt in counts.items() if cnt >= 2}
 
 
+def _is_bottom_nav_item(screen: NormalizedScreen, el: UIElement) -> bool:
+    """True only when `el` sits inside a real horizontal bottom-nav row (>=3 narrow clickable peers)."""
+    if (
+        not el.clickable
+        or el.editable
+        or screen.screen_height <= 0
+        or screen.screen_width <= 0
+        or el.bounds.bottom < int(screen.screen_height * 0.86)
+        or el.bounds.width >= int(screen.screen_width * 0.45)
+    ):
+        return False
+    el_cy = el.bounds.center[1]
+    row_tol = max(45, el.bounds.height)
+    peers = sum(
+        1
+        for other in screen.elements
+        if other.index != el.index
+        and other.clickable
+        and not other.editable
+        and other.bounds.bottom >= int(screen.screen_height * 0.86)
+        and other.bounds.width < int(screen.screen_width * 0.45)
+        and abs(other.bounds.center[1] - el_cy) <= row_tol
+    )
+    return peers >= 2
+
+
 def element_zone_tag(
     screen: NormalizedScreen,
     el: UIElement,
@@ -132,7 +158,7 @@ def element_zone_tag(
             if slot_tag:
                 return f"[tab {slot_tag}]"
             return f"[tab @{x_pct}%]" if is_dup else "[tab]"
-        if el.clickable and not el.editable and el.bounds.bottom >= int(screen.screen_height * 0.86):
+        if _is_bottom_nav_item(screen, el):
             if slot_tag:
                 return f"[nav {slot_tag}]"
             return f"[nav @{x_pct}%]" if need_spatial else "[nav]"
@@ -143,7 +169,7 @@ def element_zone_tag(
         if need_spatial:
             return f"@{x_pct}%,{y_pct}%,tab({slot_tag})" if slot_tag else f"@{x_pct}%,{y_pct}%,tab"
         return f"@{y_pct}%,tab"
-    if el.clickable and not el.editable and el.bounds.bottom >= int(screen.screen_height * 0.86):
+    if _is_bottom_nav_item(screen, el):
         if need_spatial:
             return f"@{x_pct}%,{y_pct}%,nav({slot_tag})" if slot_tag else f"@{x_pct}%,{y_pct}%,nav"
         return f"@{y_pct}%,nav"
@@ -212,9 +238,49 @@ def infer_borrowed_text_map(screen: NormalizedScreen) -> dict[int, str]:
 
     interactive_all = [el for el in screen.elements if el.clickable or el.editable]
     screen_h = screen.screen_height or 2400
+    screen_w = screen.screen_width or 1080
+    screen_area = max(1, screen_w * screen_h)
     gap_tol = max(48, int(screen_h * 0.045))
     out: dict[int, str] = {}
+
+    # Pass 1 (Mobilerun-style): borrow non-interactive descendant text via real `parent_index` hierarchy.
+    by_idx = {el.index: el for el in screen.elements}
+    if any(el.parent_index is not None for el in screen.elements):
+        unlabelled_ids = {el.index for el in unlabelled}
+        hier_snippets: dict[int, list[str]] = {}
+        for txt_el in screen.elements:
+            if txt_el.clickable or txt_el.editable or txt_el.parent_index is None:
+                continue
+            val = " ".join((txt_el.text or txt_el.description or "").split())[:20]
+            if not val or _SYNTHETIC_ARKUI_ID_RE.match(val):
+                continue
+            cur_pid = txt_el.parent_index
+            visited = {txt_el.index}
+            while cur_pid is not None and cur_pid not in visited:
+                visited.add(cur_pid)
+                anc = by_idx.get(cur_pid)
+                if anc is None:
+                    break
+                if anc.clickable or anc.editable:
+                    if (
+                        anc.index in unlabelled_ids
+                        and not anc.editable
+                        and anc.bounds.area <= int(screen_area * 0.35)
+                        and (not anc.window_id or not txt_el.window_id or anc.window_id == txt_el.window_id)
+                    ):
+                        bucket = hier_snippets.setdefault(anc.index, [])
+                        if val not in bucket and len(bucket) < 2:
+                            bucket.append(val)
+                    break
+                cur_pid = anc.parent_index
+        for oid, snippets in hier_snippets.items():
+            if snippets:
+                out[oid] = " ".join(snippets)[:24]
+
+    # Pass 2: geometric proximity fallback for flat payloads or unnamed sibling cards.
     for target in unlabelled:
+        if target.index in out:
+            continue
         tb = target.bounds
         tcx, tcy = tb.center
         matches: list[tuple[tuple[int, int, int, int], str]] = []
@@ -420,11 +486,16 @@ def _extract_jev_page_landmarks(screen: NormalizedScreen) -> str:
                 field_labels.append(raw)
             continue
         if (el.clickable or el.selected) and len(nav_labels) < 6:
+            w = screen.screen_width or 1080
             is_nav = (
                 is_horizontal_tab_like(screen, el)
                 or el.selected
-                or (h > 0 and el.bounds.bottom >= int(h * 0.86))
-                or (h > 0 and el.bounds.top <= int(h * 0.14))
+                or _is_bottom_nav_item(screen, el)
+                or (
+                    h > 0
+                    and el.bounds.top <= int(h * 0.14)
+                    and el.bounds.width < int(w * 0.45)
+                )
             )
             if is_nav:
                 tag = f"*{raw}" if el.selected else raw
@@ -438,6 +509,202 @@ def _extract_jev_page_landmarks(screen: NormalizedScreen) -> str:
     return " | ".join(bits)
 
 
+def compute_jev_row_layout(
+    screen: NormalizedScreen,
+    elements: list[UIElement] | None = None,
+) -> tuple[list[list[UIElement]], dict[int, str], dict[int, tuple[int, int]]]:
+    """Group elements into visual horizontal rows and assign generic regions (`Top`/`Body`/`BottomNav`)."""
+    pool = elements if elements is not None else screen.elements
+    h = screen.screen_height or 2400
+    row_tol = max(24, int(h * 0.02))
+    rows: list[tuple[int, list[UIElement]]] = []
+    for el in sorted(pool, key=lambda e: (e.bounds.center[1], e.bounds.center[0])):
+        cy = el.bounds.center[1]
+        placed = False
+        for r_idx, (r_cy, members) in enumerate(rows):
+            if abs(cy - r_cy) <= row_tol:
+                members.append(el)
+                rows[r_idx] = (int((r_cy * (len(members) - 1) + cy) / len(members)), members)
+                placed = True
+                break
+        if not placed:
+            rows.append((cy, [el]))
+
+    ordered_rows: list[list[UIElement]] = []
+    regions: dict[int, str] = {}
+    row_pos: dict[int, tuple[int, int]] = {}
+    for r_cy, members in rows:
+        members.sort(key=lambda e: (e.bounds.center[0], e.index))
+        ordered_rows.append(members)
+        y_pct = int(round(r_cy * 100.0 / max(1, h)))
+        interactive_n = sum(1 for m in members if m.clickable or m.editable)
+        if y_pct >= 86 and interactive_n >= 3:
+            region = "BottomNav"
+        elif y_pct <= 15:
+            region = "Top"
+        else:
+            region = "Body"
+        rlen = len(members)
+        for pos, m in enumerate(members):
+            regions[m.index] = region
+            row_pos[m.index] = (pos, rlen)
+    return ordered_rows, regions, row_pos
+
+
+def compute_jev_row_anchors(
+    ordered_rows: list[list[UIElement]],
+    *,
+    max_len: int = 12,
+) -> dict[int, str]:
+    """Map unnamed controls to their nearest labelled sibling text in the same visual row."""
+    from .screen import compact_pipe_text
+
+    anchors: dict[int, str] = {}
+    for row in ordered_rows:
+        if len(row) < 2:
+            continue
+        labelled_peers: list[tuple[int, str]] = []
+        for m in row:
+            raw = (m.text or m.hint or m.description or "").strip()
+            if not raw or _SYNTHETIC_ARKUI_ID_RE.match(raw):
+                continue
+            clean = compact_pipe_text(
+                _PUA_GLYPH_RE.sub("", raw).strip(" ,，|/·•"), max_len=max_len
+            )
+            if clean and clean not in {"(icon)", "(unnamed)"}:
+                labelled_peers.append((m.bounds.center[0], clean))
+        if not labelled_peers:
+            continue
+        for m in row:
+            raw_m = _PUA_GLYPH_RE.sub("", (m.text or m.hint or m.description or "")).strip(
+                " ,，|/·•"
+            )
+            if raw_m and not _SYNTHETIC_ARKUI_ID_RE.match(raw_m):
+                continue
+            mcx = m.bounds.center[0]
+            _, nearest = min(labelled_peers, key=lambda pair: abs(pair[0] - mcx))
+            anchors[m.index] = nearest
+    return anchors
+
+
+def compute_jev_row_unnamed_slots(
+    ordered_rows: list[list[UIElement]],
+) -> dict[int, tuple[int, int]]:
+    """Assign 1-based left-to-right `(pos, count)` when >=2 unnamed controls share one row."""
+    slots: dict[int, tuple[int, int]] = {}
+    for row in ordered_rows:
+        unnamed = []
+        for m in row:
+            if not (m.clickable or m.editable):
+                continue
+            raw_m = _PUA_GLYPH_RE.sub("", (m.text or m.hint or m.description or "")).strip(
+                " ,，|/·•"
+            )
+            if raw_m and not _SYNTHETIC_ARKUI_ID_RE.match(raw_m):
+                continue
+            unnamed.append(m)
+        if len(unnamed) >= 2:
+            unnamed.sort(key=lambda m: (m.bounds.center[0], m.index))
+            total = len(unnamed)
+            for pos, m in enumerate(unnamed, start=1):
+                slots[m.index] = (pos, total)
+    return slots
+
+
+def jev_region_slot_tag(
+    screen: NormalizedScreen,
+    el: UIElement,
+    *,
+    label: str = "",
+    regions: dict[int, str] | None = None,
+    row_pos: dict[int, tuple[int, int]] | None = None,
+    dup_labels: set[str] | None = None,
+    row_anchors: dict[int, str] | None = None,
+    row_unnamed_slots: dict[int, tuple[int, int]] | None = None,
+) -> str:
+    """Return a concise semantic region/role tag aligned with structured `format_jev_state`.
+
+    Emits tags only where they add disambiguation: top-left icons, `Top`/`BottomNav`
+    regions, multi-element horizontal rows (`left`/`right`), unnamed icons (with
+    same-row anchor text and `pos/total` when >=2 unnamed icons share a row), and
+    duplicate labels stacked across rows. Unique single-column labelled `Body` rows
+    stay clean without noisy `[Body wide]`.
+    """
+    w = screen.screen_width or 1080
+    h = screen.screen_height or 2400
+    if regions is None or row_pos is None:
+        ordered_rows, regions, row_pos = compute_jev_row_layout(screen)
+        if row_anchors is None:
+            row_anchors = compute_jev_row_anchors(ordered_rows)
+        if row_unnamed_slots is None:
+            row_unnamed_slots = compute_jev_row_unnamed_slots(ordered_rows)
+    region = regions.get(el.index, "Body")
+    _, rlen = row_pos.get(el.index, (0, 1))
+    cx, cy = el.bounds.center
+    x_pct = int(round(cx * 100.0 / max(1, w)))
+    y_pct = int(round(cy * 100.0 / max(1, h)))
+    is_unnamed = label in {"(icon)", "(unnamed)"} or label.endswith(":(icon)")
+    row_anchor = (row_anchors or {}).get(el.index, "") if is_unnamed else ""
+    uslot = (row_unnamed_slots or {}).get(el.index) if is_unnamed else None
+    uslot_txt = f" {uslot[0]}/{uslot[1]}" if uslot is not None else ""
+    if is_unnamed and x_pct < 18 and y_pct < 14 and el.clickable and not el.editable:
+        head = f"Top left icon{uslot_txt}"
+        return f"[{head}, row:{row_anchor}]" if row_anchor else f"[{head}]"
+    raw_lbl = _PUA_GLYPH_RE.sub("", (el.text or el.hint or el.description)).strip(" ,，|/·•")
+    is_dup = bool(dup_labels and raw_lbl and raw_lbl.lower() in dup_labels)
+    if region == "Body" and rlen < 2 and not is_unnamed and not is_dup:
+        return ""
+    bits = [region]
+    has_side = False
+    if region != "BottomNav" and (rlen >= 2 or is_unnamed):
+        if x_pct <= 35:
+            bits.append("left")
+            has_side = True
+        elif x_pct >= 65:
+            bits.append("right")
+            has_side = True
+    if region == "Body" and is_dup and not is_unnamed and not has_side:
+        if y_pct <= 40:
+            bits.append("upper")
+        elif y_pct >= 65:
+            bits.append("lower")
+        else:
+            bits.append("mid")
+    if is_unnamed:
+        bits.append("icon")
+    tag_body = " ".join(bits) + uslot_txt
+    if row_anchor:
+        return f"[{tag_body}, row:{row_anchor}]"
+    return f"[{tag_body}]"
+
+
+def _jev_inline_role_suffix(
+    screen: NormalizedScreen,
+    el: UIElement,
+    lbl: str,
+    *,
+    allow_wide: bool = True,
+) -> str:
+    w = screen.screen_width or 1080
+    h = screen.screen_height or 2400
+    cx, cy = el.bounds.center
+    x_pct = int(round(cx * 100.0 / max(1, w)))
+    y_pct = int(round(cy * 100.0 / max(1, h)))
+    is_unnamed = lbl in {"(icon)", "(unnamed)"} or lbl.endswith(":(icon)")
+    tags: list[str] = []
+    if is_unnamed and x_pct < 18 and y_pct < 14 and el.clickable and not el.editable:
+        tags.append("top-left icon")
+    elif (
+        allow_wide
+        and el.clickable
+        and not el.editable
+        and el.bounds.width >= int(w * 0.55)
+        and el.bounds.height <= int(h * 0.12)
+    ):
+        tags.append("wide")
+    return f" ({', '.join(tags)})" if tags else ""
+
+
 def format_jev_state(
     screen: NormalizedScreen,
     *,
@@ -446,7 +713,7 @@ def format_jev_state(
     priority_indices: set[int] | list[int] | None = None,
     exclude_indices: set[int] | list[int] | None = None,
 ) -> str:
-    """Ultra-compact single-pass screen summary for Jev `/v1/systemone`."""
+    """Structured region+row screen summary for Jev `/v1/systemone` (Top / Body / BottomNav)."""
     from .screen import compact_pipe_text
 
     header = f"App: {screen.foreground_bundle or 'unknown'}"
@@ -524,17 +791,61 @@ def format_jev_state(
         if el.text or el.hint or el.description or el.element_id or el.index in borrowed_map:
             _add(el)
 
-    chosen.sort(key=lambda el: el.index)
-    dup_labels = _duplicate_interactive_labels(screen)
+    w_scr = screen.screen_width or 1080
+    h_scr = screen.screen_height or 2400
+    wide_count = sum(
+        1
+        for el in chosen
+        if el.clickable
+        and not el.editable
+        and el.bounds.width >= int(w_scr * 0.55)
+        and el.bounds.height <= int(h_scr * 0.12)
+    )
+    allow_wide = wide_count <= 3
+    ordered_rows, regions, _ = compute_jev_row_layout(screen, chosen)
+    section_rows: dict[str, list[tuple[list[UIElement], str]]] = {
+        "Top": [],
+        "Body": [],
+        "BottomNav": [],
+    }
+    for row in ordered_rows:
+        region = regions.get(row[0].index, "Body")
+        tokens: list[str] = []
+        for el in row:
+            lbl = apply_borrowed_jev_label(
+                el.to_jev_label(max_text_len=max_text_len), el, borrowed_map
+            )
+            tag = "|in" if el.editable else ""
+            parent_ref = (
+                f" in:#{el.parent_index}"
+                if el.parent_index is not None and el.parent_index in chosen_ids
+                else ""
+            )
+            role_suffix = _jev_inline_role_suffix(screen, el, lbl, allow_wide=allow_wide)
+            tokens.append(f"[{el.index}{tag}]{parent_ref} {lbl}{role_suffix}")
+        section_rows.setdefault(region, []).append((row, " | ".join(tokens)))
+
+    non_empty = [sec for sec in ("Top", "Body", "BottomNav") if section_rows.get(sec)]
+    show_headers = len(non_empty) >= 2 or len(chosen) >= 8
     lines = [header]
-    for el in chosen:
-        lbl = apply_borrowed_jev_label(
-            el.to_jev_label(max_text_len=max_text_len), el, borrowed_map
-        )
-        tag = "|in" if el.editable else ""
-        zone_tag = element_zone_tag(screen, el, dup_labels=dup_labels)
-        zone_suffix = f" {zone_tag}" if zone_tag else ""
-        lines.append(f"[{el.index}{tag}] {lbl}{zone_suffix}")
+    indent = "  " if show_headers else ""
+    for sec in non_empty:
+        if show_headers:
+            lines.append(f"[{sec}]")
+        sec_items = section_rows[sec]
+        gaps: list[int] = []
+        if rich_context and len(sec_items) >= 3:
+            for idx_r in range(1, len(sec_items)):
+                prev_bot = max(m.bounds.bottom for m in sec_items[idx_r - 1][0])
+                cur_top = min(m.bounds.top for m in sec_items[idx_r][0])
+                gaps.append(cur_top - prev_bot)
+        pos_gaps = sorted(g for g in gaps if g > 0)
+        median_gap = pos_gaps[len(pos_gaps) // 2] if pos_gaps else 0
+        gap_threshold = max(24, int(h_scr * 0.035), int(median_gap * 1.8))
+        for idx_r, (_, rline) in enumerate(sec_items):
+            if gaps and idx_r > 0 and gaps[idx_r - 1] >= gap_threshold:
+                lines.append(f"{indent}---")
+            lines.append(f"{indent}{rline}")
     return "\n".join(lines)
 
 

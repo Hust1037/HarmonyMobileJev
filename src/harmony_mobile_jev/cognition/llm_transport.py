@@ -15,11 +15,17 @@ _logger = logging.getLogger(__name__)
 from .llm_types import LLMClientError, LLMDecision, build_ssl_context, extract_json_object
 from .output_schema import (
     OutputValidationError,
+    build_final_review_tool,
     build_manager_tool,
     extract_valid_screen_indices,
     validate_and_sanitize_manager_response,
 )
-from .prompts import _build_manager_system_prompt, _build_manager_user_prompt
+from .prompts import (
+    _build_final_review_system_prompt,
+    _build_final_review_user_prompt,
+    _build_manager_system_prompt,
+    _build_manager_user_prompt,
+)
 
 
 def post_json_with_retry(
@@ -259,31 +265,44 @@ def run_manager_decision(client: Any, kwargs: dict[str, Any]) -> LLMDecision:
     mode = kwargs["mode"]
     screen_state = kwargs["screen_state"]
     checklist_mode = bool(kwargs.get("checklist_mode", False))
-    sys_prompt = _build_manager_system_prompt(
-        mode,
-        backend_note=kwargs.get("backend_note", ""),
-        checklist_mode=checklist_mode,
-    )
-    user_prompt = _build_manager_user_prompt(
-        goal=kwargs["goal"],
-        screen_state=screen_state,
-        recent_actions=kwargs["recent_actions"],
-        installed_apps=kwargs.get("installed_apps"),
-        plan_text=kwargs.get("plan_text", ""),
-        current_subgoal=kwargs.get("current_subgoal", ""),
-        progress_summary=kwargs.get("progress_summary", ""),
-        working_memory=kwargs.get("working_memory"),
-        app_hints=kwargs.get("app_hints"),
-        session_summary=kwargs.get("session_summary", ""),
-        device_date=kwargs.get("device_date", ""),
-        previous_screen_state=kwargs.get("previous_screen_state", ""),
-        error_history=kwargs.get("error_history"),
-        pending_messages=kwargs.get("pending_user_messages"),
-        backend_note=kwargs.get("backend_note", ""),
-        max_context_chars=kwargs.get("max_context_chars"),
-        checklist_text=kwargs.get("checklist_text", ""),
-        escalation_note=kwargs.get("escalation_note", ""),
-    )
+    final_review_mode = bool(kwargs.get("final_review_mode", False))
+    if final_review_mode:
+        sys_prompt = _build_final_review_system_prompt()
+        user_prompt = _build_final_review_user_prompt(
+            goal=kwargs["goal"],
+            screen_state=screen_state,
+            recent_actions=kwargs["recent_actions"],
+            checklist_text=kwargs.get("checklist_text", ""),
+            working_memory=kwargs.get("working_memory"),
+            device_date=kwargs.get("device_date", ""),
+            max_context_chars=kwargs.get("max_context_chars"),
+        )
+    else:
+        sys_prompt = _build_manager_system_prompt(
+            mode,
+            backend_note=kwargs.get("backend_note", ""),
+            checklist_mode=checklist_mode,
+        )
+        user_prompt = _build_manager_user_prompt(
+            goal=kwargs["goal"],
+            screen_state=screen_state,
+            recent_actions=kwargs["recent_actions"],
+            installed_apps=kwargs.get("installed_apps"),
+            plan_text=kwargs.get("plan_text", ""),
+            current_subgoal=kwargs.get("current_subgoal", ""),
+            progress_summary=kwargs.get("progress_summary", ""),
+            working_memory=kwargs.get("working_memory"),
+            app_hints=kwargs.get("app_hints"),
+            session_summary=kwargs.get("session_summary", ""),
+            device_date=kwargs.get("device_date", ""),
+            previous_screen_state=kwargs.get("previous_screen_state", ""),
+            error_history=kwargs.get("error_history"),
+            pending_messages=kwargs.get("pending_user_messages"),
+            backend_note=kwargs.get("backend_note", ""),
+            max_context_chars=kwargs.get("max_context_chars"),
+            checklist_text=kwargs.get("checklist_text", ""),
+            escalation_note=kwargs.get("escalation_note", ""),
+        )
     valid_indices = extract_valid_screen_indices(screen_state)
     img_b64, media_type, use_vision, user_prompt = client._prepare_vision(
         screen_state=screen_state,
@@ -292,7 +311,12 @@ def run_manager_decision(client: Any, kwargs: dict[str, Any]) -> LLMDecision:
         force_vision=bool(kwargs.get("force_vision", False)),
         allow_fallback_xy_only_with_vision=False,
     )
-    tool_spec = build_manager_tool(checklist_mode=checklist_mode, allow_tap_xy=bool(use_vision))
+    tool_spec = (
+        build_final_review_tool(allow_tap_xy=bool(use_vision))
+        if final_review_mode
+        else build_manager_tool(checklist_mode=checklist_mode, allow_tap_xy=bool(use_vision))
+    )
+    max_tokens = 900 if final_review_mode else 8092
     prev_budget = getattr(client, "_active_call_budget", None)
     mgr_timeout = min(float(getattr(client, "timeout_sec", 45.0) or 45.0), 25.0)
     client._active_call_budget = (mgr_timeout, 2, time.monotonic() + 45.0)
@@ -303,7 +327,7 @@ def run_manager_decision(client: Any, kwargs: dict[str, Any]) -> LLMDecision:
             user_prompt=user_prompt,
             img_b64=img_b64,
             media_type=media_type,
-            max_tokens=8092,
+            max_tokens=max_tokens,
             tool_spec=tool_spec,
             validator=lambda parsed: validate_and_sanitize_manager_response(
                 parsed,

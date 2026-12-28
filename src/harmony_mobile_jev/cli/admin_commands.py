@@ -253,6 +253,22 @@ def cmd_dump(args: argparse.Namespace) -> int:
     fg_b, fg_a = driver.get_foreground_app()
     raw = driver.dump_layout()
     screen = normalize_harmony_layout(raw, foreground_bundle=fg_b, foreground_ability=fg_a)
+    if getattr(args, "jev", False):
+        from ..cognition.criteria_ranking import build_jev_candidates, resolve_jev_max_elements
+
+        cands = build_jev_candidates(screen, goal=getattr(args, "goal", "") or "")
+        print("=== state['screen'] ===")
+        print(
+            screen.to_jev_state(
+                max_elements=resolve_jev_max_elements(),
+                max_text_len=24,
+                priority_indices={int(k) for k in cands},
+            )
+        )
+        print("\n=== interactive_criteria ===")
+        for k, v in cands.items():
+            print(f"  {k}: {v}")
+        return 0
     print(screen.to_prompt_state())
     if screen.sanitizer_alerts:
         print("\n[L1 反注入清洗告警]")

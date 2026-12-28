@@ -233,10 +233,17 @@ class HarmonyMobileJevAgent:
         self,
         bundle_name: str,
         ability_name: str = "EntryAbility",
+        *,
+        focus: str | None = None,
+        time_budget_sec: float | None = None,
     ) -> RunResult:
         try:
             return run_security_audit_loop(
-                self, bundle_name=bundle_name, ability_name=ability_name
+                self,
+                bundle_name=bundle_name,
+                ability_name=ability_name,
+                focus=focus,
+                time_budget_sec=time_budget_sec,
             )
         finally:
             self._cleanup_ondemand_tmp()

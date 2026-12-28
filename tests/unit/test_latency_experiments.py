@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import unittest
 from collections.abc import Iterator
 from typing import Any
@@ -537,7 +538,7 @@ class TestSwitchDependencies(unittest.TestCase):
             cands = build_jev_candidates(screen, goal="点进隐私设置")
             self.assertEqual(len(cands), 200)
             jev_state = screen.to_jev_state(max_elements=resolve_jev_max_elements())
-            self.assertGreaterEqual(len(jev_state.splitlines()), 70)
+            self.assertGreaterEqual(len(re.findall(r"\[(\d+)(?:\|in)?\]", jev_state)), 70)
 
     def test_router_routes_notes_clipboard_copy_gesture_straight_to_llm(self) -> None:
         jev = RankingJev(["备忘录正文"])

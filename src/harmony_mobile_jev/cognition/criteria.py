@@ -248,7 +248,7 @@ def build_interactive_criteria(
     criteria: dict[str, str] = {}
     for el in selected:
         label = el.to_jev_label(max_text_len=24) if compact else el.to_brief_label(max_text_len=28)
-        if el.index in ordinals:
+        if goal_ordinal is not None and el.index in ordinals:
             label = f"{label} [#{ordinals[el.index]}]"
         if boost_search_ui and not el.editable and is_top_search_candidate(el, screen) and "[search]" not in label:
             label = f"{label} [top-bar]"

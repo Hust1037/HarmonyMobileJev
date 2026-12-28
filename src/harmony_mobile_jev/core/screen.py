@@ -109,6 +109,7 @@ class UIElement:
     window_id: str = ""
     raw_text_sanitized: bool = False
     hint: str = ""
+    parent_index: int | None = None
 
     def to_compact_str(
         self,

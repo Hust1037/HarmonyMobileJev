@@ -253,8 +253,8 @@ class JevBackend:
             "screen": screen.to_jev_state(
                 max_elements=jev_max_elements,
                 max_text_len=28,
-                priority_indices=None if has_target_q else prio_indices,
-                exclude_indices=(prio_indices | excluded) if has_target_q else (excluded or None),
+                priority_indices=prio_indices or None,
+                exclude_indices=excluded or None,
             ),
         }
         if state.goal and state.goal.strip() != subgoal.strip():
@@ -551,6 +551,7 @@ class LlmBackend:
             hint += f" (fallback reason: {fallback_reason})"
             if "premature" in fallback_reason or "copy" in fallback_reason:
                 hint += " Do NOT return DONE or OPEN_APP; execute LONG_PRESS or TAP on the current screen now."
+        served = datetime_ms()
         try:
             action, dec = agent._decide_with_llm(
                 mode="goal",
@@ -568,7 +569,11 @@ class LlmBackend:
                 session_summary=state.session_summary,
             )
         except LLMClientError as exc:
-            return BackendDecision(backend=self.name, error=str(exc)[:200])
+            return BackendDecision(
+                backend=self.name,
+                error=str(exc)[:200],
+                latency_ms=max(0.0, datetime_ms() - served),
+            )
         if action.action == ActionType.DONE:
             return BackendDecision(
                 backend=self.name,

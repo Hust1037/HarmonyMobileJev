@@ -188,7 +188,12 @@ def cmd_audit(args: argparse.Namespace) -> int:
         danger_policy="record_only",
         jev_single_choice=getattr(args, "jev_single_choice", None),
     )
-    res = agent.run_security_audit(bundle_name=bundle, ability_name=args.ability)
+    res = agent.run_security_audit(
+        bundle_name=bundle,
+        ability_name=args.ability,
+        focus=getattr(args, "focus", None),
+        time_budget_sec=getattr(args, "time_budget_sec", None),
+    )
     console.print_summary(res)
     return 0 if res.success else 1
 

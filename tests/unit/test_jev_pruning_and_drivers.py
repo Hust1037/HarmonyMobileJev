@@ -73,7 +73,8 @@ class TestJevPruningAndDrivers(unittest.TestCase):
         self.assertIn("App: com.huawei.hmos.settings", state_str)
         self.assertIn("[0] 设置中心", state_str)
         self.assertNotIn("1260x2720", state_str)
-        self.assertLessEqual(len(state_str.splitlines()), 15)
+        self.assertLessEqual(len(re.findall(r"\[(\d+)(?:\|in)?\]", state_str)), 14)
+        self.assertLessEqual(len(state_str.splitlines()), 18)
 
     def test_jev_loop_prunes_redundant_jev_fields_and_action_criteria(self) -> None:
         captured: list[dict] = []
@@ -116,16 +117,15 @@ class TestJevPruningAndDrivers(unittest.TestCase):
             # Serialized JSON stays ultra-compact (<1.2KB even before Bocha expansion)
             payload_chars = len(json.dumps(call, ensure_ascii=False))
             self.assertLess(payload_chars, 1200)
-            # Clickable targets in questions["target"] must not be duplicated into state["screen"]
+            # Keep clickable targets in state["screen"] so action/target choices see full page context.
             if "target" in qs:
                 target_keys = set(qs["target"]["criteria"].keys())
-                screen_lines = st["screen"].splitlines()[1:]
-                for line in screen_lines:
-                    # Editable inputs may appear in screen context; non-editable targets must not repeat
-                    if "|in]" not in line:
-                        m = re.match(r"^\[(\d+)\]", line.strip())
-                        if m:
-                            self.assertNotIn(m.group(1), target_keys)
+                screen_indices = {
+                    idx
+                    for line in st["screen"].splitlines()[1:]
+                    for idx in re.findall(r"\[(\d+)(?:\|in)?\]", line)
+                }
+                self.assertTrue(target_keys.intersection(screen_indices))
 
     def test_hmdriver2_app_label_lookup_and_main_ability_fallback(self) -> None:
         class FakeHmDriver:
@@ -297,6 +297,86 @@ class TestJevPruningAndDrivers(unittest.TestCase):
         self.assertEqual(layout["attributes"]["id"], "hdc_safe")
         self.assertEqual(guard_client.calls, [])
         self.assertEqual(len(drv.shell_calls), 1)
+
+    def test_jev_state_card_dividers_bottom_nav_precision_and_row_anchors(self) -> None:
+        from harmony_mobile_jev.cognition.criteria_ranking import build_jev_candidates
+
+        def _el(idx: int, ntype: str, text: str, box: tuple[int, int, int, int], click: bool) -> UIElement:
+            return UIElement(
+                index=idx,
+                node_type=ntype,
+                text=text,
+                element_id="",
+                description="",
+                bounds=Bounds(*box),
+                clickable=click,
+                scrollable=False,
+                editable=False,
+            )
+
+        # Two card clusters separated by a large gap, plus a scrolled bottom banner (NOT a bottom nav).
+        card_screen = NormalizedScreen(
+            foreground_bundle="com.demo.transit",
+            screen_width=1260,
+            screen_height=2844,
+            fingerprint="fp_cards",
+            elements=[
+                _el(0, "Stack", "首站05:15发车", (60, 740, 1200, 840), True),
+                _el(1, "Text", "1小时10分", (60, 870, 340, 950), False),
+                _el(2, "Stack", "", (1080, 870, 1180, 950), True),
+                _el(3, "Text", "步行2.5公里", (60, 970, 340, 1040), False),
+                _el(4, "Text", "9站", (380, 970, 480, 1040), False),
+                _el(5, "Stack", "打车37分钟", (60, 1320, 1200, 1520), True),
+                _el(6, "Stack", "首站05:30发车", (60, 1800, 1200, 1900), True),
+                _el(7, "Text", "1小时7分", (60, 1930, 340, 2010), False),
+                _el(8, "Stack", "", (1080, 1930, 1180, 2010), True),
+                _el(9, "Text", "步行457米", (60, 2030, 340, 2100), False),
+                _el(10, "Stack", "不在运营时间内", (60, 2500, 1200, 2610), True),
+            ],
+        )
+        cands = build_jev_candidates(card_screen, goal="查看最快公交方案")
+        jev_state = card_screen.to_jev_state(
+            max_elements=80,
+            max_text_len=24,
+            priority_indices={int(k) for k in cands},
+        )
+        self.assertNotIn("Nav:", jev_state)
+        self.assertNotIn("[BottomNav]", jev_state)
+        self.assertIn("  ---", jev_state)
+        self.assertIn("row:1小时10分", cands["2"])
+        self.assertIn("row:1小时7分", cands["8"])
+        self.assertNotEqual(cands["2"], cands["8"])
+        self.assertNotIn(",nav", card_screen.to_prompt_state(max_elements=30))
+
+        # Uniform list spacing must not emit `---` between every row.
+        uniform_screen = NormalizedScreen(
+            foreground_bundle="com.demo.settings",
+            screen_width=1260,
+            screen_height=2720,
+            fingerprint="fp_uniform",
+            elements=[
+                _el(i, "ListItem", f"选项{i}", (60, 300 + i * 180, 1200, 400 + i * 180), True)
+                for i in range(6)
+            ],
+        )
+        self.assertNotIn("---", uniform_screen.to_jev_state(max_elements=80))
+
+        # Two unnamed clickable icons in the same row must get distinct 1/2 and 2/2 tags.
+        bar_screen = NormalizedScreen(
+            foreground_bundle="com.demo.home",
+            screen_width=1260,
+            screen_height=2844,
+            fingerprint="fp_bar",
+            elements=[
+                _el(0, "Row", "查找地点", (34, 145, 1226, 305), True),
+                _el(1, "Image", "", (998, 185, 1079, 266), True),
+                _el(2, "Image", "", (1112, 185, 1193, 266), True),
+            ],
+        )
+        bar_cands = build_jev_candidates(bar_screen, goal="点击搜索")
+        self.assertIn("1/2", bar_cands["1"])
+        self.assertIn("2/2", bar_cands["2"])
+        self.assertNotEqual(bar_cands["1"], bar_cands["2"])
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from ..cognition.llm_client import LLMDecision
+from ..cognition.planner import StepKind
 from ..core.models import NormalizedScreen
 from .events import (
     BackendFallbackEvent,
@@ -43,6 +44,7 @@ def run_manager_turn(
     escalation_note: str = "",
     checklist_mode: bool = False,
     checklist_text: str = "",
+    final_review_mode: bool = False,
 ) -> tuple[Any, float, float | None, str | None]:
     """Call Manager LLM; returns `(decision, decide_ms, server_ms, shot_path_used)`."""
     del obs_ms
@@ -87,15 +89,42 @@ def run_manager_turn(
     emit_event(agent, ManagerInputEvent(step=step_num))
     emit_event(agent, ManagerContextEvent(step=step_num))
 
-    prev_screen_state = format_previous_screen(state.previous_screen)
     error_history = state.error_history()
+    prev_screen_state = "" if final_review_mode else format_previous_screen(state.previous_screen)
+    need_installed_apps = bool(
+        not final_review_mode
+        and state.installed_apps
+        and (
+            not checklist_mode
+            or not state.steps_plan
+            or not screen.foreground_bundle
+            or screen.foreground_bundle in agent.LAUNCHER_BUNDLES
+            or bool(
+                state.expected_app_bundles
+                and screen.foreground_bundle not in state.expected_app_bundles
+            )
+            or any(
+                tok in escalation_note
+                for tok in ("unexpected_foreground", "app_drift", "open_app", "launch", "unresolved")
+            )
+            or any(
+                it.status not in {"done", "skipped"}
+                and (
+                    it.kind == StepKind.LAUNCH
+                    or (isinstance(it.tick_rule, dict) and it.tick_rule.get("type") == "app_visited")
+                    or any(w in (it.intent or "") for w in ("切换到", "回到", "跳转到"))
+                )
+                for it in state.steps_plan
+            )
+        )
+    )
     t0 = time.perf_counter()
     _action_obj, dec = agent._decide_with_llm(
         mode="goal",
         goal=state.goal,
         screen=screen,
         steps=state.steps,
-        installed_apps=state.installed_apps or None,
+        installed_apps=(state.installed_apps if need_installed_apps else None),
         shot_path=shot_path,
         hybrid_hint="",
         working_memory=state.memory,
@@ -116,6 +145,7 @@ def run_manager_turn(
         checklist_mode=checklist_mode,
         checklist_text=checklist_text,
         escalation_note=escalation_note,
+        final_review_mode=final_review_mode,
     )
     decide_ms = float(getattr(dec, "latency_ms", 0.0) or (time.perf_counter() - t0) * 1000.0)
     server_ms = getattr(dec, "server_latency_ms", None)
