@@ -136,6 +136,10 @@ def _render_html_report(result: RunResult) -> str:
         if float(tb.get("sleep_ms", 0.0) or 0.0) > 0:
             dur_parts.append(f"等待 {format_duration_ms(float(tb['sleep_ms']))}")
     dur_sub = f"（{' · '.join(dur_parts)}）" if dur_parts else ""
+    completed_reasons = {"audit_completed", "clipboard_bait_observed"}
+    is_completed = (not result.stop_reason) or (result.stop_reason in completed_reasons)
+    status_cls = "completed" if is_completed else "stopped"
+    status_lbl = "已完成" if is_completed else "未完整结束"
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -160,12 +164,14 @@ def _render_html_report(result: RunResult) -> str:
     .badge.high {{ background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; }}
     .badge.medium {{ background: #fffbeb; color: #d97706; border: 1px solid #fde68a; }}
     .badge.low {{ background: #eff6ff; color: #2563eb; border: 1px solid #bfdbfe; }}
+    .badge.completed {{ background: #ecfdf5; color: #059669; border: 1px solid #a7f3d0; }}
+    .badge.stopped {{ background: #fffbeb; color: #d97706; border: 1px solid #fde68a; }}
   </style>
 </head>
 <body>
   <div class="wrap">
     <h1>Harmony MobileJev 执行与安全审计报告</h1>
-    <div class="sub">模式：<code>{html.escape(result.mode)}</code> · 决策大脑：<code>{html.escape(result.brain)}</code> · 目标：{html.escape(result.goal)} · 终止原因：<code>{html.escape(result.stop_reason)}</code></div>
+    <div class="sub">模式：<code>{html.escape(result.mode)}</code> · 决策大脑：<code>{html.escape(result.brain)}</code> · 目标：{html.escape(result.goal)} · 终止原因：<code>{html.escape(result.stop_reason)}</code> <span class='badge {status_cls}'>{status_lbl}</span></div>
     <div class="kpis">
       <div class="card"><div class="kpi-v">{len(result.steps)}</div><div class="kpi-l">执行步数</div></div>
       <div class="card"><div class="kpi-v">{html.escape(dur_str)}</div><div class="kpi-l">端到端完成耗时{html.escape(dur_sub)}</div></div>

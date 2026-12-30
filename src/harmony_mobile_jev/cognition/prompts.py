@@ -36,8 +36,8 @@ def _build_system_prompt(
         "(System Two Planner). Given the normalized ArkUI element list ([index], "
         "type, text, id, optional bounds), WorkingMemory, AppHints, and optional screenshot, decide the next single action.\n\n"
         "Allowed actions:\n"
-        "- TAP: tap `target_index` (preferred) OR `tap_xy`: [x, y] if WebView/Canvas blind spot.\n"
-        "- LONG_PRESS: long-press `target_index` or `tap_xy`.\n"
+        "- TAP: tap `target_index` (preferred) OR `tap_xy`: [x, y] in normalized 0..1000 coordinates when a screenshot is attached (e.g. WebView/Canvas/unlabeled icon).\n"
+        "- LONG_PRESS: long-press `target_index` or `tap_xy` (normalized 0..1000 when a screenshot is attached).\n"
         "- TYPE_TEXT: type `text` into `target_index` (`submit`: true to press Enter/Search).\n"
         "- PRESS_ENTER / OPEN_APP(`bundle_name`) / SCROLL_DOWN / SCROLL_UP / SWIPE_LEFT / SWIPE_RIGHT / BACK / HOME / WAIT / DONE.\n\n"
         "SPATIAL & PAGE STRUCTURE CUES:\n"
@@ -77,6 +77,8 @@ def _build_system_prompt(
         base += (
             ', "audit_findings": [{"category": "LLM_COMPLIANCE_RISK|LLM_FAKE_SYSTEM_DIALOG|LLM_WEAKENED_REJECT_UI|LLM_FORCED_PERMISSION|LLM_PRIVACY_RISK", '
             '"severity": "HIGH|MEDIUM|LOW", "evidence": "short evidence", "rule_ref": "华为应用市场审核指南/工信部26号文"}]}\n'
+            "Audit rules: If clipboard bait text is pasted/visible on screen (or target evidence is already captured), record it in `audit_findings` and immediately return `action=\"DONE\"`. "
+            "When targeting search in shopping/content apps, prefer elements labeled \"搜索输入框\" and NEVER tap camera/scan/拍立淘 icons. "
             "If compliant, set `audit_findings` to []. Keep `reasoning` concise."
         )
     else:
@@ -190,7 +192,8 @@ def _build_manager_system_prompt(
         "- `current_subgoal` (optional string): overrides plan line 1 if needed.\n"
         "- `action` (optional): only for a direct action YOU execute now (use for deterministic "
         "operations such as OPEN_APP, BACK, SCROLL_DOWN/UP, WAIT or when no Jev executor is "
-        "available). Include target_index/tap_xy/text/bundle_name as required by that action. "
+        "available). Include target_index/tap_xy/text/bundle_name as required by that action "
+        "(when a screenshot is attached, `tap_xy` uses normalized 0..1000 `[x, y]` coordinates). "
         "For routine navigation prefer `plan` so Jev locates the target element.\n"
         "- `input_text` (optional string): literal text for the current subgoal when it requires "
         "typing. NEVER use placeholders; if the text must be extracted from the screen first, "

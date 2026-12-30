@@ -85,7 +85,7 @@ def _duplicate_interactive_labels(screen: NormalizedScreen) -> set[str]:
 
 
 def _is_bottom_nav_item(screen: NormalizedScreen, el: UIElement) -> bool:
-    """True only when `el` sits inside a real horizontal bottom-nav row (>=3 narrow clickable peers)."""
+    """True only when `el` sits inside a real horizontal bottom-nav row (3–6 non-grid items)."""
     if (
         not el.clickable
         or el.editable
@@ -93,21 +93,37 @@ def _is_bottom_nav_item(screen: NormalizedScreen, el: UIElement) -> bool:
         or screen.screen_width <= 0
         or el.bounds.bottom < int(screen.screen_height * 0.86)
         or el.bounds.width >= int(screen.screen_width * 0.45)
+        or el.bounds.height > int(screen.screen_height * 0.11)
     ):
         return False
     el_cy = el.bounds.center[1]
-    row_tol = max(45, el.bounds.height)
-    peers = sum(
-        1
-        for other in screen.elements
-        if other.index != el.index
-        and other.clickable
-        and not other.editable
-        and other.bounds.bottom >= int(screen.screen_height * 0.86)
-        and other.bounds.width < int(screen.screen_width * 0.45)
-        and abs(other.bounds.center[1] - el_cy) <= row_tol
+    row_tol = min(
+        max(36, int(el.bounds.height * 0.45)),
+        max(36, int(screen.screen_height * 0.04)),
     )
-    return peers >= 2
+    adj_max_dy = max(int(el.bounds.height * 1.6), int(screen.screen_height * 0.12))
+    width_tol = max(24, int(el.bounds.width * 0.25))
+    peers = 0
+    adjacent_row_similar = 0
+    for other in screen.elements:
+        if (
+            other.index == el.index
+            or not other.clickable
+            or other.editable
+            or other.bounds.width >= int(screen.screen_width * 0.45)
+        ):
+            continue
+        dy = abs(other.bounds.center[1] - el_cy)
+        if dy <= row_tol and other.bounds.bottom >= int(screen.screen_height * 0.86):
+            peers += 1
+        elif (
+            row_tol < dy <= adj_max_dy
+            and abs(other.bounds.width - el.bounds.width) <= width_tol
+        ):
+            adjacent_row_similar += 1
+    if adjacent_row_similar >= 2:
+        return False
+    return 2 <= peers <= 5
 
 
 def element_zone_tag(
@@ -405,6 +421,124 @@ def infer_borrowed_text_map(screen: NormalizedScreen) -> dict[int, str]:
     return out
 
 
+_CAMERA_SCAN_CUE_RE = re.compile(
+    r"(?:camera|scan|photo|qr|拍立淘|拍照|扫一扫|扫码|识图|相机)",
+    re.IGNORECASE,
+)
+_SEARCH_BAR_TEXT_CUE_RE = re.compile(
+    r"(?:search|query|搜索|搜一搜|找商品|大家都在搜)",
+    re.IGNORECASE,
+)
+_NON_SEARCH_BAR_CUE_RE = re.compile(
+    r"(?::|：|消息|通知|发来|撤回|登录|注册|同意|跳过|确定|取消)"
+)
+
+
+def is_wide_search_input_box(screen: NormalizedScreen, el: UIElement) -> bool:
+    """Return True when `el` is a top wide search input bar (excluding camera/scan icons)."""
+    if not (el.clickable or el.editable):
+        return False
+    sw = screen.screen_width or 1080
+    sh = screen.screen_height or 2400
+    if sw <= 0 or sh <= 0:
+        return False
+    meta_blob = f"{el.text} {el.description} {el.element_id}"
+    if _CAMERA_SCAN_CUE_RE.search(meta_blob):
+        return False
+    b = el.bounds
+    if b.width <= 0 or b.height <= 0:
+        return False
+    if not (int(sh * 0.03) <= b.top <= int(sh * 0.16)):
+        return False
+    if b.width < int(sw * 0.42) or b.height > int(sh * 0.08):
+        return False
+    if b.width / max(1, b.height) < 3.2:
+        return False
+    txt = (el.text or "").strip()
+    if len(txt) > 20 or _NON_SEARCH_BAR_CUE_RE.search(txt):
+        return False
+    if el.editable:
+        return True
+    full_meta = f"{el.element_id} {el.text} {el.hint} {el.description}"
+    if _SEARCH_BAR_TEXT_CUE_RE.search(full_meta):
+        return True
+    raw_lbl = _PUA_GLYPH_RE.sub("", (el.text or el.hint or el.description)).strip(" ,，|/·•")
+    is_unnamed_or_synth = (not raw_lbl) or bool(_SYNTHETIC_ARKUI_ID_RE.match(raw_lbl))
+    if is_unnamed_or_synth:
+        return True
+    cy = b.center[1]
+    row_tol = max(50, b.height)
+    for other in screen.elements:
+        if other.index == el.index:
+            continue
+        if abs(other.bounds.center[1] - cy) > row_tol:
+            continue
+        other_meta = f"{other.text} {other.description} {other.element_id}"
+        if (
+            _SEARCH_BAR_TEXT_CUE_RE.search(other_meta)
+            or _CAMERA_SCAN_CUE_RE.search(other_meta)
+            or "searchbox" in other_meta.lower()
+        ):
+            return True
+    return False
+
+
+def wide_search_input_indices(screen: NormalizedScreen) -> set[int]:
+    """Return indices of all top wide search input boxes on `screen`."""
+    return {el.index for el in screen.elements if is_wide_search_input_box(screen, el)}
+
+
+def is_search_row_auxiliary_icon(
+    screen: NormalizedScreen,
+    el: UIElement,
+    wide_search_ids: set[int],
+) -> bool:
+    """True for unnamed narrow icons (e.g. `searchBoxPos0`) sharing a row with a wide search bar."""
+    if not wide_search_ids or el.index in wide_search_ids:
+        return False
+    if not (el.clickable and not el.editable):
+        return False
+    sw = screen.screen_width or 1080
+    if el.bounds.width >= int(sw * 0.16):
+        return False
+    raw_lbl = _PUA_GLYPH_RE.sub("", (el.text or el.hint or el.description)).strip(" ,，|/·•")
+    if raw_lbl and not _SYNTHETIC_ARKUI_ID_RE.match(raw_lbl):
+        return False
+    cy = el.bounds.center[1]
+    row_tol = max(60, el.bounds.height)
+    return any(
+        other.index in wide_search_ids and abs(other.bounds.center[1] - cy) <= row_tol
+        for other in screen.elements
+    )
+
+
+def apply_wide_search_label(
+    label: str,
+    el: UIElement,
+    screen: NormalizedScreen,
+    wide_search_ids: set[int] | None = None,
+) -> str:
+    """Normalize wide search input boxes to `搜索输入框` and prevent aux icons from masquerading as search."""
+    ws_ids = wide_search_ids if wide_search_ids is not None else wide_search_input_indices(screen)
+    if el.index in ws_ids:
+        if "搜索输入框" in label:
+            return label
+        has_in_prefix = label.startswith("in:")
+        core = label[3:] if has_in_prefix else label
+        own_text = _PUA_GLYPH_RE.sub("", (el.text or el.hint or el.description)).strip(" ,，|/·•")
+        is_generic = (
+            core in {"(icon)", "(unnamed)"}
+            or core.startswith("icon(")
+            or (not own_text and bool(el.element_id) and core == el.element_id)
+        )
+        if is_generic:
+            return "in:搜索输入框" if has_in_prefix else "搜索输入框"
+        return f"in:搜索输入框({core})" if has_in_prefix else f"搜索输入框({core})"
+    if is_search_row_auxiliary_icon(screen, el, ws_ids) and label.startswith("icon(search"):
+        return "(icon)"
+    return label
+
+
 def apply_borrowed_jev_label(
     label: str,
     el: UIElement,
@@ -509,6 +643,7 @@ def format_prompt_state(
     lines.append("Elements:")
     borrowed_map = infer_borrowed_text_map(screen)
     dup_labels = _duplicate_interactive_labels(screen)
+    wide_search_ids = wide_search_input_indices(screen)
     for el in selected:
         zone_hint = (
             element_zone_tag(screen, el, dup_labels=dup_labels)
@@ -524,6 +659,16 @@ def format_prompt_state(
         )
         if el.index in borrowed_map and '"(unnamed)"' in rendered:
             rendered = rendered.replace('"(unnamed)"', f'"{_format_borrowed_tag(borrowed_map[el.index])}"', 1)
+        if el.index in wide_search_ids:
+            m_lbl = re.search(r'"([^"]*)"', rendered)
+            if m_lbl is not None and "搜索输入框" not in m_lbl.group(1):
+                cur_lbl = m_lbl.group(1)
+                new_lbl = apply_wide_search_label(cur_lbl, el, screen, wide_search_ids)
+                rendered = rendered[: m_lbl.start(1)] + new_lbl + rendered[m_lbl.end(1) :]
+        elif is_search_row_auxiliary_icon(screen, el, wide_search_ids):
+            m_lbl = re.search(r'"([^"]*)"', rendered)
+            if m_lbl is not None and "search" in m_lbl.group(1).lower():
+                rendered = rendered[: m_lbl.start(1)] + "(icon)" + rendered[m_lbl.end(1) :]
         lines.append("  " + rendered)
     return "\n".join(lines)
 
@@ -863,6 +1008,7 @@ def format_jev_state(
     )
     allow_wide = wide_count <= 3
     ordered_rows, regions, _ = compute_jev_row_layout(screen, chosen)
+    wide_search_ids = wide_search_input_indices(screen)
     section_rows: dict[str, list[tuple[list[UIElement], str]]] = {
         "Top": [],
         "Body": [],
@@ -875,6 +1021,7 @@ def format_jev_state(
             lbl = apply_borrowed_jev_label(
                 el.to_jev_label(max_text_len=max_text_len), el, borrowed_map
             )
+            lbl = apply_wide_search_label(lbl, el, screen, wide_search_ids)
             tag = "|in" if el.editable else ""
             parent_ref = (
                 f" in:#{el.parent_index}"

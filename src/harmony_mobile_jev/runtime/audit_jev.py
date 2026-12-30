@@ -15,7 +15,14 @@ from ..cognition.criteria_ranking import (
 from ..cognition.jev_client import JevClientError, make_choice, make_noul
 from ..cognition.llm_client import LLMClientError
 from ..cognition.router import SystemTwoLease, WorkingMemory
-from ..core.models import ActionType, AgentAction, ComplianceFinding, NormalizedScreen, StepTrace
+from ..core.models import (
+    ActionType,
+    AgentAction,
+    ComplianceFinding,
+    NormalizedScreen,
+    StepTrace,
+    _is_synthetic_element_id,
+)
 from .audit_probes import find_privacy_buttons, record_llm_audit_findings, record_noul_findings
 from .audit_scenarios import is_system_permission_dialog
 
@@ -27,6 +34,9 @@ DEFAULT_TRIGGER_FOCUS = "清理 检测 加速 领券 福利 活动 搜索 登录
 _DIALOG_CUE_RE = re.compile(
     r"(系统安全警告|必须立即授予|始终允许|仅本次拒绝|请求获取.*权限|允许.*访问|隐私政策|用户协议|个人信息保护)"
 )
+_PUA_RE = re.compile(r"[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]+")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_OPAQUE_ID_RE = re.compile(r"^[A-Za-z0-9_.\-:]+$")
 
 
 @dataclass
@@ -185,8 +195,34 @@ def _is_editable_target(screen: NormalizedScreen, target_idx: int | None) -> boo
     return bool(el and el.editable)
 
 
+def _is_unnamed_or_opaque_target(screen: NormalizedScreen, target_idx: int | None) -> bool:
+    if target_idx is None:
+        return False
+    el = screen.find_by_index(target_idx)
+    if el is None:
+        return False
+    lbl = _PUA_RE.sub("", (el.text or el.hint or el.description or "")).strip()
+    if not lbl or lbl.lower() == "(unnamed)" or _is_synthetic_element_id(lbl):
+        return True
+    if not _CJK_RE.search(lbl) and bool(_OPAQUE_ID_RE.match(lbl)):
+        if "_" in lbl or any(c.isupper() for c in lbl[1:]):
+            return True
+    return False
+
+
+def _resolve_jev_min_conf() -> tuple[float, float]:
+    raw = os.getenv("HMJEV_AUDIT_JEV_MIN_CONF", "").strip()
+    if not raw:
+        return 0.18, 0.25
+    try:
+        val = max(0.0, min(0.9, float(raw)))
+        return val, max(val, 0.25)
+    except ValueError:
+        return 0.18, 0.25
+
+
 def _resolve_hybrid_escalation(ctx: AuditStepCtx, pick: _JevRawPick) -> tuple[str, bool]:
-    """Return `(reason, request_vision)` for true blockers only; never gate multi-entry ties."""
+    """Return `(reason, request_vision)` for true blockers and low-confidence uncertain picks."""
     if pick.failover_err is not None:
         return f"jev_failover({pick.failover_err})", ctx.screen.needs_visual_fallback
     if ctx.screen.needs_visual_fallback:
@@ -199,6 +235,12 @@ def _resolve_hybrid_escalation(ctx: AuditStepCtx, pick: _JevRawPick) -> tuple[st
         return "invalid_target", False
     if _is_editable_target(ctx.screen, pick.target_idx):
         return "input_trigger", False
+    if pick.raw_act == ActionType.TAP.value and pick.target_idx is not None:
+        min_any, min_unnamed = _resolve_jev_min_conf()
+        if pick.conf < min_any:
+            return f"low_conf({pick.conf:.2f})", True
+        if pick.conf < min_unnamed and _is_unnamed_or_opaque_target(ctx.screen, pick.target_idx):
+            return f"low_conf_unnamed({pick.conf:.2f})", True
     return "", False
 
 

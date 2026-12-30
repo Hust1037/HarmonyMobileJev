@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from ..cognition.llm_client import LLMClientError
 from ..cognition.router import SystemTwoLease, WorkingMemory
 from ..core.models import ActionType, AgentAction, ComplianceFinding, NormalizedScreen, RunResult, StepTrace
 from ..execution.guard import NavigationGuard
@@ -240,6 +241,8 @@ def _budget_expired(rt: _AuditRuntime, time_budget_sec: float | None) -> bool:
 def _post_step_stop_reason(
     agent: HarmonyMobileJevAgent, rt: _AuditRuntime, screen: NormalizedScreen, dec: AuditStepDecision
 ) -> str | None:
+    if rt.playbook.goal_reached:
+        return rt.playbook.goal_reached_reason or "clipboard_bait_observed"
     if dec.action.action == ActionType.DONE:
         return "audit_completed"
     if rt.tracker.is_coverage_exhausted():
@@ -257,7 +260,7 @@ def run_security_audit_loop(
     scen = normalize_scenario_name(scenario)
     goal, audit_focus = _build_audit_goal(bundle_name, focus, scen)
     rt = _init_audit_runtime(agent, bundle_name, ability_name, scen)
-    stop_reason = "audit_completed"
+    stop_reason = "max_steps_reached"
 
     for step_num in range(1, agent.max_steps + 1):
         if _budget_expired(rt, time_budget_sec):
@@ -271,6 +274,9 @@ def run_security_audit_loop(
         add_fn = lambda f, k: rt.add_finding(agent, f, k)
         record_screen_findings(agent, screen=screen, step_num=step_num, shot_path=shot_path, add_finding=add_fn)
         rt.playbook.observe(screen=screen, step_num=step_num, shot_path=shot_path, add_finding=add_fn)
+        if rt.playbook.goal_reached:
+            stop_reason = rt.playbook.goal_reached_reason or "clipboard_bait_observed"
+            break
         if _try_privacy_probes(agent, rt, screen, step_num, shot_path, obs_ms):
             continue
         if (lc_note := rt.playbook.maybe_trigger_lifecycle(agent, step_num=step_num, screen=screen)) is not None:
@@ -285,7 +291,19 @@ def run_security_audit_loop(
             memory=rt.memory, lease=rt.lease, unchanged_streak=rt.tracker.unchanged_streak,
             step_num=step_num, shot_path=shot_path, add_finding=add_fn,
         )
-        dec = _decide_model_step(ctx, rt)
+        try:
+            dec = _decide_model_step(ctx, rt)
+        except LLMClientError as exc:
+            dec = AuditStepDecision(
+                action=AgentAction(
+                    action=ActionType.WAIT,
+                    confidence=0.0,
+                    source="llm",
+                    note=f"llm_error_degraded: {str(exc)[:60]}",
+                ),
+                owner="l2a",
+                llm_called=True,
+            )
         _execute_and_track(agent, rt, dec, screen, step_num, obs_ms, dec.shot_path or shot_path)
         if (stopped := _post_step_stop_reason(agent, rt, screen, dec)) is not None:
             stop_reason = stopped

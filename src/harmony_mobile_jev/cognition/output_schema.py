@@ -44,8 +44,10 @@ def build_mobile_action_tool(
     allow_app_launch: bool = True,
 ) -> dict[str, Any]:
     """Build a compact role-scoped JSON Schema tool definition for native tool-calling."""
+    effective_allow_launch = bool(allow_app_launch)
+    allowed_actions = [a for a in DECISION_ACTIONS if effective_allow_launch or a != "OPEN_APP"]
     props: dict[str, Any] = {
-        "action": {"type": "string", "enum": list(DECISION_ACTIONS)},
+        "action": {"type": "string", "enum": allowed_actions},
         "reasoning": {"type": "string", "description": "Concise 1-sentence reason (or full answer if DONE)."},
     }
     required = ["action", "reasoning"]
@@ -57,10 +59,11 @@ def build_mobile_action_tool(
             "items": {"type": "integer"},
             "minItems": 2,
             "maxItems": 2,
+            "description": "Normalized [x, y] in 0..1000 (top-left [0,0], bottom-right [1000,1000]) when screenshot is attached.",
         }
     props["text"] = {"type": ["string", "null"]}
     props["submit"] = {"type": "boolean"}
-    if allow_app_launch or role == "manager":
+    if effective_allow_launch:
         props["bundle_name"] = {"type": ["string", "null"]}
     props["handoff"] = {"type": "string", "enum": ["jev", "llm"]}
 
@@ -139,6 +142,8 @@ def validate_and_sanitize_decision(
     valid_indices: set[int] | None = None,
     plan_steps: list[dict[str, Any]] | None = None,
     allow_tap_xy: bool = True,
+    allow_app_launch: bool = True,
+    normalized_tap_xy: bool = False,
 ) -> dict[str, Any]:
     """Validate required fields, indices, and terminal gates; clamp all string/list lengths."""
     if not isinstance(parsed, dict):
@@ -163,6 +168,12 @@ def validate_and_sanitize_decision(
                 "tap_xy is disabled without a screenshot; use a visible 'target_index' or BACK/HOME/OPEN_APP/SCROLL/WAIT."
             )
         tap_xy = None
+    if tap_xy is not None and normalized_tap_xy and not (
+        0 <= tap_xy[0] <= 1000 and 0 <= tap_xy[1] <= 1000
+    ):
+        raise OutputValidationError(
+            f"tap_xy={list(tap_xy)} must be within normalized 0..1000 range."
+        )
     if target_index is not None and valid_indices is not None and target_index not in valid_indices:
         sample = sorted(valid_indices)[:15]
         raise OutputValidationError(
@@ -177,6 +188,10 @@ def validate_and_sanitize_decision(
             raise OutputValidationError("TYPE_TEXT requires non-empty string 'text'.")
         if target_index is None and tap_xy is None:
             raise OutputValidationError("TYPE_TEXT requires 'target_index' (or 'tap_xy') of the input field.")
+    if raw_act == "OPEN_APP" and not allow_app_launch:
+        raise OutputValidationError(
+            "OPEN_APP is not allowed when allow_app_launch=False; choose an in-app UI action (TAP/TYPE_TEXT/SCROLL_DOWN/BACK/WAIT/DONE)."
+        )
     if raw_act == "OPEN_APP" and not bundle_name:
         raise OutputValidationError("OPEN_APP requires non-empty 'bundle_name'.")
 
@@ -246,6 +261,7 @@ def validate_and_sanitize_decision(
         "action": raw_act,
         "target_index": target_index,
         "tap_xy": tap_xy,
+        "tap_xy_normalized": bool(normalized_tap_xy and tap_xy is not None),
         "text": text,
         "bundle_name": bundle_name,
         "submit": bool(parsed.get("submit", False)),

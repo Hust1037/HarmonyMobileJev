@@ -28,8 +28,8 @@ _AUXILIARY_FG_BUNDLES = frozenset({
 })
 
 
-def parse_foreground_from_aa_dump(out: str) -> tuple[str, str]:
-    """Parse active `#FOREGROUND` mission (bundle, ability), preferring real app missions over shell hosts."""
+def parse_all_foreground_missions_from_aa_dump(out: str) -> list[tuple[str, str]]:
+    """Return every `(bundle, ability)` block marked `state #FOREGROUND` in `aa dump -l`."""
     candidates: list[tuple[str, str]] = []
     for block in re.split(r"(?=Mission ID #|AbilityRecord ID #)", out):
         if not re.search(r"state\s+#FOREGROUND", block, re.IGNORECASE):
@@ -41,6 +41,12 @@ def parse_foreground_from_aa_dump(out: str) -> tuple[str, str]:
             ability = m_ability.group(1).strip() if m_ability else ""
             if bundle:
                 candidates.append((bundle, ability))
+    return candidates
+
+
+def parse_foreground_from_aa_dump(out: str) -> tuple[str, str]:
+    """Parse active `#FOREGROUND` mission (bundle, ability), preferring real app missions over shell hosts."""
+    candidates = parse_all_foreground_missions_from_aa_dump(out)
     for bundle, ability in candidates:
         if bundle not in _AUXILIARY_FG_BUNDLES:
             return bundle, ability

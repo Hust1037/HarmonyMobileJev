@@ -212,7 +212,14 @@ class GenerativeLLMClient:
             if use_vision and screenshot_path is not None
             else (None, "image/png")
         )
-        if not use_vision and "VisualFallbackHint:" in screen_state:
+        if use_vision:
+            user_prompt += (
+                "\n\n[Vision-SoM] Numbered boxes [N] on the attached screenshot match [N] in CurrentScreen "
+                "(green=editable input, red=clickable, blue=text). Prefer `target_index` when a numbered box covers the target. "
+                "If the target has no numbered box (WebView/Canvas/XComponent or unlabeled visual icon), "
+                "emit `tap_xy: [x, y]` in normalized 0..1000 coordinates ([0,0]=top-left, [1000,1000]=bottom-right)."
+            )
+        elif "VisualFallbackHint:" in screen_state:
             user_prompt += (
                 "\n\n[No-Vision] No screenshot attached; do NOT output `tap_xy`. "
                 + (
@@ -305,13 +312,14 @@ class GenerativeLLMClient:
             force_vision=force_vision,
             allow_fallback_xy_only_with_vision=True,
         )
-        allow_tap_xy = bool(use_vision and ("VisualFallbackHint:" in screen_state or mode == "audit"))
+        allow_tap_xy = bool(use_vision)
+        allow_app_launch = bool(installed_apps) or (role == "manager" and mode != "audit")
         tool_spec = build_mobile_action_tool(
             mode=mode,
             role=role,
             has_plan=has_plan,
             allow_tap_xy=allow_tap_xy,
-            allow_app_launch=bool(installed_apps) or role == "manager",
+            allow_app_launch=allow_app_launch,
         )
         prev_budget = getattr(self, "_active_call_budget", None)
         if role == "executor":
@@ -335,6 +343,8 @@ class GenerativeLLMClient:
                     valid_indices=valid_indices,
                     plan_steps=plan_steps,
                     allow_tap_xy=allow_tap_xy,
+                    allow_app_launch=allow_app_launch,
+                    normalized_tap_xy=bool(use_vision),
                 ),
                 repair_suffix="Be brief and fix ONLY the error above immediately.",
                 error_prefix="Failed Mobilerun output validation",

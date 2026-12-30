@@ -213,6 +213,7 @@ def build_manager_tool(
             "items": {"type": "integer"},
             "minItems": 2,
             "maxItems": 2,
+            "description": "Normalized [x, y] in 0..1000 (top-left [0,0], bottom-right [1000,1000]) when screenshot is attached.",
         }
     if checklist_mode:
         props["checklist"] = {
@@ -318,6 +319,7 @@ def build_final_review_tool(*, allow_tap_xy: bool = False) -> dict[str, Any]:
             "items": {"type": "integer"},
             "minItems": 2,
             "maxItems": 2,
+            "description": "Normalized [x, y] in 0..1000 (top-left [0,0], bottom-right [1000,1000]) when screenshot is attached.",
         }
     return {
         "name": "emit_final_review",
@@ -341,6 +343,7 @@ def validate_and_sanitize_manager_response(
     allow_tap_xy: bool = True,
     mode: str = "goal",
     checklist_mode: bool = False,
+    normalized_tap_xy: bool = False,
 ) -> dict[str, Any]:
     """Validate the Manager protocol response; returns a normalized dict."""
     if not isinstance(parsed, dict):
@@ -418,6 +421,12 @@ def validate_and_sanitize_manager_response(
             tap_xy = parse_xy_or_none(parsed.get("tap_xy"))
             if not allow_tap_xy:
                 tap_xy = None
+            if tap_xy is not None and normalized_tap_xy and not (
+                0 <= tap_xy[0] <= 1000 and 0 <= tap_xy[1] <= 1000
+            ):
+                raise OutputValidationError(
+                    f"tap_xy={list(tap_xy)} must be within normalized 0..1000 range."
+                )
             if target_index is not None and valid_indices is not None and target_index not in valid_indices:
                 raise OutputValidationError(
                     f"target_index={target_index} is not in CurrentScreen elements {sorted(valid_indices)[:15]}."
@@ -451,6 +460,7 @@ def validate_and_sanitize_manager_response(
         "action": action,
         "target_index": target_index,
         "tap_xy": tap_xy,
+        "tap_xy_normalized": bool(normalized_tap_xy and tap_xy is not None),
         "text": text,
         "bundle_name": bundle_name,
         "submit": submit,

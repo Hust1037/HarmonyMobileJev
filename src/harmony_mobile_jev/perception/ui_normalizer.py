@@ -171,15 +171,33 @@ def _collect_layout_candidates(
             prev = candidates[replace_idx]
             eff_uid = int(prev.get("_cand_uid") or pre_seq)
             eff_parent_uid = prev.get("_parent_uid")
+            is_leaf_now = not info["has_children"]
+            drop_prev_hoisted = bool(
+                prev.get("_hoisted_text")
+                and (
+                    prev.get("_long_clickable_only")
+                    or not prev.get("_is_leaf", True)
+                    or prev.get("node_type") in LAYOUT_CONTAINER_TYPES
+                )
+            )
+            leaf_replaces_container = bool(
+                info["clickable"] and is_leaf_now and not prev.get("_is_leaf", True)
+            )
+            eff_raw_text = effective_text if drop_prev_hoisted else (effective_text or prev["raw_text"])
+            eff_hoisted = (
+                bool(info.get("hoisted"))
+                if drop_prev_hoisted
+                else bool(info.get("hoisted") or (not effective_text and prev.get("_hoisted_text")))
+            )
             candidates[replace_idx] = make_candidate_dict(
                 node_type=node_type,
-                raw_text=effective_text or prev["raw_text"],
+                raw_text=eff_raw_text,
                 raw_desc=info["desc"] or prev["raw_desc"],
                 raw_hint=info.get("hint", "") or prev.get("raw_hint", ""),
                 element_id=info["el_id"] or prev["element_id"],
                 bounds=bounds,
-                clickable=info["clickable"] or info["long_clickable"] or prev["clickable"],
-                scrollable=info["scrollable"] or prev["scrollable"],
+                clickable=True if leaf_replaces_container else (info["clickable"] or info["long_clickable"] or prev["clickable"]),
+                scrollable=info["scrollable"] if leaf_replaces_container else (info["scrollable"] or prev["scrollable"]),
                 editable=info["editable"] or prev["editable"],
                 enabled=info["enabled"],
                 checked=info["checked"] or prev["checked"],
@@ -189,6 +207,10 @@ def _collect_layout_candidates(
                 post_seq=pre_seq,
                 cand_uid=eff_uid,
                 parent_uid=eff_parent_uid,
+                explicit_clickable=info["clickable"],
+                is_leaf=is_leaf_now,
+                hoisted_text=eff_hoisted,
+                long_clickable_only=bool(info["long_clickable"] and not info["clickable"] and not info["editable"]),
             )
             state["parent_uid_chain"].setdefault(eff_uid, eff_parent_uid)
             tracked_idx = replace_idx
@@ -214,6 +236,10 @@ def _collect_layout_candidates(
                     post_seq=pre_seq,
                     cand_uid=pre_seq,
                     parent_uid=parent_cand_uid,
+                    explicit_clickable=info["clickable"],
+                    is_leaf=not info["has_children"],
+                    hoisted_text=bool(info.get("hoisted")),
+                    long_clickable_only=bool(info["long_clickable"] and not info["clickable"] and not info["editable"]),
                 )
             )
             state["parent_uid_chain"][pre_seq] = parent_cand_uid

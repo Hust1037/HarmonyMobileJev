@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import time
 
@@ -15,6 +16,11 @@ from .drivers.base import HarmonyDriver
 
 
 _PUA_RE = re.compile(r"[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]+")
+
+
+def _fast_freshness_enabled() -> bool:
+    raw = os.getenv("HMJEV_FAST_FRESHNESS", "").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
 
 
 def find_tap_conflict(
@@ -70,6 +76,11 @@ class ActionExecutor:
         self.driver = driver
         self.default_step_delay_sec = default_step_delay_sec
         self._installed_apps_cache: list[str] | None = None
+        self.last_timing_ms: dict[str, float] = {
+            "foreground_ms": 0.0,
+            "fresh_dump_ms": 0.0,
+            "tap_ms": 0.0,
+        }
 
     def _resolve_open_app_bundle(
         self, raw_bundle: str | None, installed_apps: list[str] | None = None
@@ -145,14 +156,34 @@ class ActionExecutor:
         so auxiliary/zero-node background missions (e.g. IM/shell hosts) do not cause
         false-positive `stale_screen` failures.
         """
-        fg_fn = getattr(self.driver, "get_foreground_app", None)
+        self.last_timing_ms["foreground_ms"] = 0.0
+        self.last_timing_ms["fresh_dump_ms"] = 0.0
         cur_fg = ""
-        if callable(fg_fn) and screen.foreground_bundle:
+        fg_changed = False
+        t_fg = time.perf_counter()
+        if screen.foreground_bundle:
+            fast_ok = _fast_freshness_enabled()
+            in_fg_fn = getattr(self.driver, "is_bundle_in_foreground", None)
+            cached_fn = getattr(self.driver, "get_cached_foreground_app", None)
+            fg_fn = getattr(self.driver, "get_foreground_app", None)
             try:
-                cur_fg, _ = fg_fn()
+                if fast_ok and callable(in_fg_fn):
+                    in_fg, cur_fg = in_fg_fn(screen.foreground_bundle, max_cache_age_sec=2.5)
+                    fg_changed = not in_fg and bool(cur_fg)
+                elif fast_ok and decide_ms < 2500.0 and callable(cached_fn):
+                    cached = cached_fn(max_age_sec=2.5)
+                    if cached is not None:
+                        cur_fg = cached[0]
+                    elif callable(fg_fn):
+                        cur_fg, _ = fg_fn()
+                    fg_changed = bool(cur_fg and cur_fg != screen.foreground_bundle)
+                elif callable(fg_fn):
+                    cur_fg, _ = fg_fn()
+                    fg_changed = bool(cur_fg and cur_fg != screen.foreground_bundle)
             except Exception:
                 cur_fg = ""
-        fg_changed = bool(cur_fg and screen.foreground_bundle and cur_fg != screen.foreground_bundle)
+                fg_changed = False
+        self.last_timing_ms["foreground_ms"] = (time.perf_counter() - t_fg) * 1000.0
         if not fg_changed and decide_ms < 8000.0:
             return None
 
@@ -165,7 +196,9 @@ class ActionExecutor:
         try:
             from ..perception.ui_normalizer import DEFAULT_MAX_ELEMENTS, normalize_harmony_layout
 
+            t_dump = time.perf_counter()
             fresh_tree = dump_fn()
+            self.last_timing_ms["fresh_dump_ms"] = (time.perf_counter() - t_dump) * 1000.0
             if not isinstance(fresh_tree, dict) or not (
                 fresh_tree.get("children") or fresh_tree.get("elements")
             ):
@@ -221,6 +254,7 @@ class ActionExecutor:
     ) -> tuple[bool, float, str | None]:
         """Validate target freshness and execute action on the HarmonyOS device."""
         t0 = time.perf_counter()
+        self.last_timing_ms = {"foreground_ms": 0.0, "fresh_dump_ms": 0.0, "tap_ms": 0.0}
         try:
             if action.action == ActionType.DONE:
                 return True, (time.perf_counter() - t0) * 1000.0, None
@@ -363,6 +397,7 @@ class ActionExecutor:
                 else:
                     return False, 0.0, f"{action.action.value} missing target_index/tap_xy"
 
+                t_tap = time.perf_counter()
                 if action.action == ActionType.TAP:
                     self.driver.tap(cx, cy)
                 elif action.action == ActionType.LONG_PRESS:
@@ -394,6 +429,7 @@ class ActionExecutor:
                                 enter_fn = getattr(self.driver, "press_enter", None)
                                 if callable(enter_fn):
                                     enter_fn()
+                self.last_timing_ms["tap_ms"] = (time.perf_counter() - t_tap) * 1000.0
                 return True, (time.perf_counter() - t0) * 1000.0, None
 
             return False, 0.0, f"Unsupported action: {action.action}"

@@ -21,6 +21,7 @@ class LLMDecision:
     action: str
     target_index: int | None = None
     tap_xy: tuple[int, int] | None = None
+    tap_xy_normalized: bool = False
     text: str | None = None
     bundle_name: str | None = None
     submit: bool = False

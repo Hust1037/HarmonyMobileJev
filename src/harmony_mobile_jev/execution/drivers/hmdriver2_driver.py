@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from .hdc_driver import (
     _AUXILIARY_FG_BUNDLES,
     HdcUitestDriver,
     match_bundle_label_in_meta,
+    parse_all_foreground_missions_from_aa_dump,
     parse_foreground_from_aa_dump,
     resolve_hdc_bin,
     resolve_main_ability_from_meta,
@@ -135,6 +137,9 @@ class HmDriver2Adapter:
         self._hdc_helper = hdc_helper
         self._capture_layout_supported: bool | None = None
         self._socket_layout_api: str | None = None
+        self._last_obs_fg: tuple[str, str] = ("", "")
+        self._last_obs_monotonic: float = 0.0
+        self._last_aa_fg_bundles: frozenset[str] = frozenset()
         if driver_instance is not None:
             self._driver = driver_instance
             _install_framed_recv_patch(getattr(self._driver, "_client", None))
@@ -307,6 +312,65 @@ class HmDriver2Adapter:
             raise RuntimeError("hmdriver2 dump_hierarchy returned empty layout")
         return parsed
 
+    def _record_observation_cache(
+        self, fg_bundle: str, fg_ability: str, aa_out: str = ""
+    ) -> None:
+        self._last_obs_fg = (str(fg_bundle or ""), str(fg_ability or ""))
+        self._last_obs_monotonic = time.monotonic()
+        if aa_out:
+            missions = parse_all_foreground_missions_from_aa_dump(aa_out)
+            self._last_aa_fg_bundles = frozenset(b for b, _ in missions if b)
+        elif fg_bundle:
+            self._last_aa_fg_bundles = frozenset({str(fg_bundle)})
+        else:
+            self._last_aa_fg_bundles = frozenset()
+
+    def _invalidate_observation_cache(self) -> None:
+        self._last_obs_fg = ("", "")
+        self._last_obs_monotonic = 0.0
+        self._last_aa_fg_bundles = frozenset()
+
+    def get_cached_foreground_app(
+        self, max_age_sec: float = 2.5
+    ) -> tuple[str, str] | None:
+        """Return cached `(bundle, ability)` if observed within `max_age_sec`, else None."""
+        if (
+            self._last_obs_fg[0]
+            and self._last_obs_monotonic > 0.0
+            and (time.monotonic() - self._last_obs_monotonic) <= max_age_sec
+        ):
+            return self._last_obs_fg
+        return None
+
+    def is_bundle_in_foreground(
+        self, expected_bundle: str, *, max_cache_age_sec: float = 2.5
+    ) -> tuple[bool, str]:
+        """Check whether `expected_bundle` is still active foreground without spurious shell dumps."""
+        expected = str(expected_bundle or "").strip()
+        if not expected:
+            return True, ""
+        if (
+            self._last_obs_monotonic > 0.0
+            and (time.monotonic() - self._last_obs_monotonic) <= max_cache_age_sec
+            and (
+                expected == self._last_obs_fg[0]
+                or expected in self._last_aa_fg_bundles
+            )
+        ):
+            return True, expected
+
+        aa_text = self._run_driver_shell("aa dump -l")
+        if aa_text:
+            missions = parse_all_foreground_missions_from_aa_dump(aa_text)
+            if missions:
+                if any(b == expected for b, _ in missions):
+                    return True, expected
+                primary_b, _ = parse_foreground_from_aa_dump(aa_text)
+                return False, primary_b
+
+        cur_b, _ = self.get_foreground_app()
+        return (not cur_b or cur_b == expected), cur_b
+
     def observe_snapshot(self) -> tuple[str, str, dict[str, Any]]:
         """Prefer framed 8012 socket layout capture; fall back to merged shell + recv."""
         if type(self).dump_layout is HmDriver2Adapter.dump_layout:
@@ -315,8 +379,10 @@ class HmDriver2Adapter:
                 if type(self).get_foreground_app is HmDriver2Adapter.get_foreground_app:
                     tree_b, tree_a = _dominant_bundle_from_layout(sock_layout)
                     if tree_b:
+                        self._record_observation_cache(tree_b, tree_a)
                         return tree_b, tree_a, sock_layout
                 fg_bundle, fg_ability = self.get_foreground_app()
+                self._record_observation_cache(fg_bundle, fg_ability)
                 return fg_bundle, fg_ability, sock_layout
         if (
             type(self).get_foreground_app is HmDriver2Adapter.get_foreground_app
@@ -330,6 +396,7 @@ class HmDriver2Adapter:
             if combined and marker in combined:
                 aa_out, _, dump_out = combined.partition(marker)
                 fg_bundle, fg_ability = parse_foreground_from_aa_dump(aa_out)
+                self._record_observation_cache(fg_bundle, fg_ability, aa_out=aa_out)
                 if "error" not in dump_out.lower() or "saved" in dump_out.lower():
                     try:
                         return fg_bundle, fg_ability, hdc_helper._recv_remote_layout()
@@ -337,9 +404,11 @@ class HmDriver2Adapter:
                         pass
                 return fg_bundle, fg_ability, self.dump_layout()
         fg_bundle, fg_ability = self.get_foreground_app()
+        self._record_observation_cache(fg_bundle, fg_ability)
         return fg_bundle, fg_ability, self.dump_layout()
 
     def start_app(self, bundle_name: str, ability_name: str = "EntryAbility") -> None:
+        self._invalidate_observation_cache()
         try:
             self._driver.start_app(bundle_name, ability_name)
             return
@@ -357,6 +426,7 @@ class HmDriver2Adapter:
             self._driver.start_app(bundle_name)
 
     def force_stop_app(self, bundle_name: str) -> None:
+        self._invalidate_observation_cache()
         if hasattr(self._driver, "stop_app"):
             self._driver.stop_app(bundle_name)
 
@@ -376,15 +446,18 @@ class HmDriver2Adapter:
         return resolve_app_bundle_with_lookup(q, bundles, label_lookup=_lookup)
 
     def tap(self, x: int, y: int) -> None:
+        self._invalidate_observation_cache()
         self._driver.click(int(x), int(y))
 
     def long_press(self, x: int, y: int) -> None:
+        self._invalidate_observation_cache()
         if hasattr(self._driver, "long_click"):
             self._driver.long_click(int(x), int(y))
             return
         raise RuntimeError("hmdriver2 driver does not expose `long_click`")
 
     def press_enter(self) -> None:
+        self._invalidate_observation_cache()
         if hasattr(self._driver, "press_key"):
             self._driver.press_key(2054)
             return
@@ -399,6 +472,7 @@ class HmDriver2Adapter:
         clear: bool = False,
         submit: bool = False,
     ) -> None:
+        self._invalidate_observation_cache()
         self._driver.click(int(x), int(y))
         if clear:
             if hasattr(self._driver, "clear_text"):
@@ -415,12 +489,15 @@ class HmDriver2Adapter:
     def swipe(
         self, x1: int, y1: int, x2: int, y2: int, speed: int = 1200
     ) -> None:
+        self._invalidate_observation_cache()
         self._driver.swipe(int(x1), int(y1), int(x2), int(y2), speed=int(speed))
 
     def press_back(self) -> None:
+        self._invalidate_observation_cache()
         self._driver.go_back()
 
     def press_home(self) -> None:
+        self._invalidate_observation_cache()
         self._driver.go_home()
 
     def screenshot(self, save_path: Path) -> Path | None:

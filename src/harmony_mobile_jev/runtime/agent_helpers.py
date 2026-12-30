@@ -15,6 +15,7 @@ from ..cognition.context_manager import format_action_history_for_llm
 from ..cognition.criteria import rank_installed_apps_for_llm, shrink_for_token_budget
 from ..cognition.jev_client import JevClientError
 from ..cognition.llm_client import LLMDecision
+from ..cognition.output_schema import extract_valid_screen_indices
 from ..cognition.router import WorkingMemory
 from ..core.models import (
     ActionType,
@@ -23,6 +24,7 @@ from ..core.models import (
     StepTrace,
     format_screen_dump_lines,
 )
+from ..perception.som_overlay import render_som_screenshot, som_enabled
 from ..reporting.console import format_tool_output
 
 if TYPE_CHECKING:
@@ -177,6 +179,32 @@ def execute_and_record_step(
     return trace
 
 
+def denormalize_tap_xy(
+    tap_xy: tuple[int, int], screen_width: int, screen_height: int
+) -> tuple[int, int]:
+    """Convert normalized 0..1000 `[x, y]` coordinates into device pixel coordinates."""
+    w = max(1, int(screen_width or 1260))
+    h = max(1, int(screen_height or 2720))
+    nx = max(0, min(1000, int(tap_xy[0])))
+    ny = max(0, min(1000, int(tap_xy[1])))
+    px = min(w - 1, max(0, int(round(nx * w / 1000.0))))
+    py = min(h - 1, max(0, int(round(ny * h / 1000.0))))
+    return (px, py)
+
+
+def _compact_hint_for_note(hybrid_hint: str) -> str:
+    hint = (hybrid_hint or "").strip()
+    if not hint:
+        return ""
+    if "Escalation reason:" in hint:
+        hint = hint.split("Escalation reason:")[-1].strip(" ]")
+    else:
+        hint = hint.splitlines()[0].strip()
+    if len(hint) > 64:
+        return f"{hint[:61].rstrip()}..."
+    return hint
+
+
 def decide_with_llm(
     agent: HarmonyMobileJevAgent,
     *,
@@ -240,13 +268,27 @@ def decide_with_llm(
         if final_review_mode and len(steps) > 5
         else mob_state.action_history
     )
+    effective_shot: Path | None = Path(shot_path) if shot_path else None
+    will_use_vision = bool(
+        effective_shot is not None
+        and effective_shot.is_file()
+        and (force_vision or getattr(agent.llm, "enable_vision", False))
+    )
+    if will_use_vision and som_enabled() and effective_shot is not None:
+        allowed_idxs = extract_valid_screen_indices(mob_state.screen_state)
+        effective_shot = render_som_screenshot(
+            effective_shot,
+            screen,
+            allowed_indices=allowed_idxs,
+            draw_ruler=bool(screen.needs_visual_fallback or len(allowed_idxs) <= 4),
+        )
     kwargs: dict[str, Any] = {
         "mode": mob_state.mode,
         "goal": mob_state.goal,
         "screen_state": mob_state.screen_state,
         "recent_actions": review_actions,
         "installed_apps": None if final_review_mode else mob_state.installed_apps,
-        "screenshot_path": Path(shot_path) if shot_path else None,
+        "screenshot_path": effective_shot,
         "hybrid_hint": "" if final_review_mode else mob_state.hybrid_hint,
     }
     accepts_var_kw = agent._llm_accepts_var_kw
@@ -286,6 +328,9 @@ def decide_with_llm(
             kwargs["final_review_mode"] = True
 
     dec = agent.llm.decide(**kwargs)
+    if dec.tap_xy is not None and getattr(dec, "tap_xy_normalized", False):
+        dec.tap_xy = denormalize_tap_xy(dec.tap_xy, screen.screen_width, screen.screen_height)
+        dec.tap_xy_normalized = False
     if mutate_memory and working_memory is not None:
         if dec.memory:
             working_memory.update(dec.memory)
@@ -313,11 +358,13 @@ def decide_with_llm(
         if dec.action in ActionType._value2member_map_
         else ActionType.WAIT
     )
-    note = dec.reasoning.strip()
-    if hybrid_hint and not note:
-        note = f"[{hybrid_hint}]"
-    elif hybrid_hint:
-        note = f"{note} [{hybrid_hint}]"
+    raw_note = dec.reasoning.strip()
+    note = raw_note if act_type == ActionType.DONE else raw_note[:120]
+    compact_hint = _compact_hint_for_note(hybrid_hint)
+    if compact_hint and not note:
+        note = f"[{compact_hint}]"
+    elif compact_hint:
+        note = f"{note} [{compact_hint}]"
     action = AgentAction(
         action=act_type,
         target_index=dec.target_index,

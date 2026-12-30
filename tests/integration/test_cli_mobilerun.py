@@ -110,7 +110,7 @@ class TestMobilerunCli(unittest.TestCase):
             out = buf.getvalue()
             self.assertEqual(rc, 0)
             self.assertIn("PRIVACY_WEAKENED_REJECT_UI", out)
-            self.assertIn("Audit completed:", out)
+            self.assertIn("Audit stopped (max_steps_reached):", out)
             # Ensure step 1 is emitted only once per step
             self.assertEqual(out.count("Step 1/6"), 1)
 

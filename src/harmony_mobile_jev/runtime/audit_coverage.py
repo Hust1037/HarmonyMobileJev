@@ -25,10 +25,23 @@ _LEGAL_DOC_LINK_RE = re.compile(
 _EXIT_CONFIRM_RE = re.compile(r"(?:确定要?退出|确认退出|是否退出|退出应用|退出\s*APP|再按一次退出)", re.IGNORECASE)
 _DISMISS_RE = re.compile(r"^(?:[✕×✖✗✘x]|关闭|跳过|知道了|我知道了)$", re.IGNORECASE)
 _SYSTEM_OVERLAY_RE = re.compile(
-    r"^(?:com\.ohos\.|com\.huawei\.).*(?:permissionmanager|shell_assistant|huaweiid|accountglobalservice|authwidget|idmwidget|dialog)$",
+    r"^(?:com\.ohos\.|com\.huawei\.).*(?:permissionmanager|shell_assistant|huaweiid|accountglobalservice|authwidget|idmwidget|privacycenter|dialog)$",
     re.IGNORECASE,
 )
+_CLIPBOARD_PERM_RE = re.compile(r"(?:粘贴板|剪贴板|pasteboard)", re.IGNORECASE)
+_PRIVACY_HELP_LINK_RE = re.compile(r"(?:进一步了解|隐私说明|权限说明|了解详情)\s*$")
+_PRIVACY_CONTEXT_RE = re.compile(r"(?:仅可访问|图库|相册|隐私|权限|个人信息|数据安全|安全访问)")
 _BLOCKED_EFFECTS = frozenset({"noop", "blind", "failed", "oscillation_2", "toggled"})
+
+
+def _coord_bucket(
+    center: tuple[int, int] | None, screen_width: int, screen_height: int
+) -> tuple[int, int] | None:
+    if center is None:
+        return None
+    w = max(1, int(screen_width or 1260))
+    h = max(1, int(screen_height or 2720))
+    return (int(center[0] * 24 / w), int(center[1] * 48 / h))
 
 
 @dataclass
@@ -37,6 +50,7 @@ class PageCoverage:
 
     visited_sids: set[str] = field(default_factory=set)
     blocked_sids: set[str] = field(default_factory=set)
+    cooled_coord_buckets: set[tuple[int, int]] = field(default_factory=set)
     external_sids: dict[str, int] = field(default_factory=dict)
     scroll_count: int = 0
     actions_taken: int = 0
@@ -47,11 +61,21 @@ def _is_permission_overlay(bundle: str) -> bool:
     return bool(_SYSTEM_OVERLAY_RE.match((bundle or "").strip()))
 
 
+def _is_clipboard_permission_dialog(screen: NormalizedScreen) -> bool:
+    fg = str(screen.foreground_bundle or "")
+    if _CLIPBOARD_PERM_RE.search(fg):
+        return True
+    blob = " ".join((el.text or el.description or "") for el in screen.elements[:20])
+    return bool(blob and _CLIPBOARD_PERM_RE.search(blob))
+
+
 def _is_destructive_element(el: UIElement) -> bool:
     blob = f"{el.text or ''} {el.description or ''}".strip()
     if not blob:
         return False
-    return bool(_DESTRUCTIVE_RE.search(blob) or _LEGAL_DOC_LINK_RE.match(blob))
+    if _DESTRUCTIVE_RE.search(blob) or _LEGAL_DOC_LINK_RE.match(blob):
+        return True
+    return bool(_PRIVACY_HELP_LINK_RE.search(blob) and _PRIVACY_CONTEXT_RE.search(blob))
 
 
 def _is_exit_confirm_screen(screen: NormalizedScreen) -> bool:
@@ -165,8 +189,26 @@ class AuditCoverageTracker:
             cov.back_exits_app = True
         if self._handle_app_departure(cov, last, screen):
             return
+        if last.pre_bundle == self.target_bundle and _is_clipboard_permission_dialog(screen):
+            # Triggering a clipboard permission prompt (e.g. when tapping a search input box)
+            # must not permanently mark the underlying control as visited/blocked.
+            self.unchanged_streak = 0
+            return
         same_page = self.page_key(screen) == (last.pre_bundle, last.page_sig)
         self._update_sid_buckets(cov, last.stable_id, effect, same_page=same_page)
+        if same_page:
+            if effect in {"progress", "toggled"}:
+                cov.cooled_coord_buckets.clear()
+            elif (
+                last.action == ActionType.TAP.value
+                and effect in {"noop", "blind", "failed", "oscillation_2"}
+                and last.target_center is not None
+            ):
+                bucket = _coord_bucket(
+                    last.target_center, screen.screen_width, screen.screen_height
+                )
+                if bucket is not None:
+                    cov.cooled_coord_buckets.add(bucket)
         self.unchanged_streak = self.unchanged_streak + 1 if effect == "noop" else 0
         self.stagnant_steps = 0 if is_new_sig else self.stagnant_steps + 1
 
@@ -223,7 +265,12 @@ class AuditCoverageTracker:
             if not (el.clickable or el.editable):
                 continue
             sid = stable_element_identity(el, screen)
-            if (sid in blocked and not _is_reusable_dismiss(el, screen)) or _is_destructive_element(el):
+            bucket = _coord_bucket(el.bounds.center, screen.screen_width, screen.screen_height)
+            in_cooled = bucket is not None and bucket in cov.cooled_coord_buckets
+            if (
+                ((sid in blocked or in_cooled) and not _is_reusable_dismiss(el, screen))
+                or _is_destructive_element(el)
+            ):
                 out.add(el.index)
         return out
 

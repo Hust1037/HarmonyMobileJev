@@ -652,6 +652,113 @@ class TestUiNormalizer(unittest.TestCase):
         for tab in ("首页", "发现", "我"):
             self.assertIn(tab, texts)
 
+    def test_same_bounds_clickable_leaf_replaces_container_and_clears_hoisted_text(self) -> None:
+        tree = {
+            "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2720]"},
+            "children": [
+                {
+                    "attributes": {
+                        "type": "Swiper",
+                        "longClickable": True,
+                        "scrollable": True,
+                        "clickable": False,
+                        "bounds": "[120,160][1120,270]",
+                    },
+                    "children": [
+                        {
+                            "attributes": {
+                                "type": "Text",
+                                "text": "错误轮播文案",
+                                "clickable": False,
+                                "bounds": "[140,180][500,250]",
+                            },
+                            "children": [],
+                        },
+                        {
+                            "attributes": {
+                                "type": "NativeNode",
+                                "id": "NativeNode_575",
+                                "clickable": True,
+                                "bounds": "[120,160][1120,270]",
+                            },
+                            "children": [],
+                        },
+                    ],
+                },
+                {
+                    "attributes": {
+                        "type": "Image",
+                        "id": "searchBoxPos0",
+                        "clickable": True,
+                        "bounds": "[30,165][110,265]",
+                    },
+                    "children": [],
+                },
+            ],
+        }
+        scr = normalize_harmony_layout(tree)
+        leaf_hits = [e for e in scr.elements if e.element_id == "NativeNode_575"]
+        self.assertEqual(len(leaf_hits), 1)
+        leaf = leaf_hits[0]
+        self.assertTrue(leaf.clickable)
+        self.assertFalse(leaf.scrollable)
+        self.assertEqual(leaf.text, "")
+
+        # Unified "搜索输入框" label across Jev candidate, Jev state, and LLM prompt state
+        from harmony_mobile_jev.cognition.criteria import build_interactive_criteria
+        from harmony_mobile_jev.cognition.criteria_ranking import build_jev_candidates
+
+        cands = build_jev_candidates(scr, goal="搜索", compact=True)
+        icrit = build_interactive_criteria(scr, goal="搜索", compact=True)
+        jev_state = scr.to_jev_state(max_elements=20)
+        prompt_state = scr.to_prompt_state(max_elements=20)
+
+        idx_s = str(leaf.index)
+        self.assertIn("搜索输入框", cands[idx_s])
+        self.assertIn("搜索输入框", icrit[idx_s])
+        self.assertIn("搜索输入框", jev_state)
+        self.assertIn("搜索输入框", prompt_state)
+
+        aux_el = next(e for e in scr.elements if e.element_id == "searchBoxPos0")
+        self.assertNotIn("icon(search", cands[str(aux_el.index)])
+        self.assertNotIn("icon(search", icrit[str(aux_el.index)])
+        self.assertNotIn("icon(search", jev_state)
+        self.assertNotIn("searchBoxPos0", prompt_state)
+
+    def test_permission_overlay_does_not_mark_search_box_visited(self) -> None:
+        from harmony_mobile_jev.core.models import ActionType, AgentAction, Bounds, NormalizedScreen, UIElement
+        from harmony_mobile_jev.runtime.audit_coverage import AuditCoverageTracker
+
+        search_el = UIElement(
+            index=1, element_id="NativeNode_575", node_type="NativeNode", text="", description="",
+            clickable=True, scrollable=False, editable=False, bounds=Bounds(120, 160, 1120, 270),
+        )
+        home_scr = NormalizedScreen(
+            foreground_bundle="com.taobao.taobao", fingerprint="tb_home", screen_width=1260,
+            screen_height=2720, elements=[search_el],
+        )
+        perm_scr = NormalizedScreen(
+            foreground_bundle="com.huawei.hmos.security.privacycenter", fingerprint="perm_clip",
+            screen_width=1260, screen_height=2720,
+            elements=[
+                UIElement(
+                    index=0, element_id="p0", node_type="Text", text="允许淘宝读取剪贴板？",
+                    description="", clickable=False, scrollable=False, editable=False,
+                    bounds=Bounds(100, 1200, 1160, 1320),
+                )
+            ],
+        )
+        tracker = AuditCoverageTracker(target_bundle="com.taobao.taobao")
+        tracker.observe_screen(home_scr)
+        tracker.record_step(
+            step=1, owner="jev", screen=home_scr,
+            action=AgentAction(action=ActionType.TAP, target_index=1, confidence=0.8, source="jev"),
+            executed=True,
+        )
+        tracker.observe_screen(perm_scr)
+        # Returning to home screen must keep search box unvisited & unexcluded
+        self.assertNotIn(1, tracker.excluded_indices(home_scr))
+
 
 if __name__ == "__main__":
     unittest.main()

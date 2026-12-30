@@ -383,9 +383,20 @@ class MobilerunConsole:
                 self._write(f"⚠️  {self._c('1;33', f'Goal stopped ({res.stop_reason}):')}")
                 self._write(f"   {res.goal}")
         else:
-            self._write(
-                f"🛡️  {self._c('1;32', f'Audit completed: {len(res.findings)} finding(s)')}"
-            )
+            completed_reasons = {"audit_completed", "clipboard_bait_observed"}
+            stop_reason = (res.stop_reason or "").strip()
+            if not stop_reason or stop_reason == "audit_completed":
+                self._write(
+                    f"🛡️  {self._c('1;32', f'Audit completed: {len(res.findings)} finding(s)')}"
+                )
+            elif stop_reason in completed_reasons:
+                self._write(
+                    f"🛡️  {self._c('1;32', f'Audit completed ({stop_reason}): {len(res.findings)} finding(s)')}"
+                )
+            else:
+                self._write(
+                    f"⚠️  {self._c('1;33', f'Audit stopped ({stop_reason}): {len(res.findings)} finding(s)')}"
+                )
             for f in res.findings:
                 self._write(
                     f"  - [{f.severity}] {f.category} (p={f.probability:.2f}) | {f.evidence}"

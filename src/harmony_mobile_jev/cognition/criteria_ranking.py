@@ -211,11 +211,13 @@ def _is_visited_element(el: UIElement, visited_set: set[str]) -> bool:
 from ..core.screen_format import (
     _duplicate_interactive_labels,
     apply_borrowed_jev_label,
+    apply_wide_search_label,
     compute_jev_row_anchors,
     compute_jev_row_layout,
     compute_jev_row_unnamed_slots,
     infer_borrowed_text_map,
     jev_region_slot_tag,
+    wide_search_input_indices,
 )
 
 
@@ -233,6 +235,7 @@ def _format_jev_candidate_label(
     dup_labels: set[str] | None = None,
     row_anchors: dict[int, str] | None = None,
     row_unnamed_slots: dict[int, tuple[int, int]] | None = None,
+    wide_search_ids: set[int] | None = None,
 ) -> str:
     label = (
         el.to_jev_label(max_text_len=max_text_len)
@@ -240,6 +243,7 @@ def _format_jev_candidate_label(
         else el.to_brief_label(max_text_len=max_text_len)
     )
     label = apply_borrowed_jev_label(label, el, borrowed_map)
+    label = apply_wide_search_label(label, el, screen, wide_search_ids)
     if el.index in ordinals:
         label = f"{label} [#{ordinals[el.index]}]"
     if _is_visited_element(el, visited_set) or el.to_jev_label(max_text_len=max_text_len) in visited_set:
@@ -340,6 +344,7 @@ def build_jev_candidates(
     row_anchors = compute_jev_row_anchors(ordered_rows) if compact else None
     row_unnamed_slots = compute_jev_row_unnamed_slots(ordered_rows) if compact else None
     dup_labels = _duplicate_interactive_labels(screen) if compact else None
+    wide_search_ids = wide_search_input_indices(screen)
     return {
         str(el.index): _format_jev_candidate_label(
             el,
@@ -354,6 +359,7 @@ def build_jev_candidates(
             dup_labels=dup_labels,
             row_anchors=row_anchors,
             row_unnamed_slots=row_unnamed_slots,
+            wide_search_ids=wide_search_ids,
         )
         for el in selected
     }

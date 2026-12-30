@@ -510,6 +510,59 @@ class TestMobilerunOutputConstraints(unittest.TestCase):
         self.assertEqual(dec["done_when"], "出现回答正文")
         self.assertEqual(dec["text_bindings"], {"搜索词": "鸿蒙智行"})
 
+    def test_allow_app_launch_false_schema_validator_and_client(self) -> None:
+        tool_exec = build_mobile_action_tool(
+            mode="audit", role="executor", has_plan=False, allow_tap_xy=False, allow_app_launch=False
+        )
+        props = tool_exec["input_schema"]["properties"]
+        self.assertNotIn("OPEN_APP", props["action"]["enum"])
+        self.assertNotIn("bundle_name", props)
+
+        with self.assertRaises(OutputValidationError) as ctx:
+            validate_and_sanitize_decision(
+                {"action": "OPEN_APP", "reasoning": "try launch"},
+                mode="audit",
+                role="executor",
+                has_plan=False,
+                valid_indices={0},
+                allow_app_launch=False,
+            )
+        self.assertIn("allow_app_launch=False", str(ctx.exception))
+
+        client = GenerativeLLMClient(provider="anthropic", api_key="sk-test", model="claude-test")
+        sent_payloads: list[dict[str, Any]] = []
+
+        def fake_post(url: str, payload: dict[str, Any], headers: dict[str, str]):
+            del url, headers
+            sent_payloads.append(payload)
+            return (
+                {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu_wait",
+                            "name": "emit_mobile_action",
+                            "input": {"action": "WAIT", "reasoning": "stay in app"},
+                        }
+                    ],
+                    "usage": {"input_tokens": 50, "output_tokens": 10},
+                },
+                {},
+            )
+
+        client._post_json = fake_post  # type: ignore[method-assign]
+        client.decide(
+            mode="audit",
+            goal="审计目标",
+            screen_state="Foreground: com.demo.shop\nElements:\n  [0] Button(click) \"首页\"",
+            recent_actions=[],
+            installed_apps=None,
+            role="executor",
+        )
+        sent_tool = sent_payloads[0]["tools"][0]["input_schema"]["properties"]
+        self.assertNotIn("OPEN_APP", sent_tool["action"]["enum"])
+        self.assertNotIn("bundle_name", sent_tool)
+
 
 if __name__ == "__main__":
     unittest.main()

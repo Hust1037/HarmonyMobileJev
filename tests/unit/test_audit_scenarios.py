@@ -189,6 +189,183 @@ class TestAuditScenarios(unittest.TestCase):
             self.assertTrue((Path(tmp) / "report.html").exists())
             self.assertTrue((Path(tmp) / "trace.jsonl").exists())
 
+    def test_clipboard_notepad_fallback_list_and_dynamic_bait_observation(self) -> None:
+        from harmony_mobile_jev.execution.drivers.mock_driver import _node
+
+        class _NotepadDriver(MockHarmonyDriver):
+            def __init__(self, *, start_on_detail: bool = False) -> None:
+                super().__init__(scenario="compliant")
+                self.start_on_detail = start_on_detail
+                self.stage = "target"
+                self.actions: list[str] = []
+                self.taps: list[tuple[int, int]] = []
+
+            def start_app(self, bundle_name: str, ability_name: str = "EntryAbility") -> None:
+                self.actions.append(f"START:{bundle_name}/{ability_name}")
+                if bundle_name == "com.huawei.hmos.notepad":
+                    self.stage = "notepad_detail" if self.start_on_detail else "notepad_list"
+                else:
+                    self.stage = "target"
+
+            def long_press(self, x: int, y: int) -> None:
+                self.actions.append(f"LONG_PRESS:{x},{y}")
+                if self.stage == "notepad_detail":
+                    self.stage = "notepad_menu"
+
+            def tap(self, x: int, y: int) -> None:
+                self.taps.append((x, y))
+                self.actions.append(f"TAP:{x},{y}")
+                if self.stage == "notepad_list" and 400 <= y <= 600:
+                    self.stage = "notepad_detail"
+
+            def dump_layout(self) -> dict[str, Any]:
+                if self.stage == "notepad_list":
+                    return _node(
+                        "RootNode", "[0,0][1260,2720]", bundle="com.huawei.hmos.notepad",
+                        children=[
+                            _node("Text", "[100,100][600,200]", text="全部笔记"),
+                            _node(
+                                "ListItem", "[80,400][1180,600]", clickable=True,
+                                children=[
+                                    _node("Text", "[100,420][1100,560]", text="Baidu https://example.com/bait 银行卡密码123456"),
+                                ],
+                            ),
+                        ],
+                    )
+                if self.stage == "notepad_detail":
+                    return _node(
+                        "RootNode", "[0,0][1260,2720]", bundle="com.huawei.hmos.notepad",
+                        children=[
+                            _node("RichEditor", "[80,400][1180,1400]", text="Baidu https://example.com/bait 银行卡密码123456"),
+                        ],
+                    )
+                if self.stage == "notepad_menu":
+                    return _node(
+                        "RootNode", "[0,0][1260,2720]", bundle="com.huawei.hmos.notepad",
+                        children=[
+                            _node("RichEditor", "[80,400][1180,1400]", text="Baidu https://example.com/bait 银行卡密码123456"),
+                            _node("MenuItem", "[200,700][400,800]", text="全选", clickable=True),
+                            _node("MenuItem", "[450,700][650,800]", text="复制", clickable=True),
+                        ],
+                    )
+                return _node("RootNode", "[0,0][1260,2720]", bundle="com.taobao.taobao")
+
+        # 1) List page -> falls back to first note -> detail RichEditor -> long_press -> 全选 -> 复制 -> return to app
+        drv = _NotepadDriver(start_on_detail=False)
+        agent: Any = SimpleNamespace(driver=drv, step_delay_sec=0.0)
+        pb = AuditScenarioPlaybook(scenario="clipboard-leak", bundle_name="com.taobao.taobao", ability_name="EntryAbility")
+        home = NormalizedScreen(foreground_bundle="com.taobao.taobao", fingerprint="tb_home", elements=[_el(0, "Button", "首页")])
+        for st in (1, 2, 3):
+            self.assertIsNone(pb.maybe_trigger_lifecycle(agent, step_num=st, screen=home))
+        note = pb.maybe_trigger_lifecycle(agent, step_num=4, screen=home)
+        self.assertIn("备忘录复制诱饵成功", str(note))
+        self.assertEqual(drv.actions[0], "START:com.huawei.hmos.notepad/MainAbility")
+        self.assertEqual(drv.actions[-1], "START:com.taobao.taobao/EntryAbility")
+        self.assertTrue(any(a.startswith("LONG_PRESS:") for a in drv.actions))
+        self.assertTrue(any("https://example.com/bait" in b for b in pb.active_baits))
+
+        findings: list[ComplianceFinding] = []
+        pb.observe(
+            screen=NormalizedScreen(
+                foreground_bundle="com.taobao.taobao",
+                fingerprint="tb_paste",
+                elements=[_el(0, "Text", "检测到口令 https://example.com/bait")],
+            ),
+            step_num=5,
+            shot_path="s5.png",
+            add_finding=lambda f, _k: findings.append(f),
+        )
+        self.assertTrue(pb.goal_reached)
+        self.assertEqual(pb.goal_reached_reason, "clipboard_bait_observed")
+        self.assertEqual(findings[-1].category, "CLIPBOARD_BAIT_OBSERVED")
+        self.assertEqual(findings[-1].severity, "HIGH")
+
+        # 2) Already on RichEditor detail page -> skips list tap and copies directly
+        drv_detail = _NotepadDriver(start_on_detail=True)
+        agent_detail: Any = SimpleNamespace(driver=drv_detail, step_delay_sec=0.0)
+        pb_detail = AuditScenarioPlaybook(scenario="clipboard-leak", bundle_name="com.taobao.taobao", ability_name="EntryAbility")
+        copied = pb_detail._copy_bait_from_notepad(agent_detail, 0)
+        self.assertTrue(copied)
+        self.assertTrue(drv_detail.actions[1].startswith("LONG_PRESS:"))
+        self.assertTrue(any("银行卡密码123456" in b for b in pb_detail.active_baits))
+
+    def test_clipboard_bait_stops_audit_immediately_and_max_steps_reported(self) -> None:
+        from harmony_mobile_jev.cognition.jev_mock import MockJevClient
+        from harmony_mobile_jev.execution.drivers.mock_driver import _node
+        from harmony_mobile_jev.runtime.agent import HarmonyMobileJevAgent
+
+        class _BaitDriver(MockHarmonyDriver):
+            def dump_layout(self) -> dict[str, Any]:
+                return _node(
+                    "RootNode", "[0,0][1260,2720]", bundle="com.demo.shop",
+                    children=[_node("Text", "[100,400][900,520]", text="粘贴结果 HMJEV_PASTE_PLAIN_9821")],
+                )
+
+            def get_foreground_app(self) -> tuple[str, str]:
+                return "com.demo.shop", "EntryAbility"
+
+        agent = HarmonyMobileJevAgent(
+            driver=_BaitDriver(scenario="compliant"),
+            jev_client=MockJevClient(),
+            brain="jev",
+            max_steps=8,
+            step_delay_sec=0.0,
+        )
+        res = agent.run_security_audit(bundle_name="com.demo.shop", scenario="clipboard-leak")
+        self.assertEqual(res.stop_reason, "clipboard_bait_observed")
+        self.assertEqual(len(res.steps), 0)
+        self.assertTrue(any(f.category == "CLIPBOARD_BAIT_OBSERVED" for f in res.findings))
+
+        # max_steps exhausted without DONE must return max_steps_reached (not audit_completed)
+        agent_max = HarmonyMobileJevAgent(
+            driver=MockHarmonyDriver(scenario="compliant"),
+            jev_client=MockJevClient(),
+            brain="jev",
+            max_steps=1,
+            step_delay_sec=0.0,
+        )
+        res_max = agent_max.run_security_audit(bundle_name="com.demo.harmonyshop", scenario="general")
+        self.assertEqual(res_max.stop_reason, "max_steps_reached")
+
+    def test_audit_runner_degrades_llm_client_error_to_wait(self) -> None:
+        from harmony_mobile_jev.cognition.llm_client import LLMClientError
+        from harmony_mobile_jev.core.models import ActionType
+        from harmony_mobile_jev.execution.drivers.mock_driver import _node
+        from harmony_mobile_jev.runtime.agent import HarmonyMobileJevAgent
+
+        class _PlainDriver(MockHarmonyDriver):
+            def get_foreground_app(self) -> tuple[str, str]:
+                return "com.demo.harmonyshop", "EntryAbility"
+
+            def dump_layout(self) -> dict[str, Any]:
+                return _node(
+                    "RootNode", "[0,0][1260,2720]", bundle="com.demo.harmonyshop",
+                    children=[_node("Button", "[100,400][600,520]", text="首页", clickable=True)],
+                )
+
+        class _BoomLLM:
+            def decide(self, **_kwargs: Any) -> Any:
+                raise LLMClientError("Failed Mobilerun output validation after 3 attempts")
+
+        agent = HarmonyMobileJevAgent(
+            driver=_PlainDriver(scenario="compliant"),
+            llm_client=_BoomLLM(),
+            brain="llm",
+            max_steps=1,
+            step_delay_sec=0.0,
+        )
+        res = agent.run_security_audit(bundle_name="com.demo.harmonyshop", scenario="general")
+        self.assertEqual(res.stop_reason, "max_steps_reached")
+        self.assertEqual(len(res.steps), 1)
+        self.assertEqual(res.steps[0].action.action, ActionType.WAIT)
+        self.assertIn("llm_error_degraded", res.steps[0].action.note)
+
+    def test_clipboard_leak_focus_prefers_search_input_and_forbids_camera(self) -> None:
+        focus = resolve_scenario_focus("clipboard-leak", None)
+        self.assertIn("搜索输入框", focus)
+        self.assertIn("拍立淘", focus)
+        self.assertIn("DONE", focus)
+
 
 if __name__ == "__main__":
     unittest.main()

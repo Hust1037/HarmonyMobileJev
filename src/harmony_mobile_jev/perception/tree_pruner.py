@@ -152,6 +152,10 @@ def make_candidate_dict(
     raw_hint: str = "",
     cand_uid: int = 0,
     parent_uid: int | None = None,
+    explicit_clickable: bool = False,
+    is_leaf: bool = True,
+    hoisted_text: bool = False,
+    long_clickable_only: bool = False,
 ) -> dict[str, Any]:
     return {
         "node_type": node_type,
@@ -171,6 +175,10 @@ def make_candidate_dict(
         "_post_seq": post_seq,
         "_cand_uid": cand_uid,
         "_parent_uid": parent_uid,
+        "_explicit_clickable": explicit_clickable,
+        "_is_leaf": is_leaf,
+        "_hoisted_text": hoisted_text,
+        "_long_clickable_only": long_clickable_only,
     }
 
 
@@ -535,6 +543,7 @@ def evaluate_node_emission(
                 merged = ([effective_text] if effective_text else []) + extra_texts
                 effective_text = " | ".join(merged[:12])
 
+    info["hoisted"] = hoisted
     in_status_bar = bool(
         bounds is not None
         and screen_h >= 1000
@@ -624,11 +633,26 @@ def evaluate_candidate_slot(
         if existing_idx is None:
             seen_clickable_bounds[bkey] = len(candidates)
             return True, None
-        if (editable and not candidates[existing_idx]["editable"]) or (
-            not candidates[existing_idx]["raw_text"]
-            and not candidates[existing_idx]["raw_desc"]
-            and not candidates[existing_idx].get("raw_hint")
-            and has_label
+        prev = candidates[existing_idx]
+        prefer_explicit_clickable_leaf = bool(
+            info["clickable"]
+            and not info["has_children"]
+            and not prev.get("editable")
+            and (
+                not prev.get("_is_leaf", True)
+                or not prev.get("_explicit_clickable", True)
+                or prev.get("node_type") in LAYOUT_CONTAINER_TYPES
+            )
+        )
+        if (
+            (editable and not prev["editable"])
+            or prefer_explicit_clickable_leaf
+            or (
+                not prev["raw_text"]
+                and not prev["raw_desc"]
+                and not prev.get("raw_hint")
+                and has_label
+            )
         ):
             return False, existing_idx
         return False, None
