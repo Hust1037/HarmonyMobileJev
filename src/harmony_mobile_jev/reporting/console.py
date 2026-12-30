@@ -6,7 +6,15 @@ import os
 import sys
 from typing import Any, TextIO
 
-from ..core.models import ActionType, AgentAction, ComplianceFinding, NormalizedScreen, RunResult, UIElement
+from ..core.models import (
+    ActionType,
+    AgentAction,
+    ComplianceFinding,
+    NormalizedScreen,
+    RunResult,
+    UIElement,
+    format_screen_dump_lines,
+)
 from .reporter import format_duration_ms
 
 
@@ -162,6 +170,16 @@ class MobilerunConsole:
                 f"🔄 {self._c('1;36', f'Step {step}/{max_steps}')} "
                 f"{self._c('2', f'| {fg} ({len(screen.elements)} elements)')}"
             )
+            if os.getenv("HMJEV_LOG_DUMP", "1").strip().lower() not in {"0", "false", "off", "no"}:
+                max_dump = max(1, int(os.getenv("HMJEV_LOG_DUMP_MAX", "40") or "40"))
+                dump_lines = format_screen_dump_lines(screen, max_elements=max_dump + 1)
+                if dump_lines:
+                    shown = dump_lines[:max_dump]
+                    self._write(f"   📋 {self._c('2', f'Dump ({len(screen.elements)} elements):')}")
+                    for ln in shown:
+                        self._write(f"      {self._c('2', ln)}")
+                    if len(screen.elements) > len(shown):
+                        self._write(f"      {self._c('2', f'... (+{len(screen.elements) - len(shown)} more)')}")
             if screen.needs_visual_fallback:
                 reasons = ", ".join(screen.visual_fallback_reasons)
                 self._write(f"   👁️  {self._c('33', f'Visual blind spot detected: {reasons}')}")

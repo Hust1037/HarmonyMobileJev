@@ -90,9 +90,19 @@ def _render_html_report(result: RunResult) -> str:
         act = s.action
         target_str = (
             f"idx={act.target_index}"
+            + (f" ({s.target_label})" if s.target_label else "")
             if act.target_index is not None
             else (act.bundle_name or "-")
         )
+        dump_html = ""
+        if s.screen_dump:
+            dump_body = html.escape("\n".join(s.screen_dump))
+            dump_html = (
+                f"<details style='margin-top:4px'><summary class='muted' style='cursor:pointer'>"
+                f"查看本步 dump ({len(s.screen_dump)} 项)</summary>"
+                f"<pre style='margin:4px 0 0;font-size:11px;max-height:220px;overflow:auto;"
+                f"background:#f8fafc;padding:6px;border-radius:4px'>{dump_body}</pre></details>"
+            )
         nouls_str = ", ".join(f"{k}={v:.2f}" for k, v in s.jev_nouls.items()) or "-"
         alerts_str = ", ".join(a.rule_id for a in s.sanitizer_alerts) or "-"
         srv_part = f" / srv {s.server_decide_ms:.0f}ms" if s.server_decide_ms is not None else ""
@@ -100,7 +110,7 @@ def _render_html_report(result: RunResult) -> str:
             f"<tr>"
             f"<td>#{s.step}</td>"
             f"<td><code>{html.escape(s.foreground_bundle or '-')}</code><br>"
-            f"<span class='muted'>fp:{s.screen_fingerprint} ({s.element_count} els)</span></td>"
+            f"<span class='muted'>fp:{s.screen_fingerprint} ({s.element_count} els)</span>{dump_html}</td>"
             f"<td><strong>{html.escape(act.action.value)}</strong> ({html.escape(target_str)})"
             f"<br><span class='muted'>{html.escape(act.source)} · conf={act.confidence:.2f}"
             f"{(' · ' + html.escape(act.note)) if act.note else ''}</span></td>"

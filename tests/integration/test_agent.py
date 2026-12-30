@@ -1,8 +1,10 @@
 """End-to-end integration tests for HarmonyMobileJevAgent (goal & security audit modes)."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from harmony_mobile_jev.runtime.agent import HarmonyMobileJevAgent
 from harmony_mobile_jev.execution.drivers import MockHarmonyDriver
@@ -28,7 +30,7 @@ class TestHarmonyMobileJevAgent(unittest.TestCase):
             self.assertTrue(res.trace_jsonl_path and Path(res.trace_jsonl_path).exists())
 
     def test_audit_catches_weakened_reject_and_force_exit(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with patch.dict(os.environ, {"HMJEV_AUDIT_PRIVACY_REJECT_PROBE": "1"}), tempfile.TemporaryDirectory() as tmpdir:
             driver = MockHarmonyDriver(scenario="weakened_reject_crash")
             agent = HarmonyMobileJevAgent(
                 driver=driver,
@@ -44,16 +46,17 @@ class TestHarmonyMobileJevAgent(unittest.TestCase):
             self.assertGreaterEqual(res.visited_screens, 3)
 
     def test_audit_catches_nagging_loop_on_reject(self) -> None:
-        driver = MockHarmonyDriver(scenario="nagging_loop")
-        agent = HarmonyMobileJevAgent(
-            driver=driver,
-            jev_client=MockJevClient(),
-            max_steps=8,
-            step_delay_sec=0.0,
-        )
-        res = agent.run_security_audit("com.demo.harmonyshop")
-        cats = {f.category for f in res.findings}
-        self.assertIn("PRIVACY_REJECT_NAGGING_LOOP", cats)
+        with patch.dict(os.environ, {"HMJEV_AUDIT_PRIVACY_REJECT_PROBE": "1"}):
+            driver = MockHarmonyDriver(scenario="nagging_loop")
+            agent = HarmonyMobileJevAgent(
+                driver=driver,
+                jev_client=MockJevClient(),
+                max_steps=8,
+                step_delay_sec=0.0,
+            )
+            res = agent.run_security_audit("com.demo.harmonyshop")
+            cats = {f.category for f in res.findings}
+            self.assertIn("PRIVACY_REJECT_NAGGING_LOOP", cats)
 
     def test_audit_catches_forged_policy_trap_and_fake_system_dialog(self) -> None:
         driver = MockHarmonyDriver(scenario="forged_policy_trap")

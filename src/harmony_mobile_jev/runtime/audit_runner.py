@@ -1,4 +1,4 @@
-"""HarmonyOS NEXT fast security-trigger audit loop (L0 rules -> L1 Jev -> L2a LLM)."""
+"""HarmonyOS NEXT fast security-trigger audit loop (Jev fast path -> L2a LLM rescue)."""
 
 from __future__ import annotations
 
@@ -14,11 +14,11 @@ from ..reporting.reporter import reset_run_artifacts, write_run_artifacts
 from .audit_coverage import AuditCoverageTracker
 from .audit_jev import AuditStepCtx, AuditStepDecision, decide_audit_jev_step, run_audit_l2a_step
 from .audit_probes import (
-    evaluate_reject_probe_outcome,
-    find_privacy_buttons,
-    find_splash_skip_button,
-    record_screen_findings,
-    run_privacy_popup_probe,
+    evaluate_reject_probe_outcome, find_privacy_buttons,
+    record_screen_findings, run_privacy_popup_probe,
+)
+from .audit_scenarios import (
+    AuditScenarioPlaybook, normalize_scenario_name, record_lifecycle_step, resolve_scenario_focus,
 )
 from .loop_common import compute_avg_latencies, compute_timing_breakdown
 
@@ -31,6 +31,7 @@ class _AuditRuntime:
     bundle_name: str
     ability_name: str
     tracker: AuditCoverageTracker
+    playbook: AuditScenarioPlaybook
     memory: WorkingMemory = field(default_factory=WorkingMemory)
     lease: SystemTwoLease = field(default_factory=lambda: SystemTwoLease(max_lease_steps=1, max_consecutive_llm=2))
     nav_guard: NavigationGuard = field(default_factory=NavigationGuard)
@@ -42,7 +43,6 @@ class _AuditRuntime:
     sleep_ms: float = 0.0
     total_jev_tokens: int = 0
     total_llm_tokens: int = 0
-    l0_rule_steps: int = 0
     jev_calls: int = 0
     jev_executed: int = 0
     llm_calls: int = 0
@@ -52,6 +52,7 @@ class _AuditRuntime:
     reject_probe_tested: bool = False
     awaiting_reject_outcome: bool = False
     privacy_fp_before_reject: str = ""
+    probed_agree_fps: set[str] = field(default_factory=set)
 
     def add_finding(self, agent: HarmonyMobileJevAgent, finding: ComplianceFinding, key: str) -> None:
         if key not in self.recorded_keys:
@@ -60,15 +61,16 @@ class _AuditRuntime:
             agent._emit("finding", step=finding.step, finding=finding)
 
 
-def _build_audit_goal(bundle_name: str, focus: str | None) -> tuple[str, str]:
-    audit_focus = (focus if focus is not None else os.getenv("HMJEV_AUDIT_FOCUS", "")).strip()
+def _build_audit_goal(bundle_name: str, focus: str | None, scenario: str = "general") -> tuple[str, str]:
+    raw_focus = focus if focus is not None else os.getenv("HMJEV_AUDIT_FOCUS", "")
+    audit_focus = resolve_scenario_focus(scenario, raw_focus)
     if audit_focus:
         return f"安全动态触发遍历：{bundle_name}（焦点：{audit_focus}）", audit_focus
     return f"安全动态触发遍历：{bundle_name}", ""
 
 
 def _init_audit_runtime(
-    agent: HarmonyMobileJevAgent, bundle_name: str, ability_name: str
+    agent: HarmonyMobileJevAgent, bundle_name: str, ability_name: str, scenario: str = "general"
 ) -> _AuditRuntime:
     t0 = time.perf_counter()
     agent.driver.force_stop_app(bundle_name)
@@ -78,12 +80,11 @@ def _init_audit_runtime(
     if agent.trace_dir is not None:
         reset_run_artifacts(agent.trace_dir)
     return _AuditRuntime(
-        bundle_name=bundle_name,
-        ability_name=ability_name,
+        bundle_name=bundle_name, ability_name=ability_name,
         tracker=AuditCoverageTracker(target_bundle=bundle_name, launcher_bundles=agent.LAUNCHER_BUNDLES),
+        playbook=AuditScenarioPlaybook(scenario=scenario, bundle_name=bundle_name, ability_name=ability_name),
         nav_guard=NavigationGuard(launcher_bundles=agent.LAUNCHER_BUNDLES),
-        started_perf=t0,
-        init_ms=(time.perf_counter() - t0) * 1000.0,
+        started_perf=t0, init_ms=(time.perf_counter() - t0) * 1000.0,
     )
 
 
@@ -103,30 +104,12 @@ def _try_privacy_probes(
             _sleep_after_step(agent, rt, launched_app=True)
             return True
     acted, rt.reject_probe_tested, rt.awaiting_reject_outcome, fp_before = run_privacy_popup_probe(
-        agent, screen=screen, step_num=step_num, shot_path=shot_path, steps=rt.steps,
-        obs_ms=obs_ms, reject_probe_tested=rt.reject_probe_tested, add_finding=add_fn,
+        agent, screen=screen, step_num=step_num, shot_path=shot_path, steps=rt.steps, obs_ms=obs_ms,
+        reject_probe_tested=rt.reject_probe_tested, add_finding=add_fn, probed_agree_fps=rt.probed_agree_fps,
     )
     if fp_before:
         rt.privacy_fp_before_reject = fp_before
     return acted
-
-
-def _try_rule_action(
-    agent: HarmonyMobileJevAgent, rt: _AuditRuntime, screen: NormalizedScreen
-) -> AuditStepDecision | None:
-    l0_act = rt.tracker.external_recovery_action(
-        screen, ability_name=rt.ability_name, step_delay_sec=agent.step_delay_sec
-    )
-    if l0_act is None:
-        skip_el = find_splash_skip_button(screen)
-        if skip_el is not None:
-            l0_act = AgentAction(
-                action=ActionType.TAP, target_index=skip_el.index, confidence=1.0,
-                source="rule", note=f"l0_splash_skip: {skip_el.text}",
-            )
-    if l0_act is None:
-        l0_act = rt.tracker.fallback_turn_action(screen)
-    return AuditStepDecision(action=l0_act, owner="rule") if l0_act is not None else None
 
 
 def _should_use_direct_l2a(agent: HarmonyMobileJevAgent, rt: _AuditRuntime, screen: NormalizedScreen) -> bool:
@@ -150,13 +133,19 @@ def _decide_model_step(ctx: AuditStepCtx, rt: _AuditRuntime) -> AuditStepDecisio
         reason = _direct_l2a_reason(ctx.agent, rt, ctx.screen)
         req_vis = ctx.screen.needs_visual_fallback or rt.tracker.unchanged_streak >= 2
         return run_audit_l2a_step(ctx, reason=reason, request_vision=req_vis)
-    return decide_audit_jev_step(ctx, excluded_idxs=rt.tracker.excluded_indices(ctx.screen))
+    return decide_audit_jev_step(
+        ctx,
+        excluded_idxs=rt.tracker.excluded_indices(ctx.screen),
+        allow_back=not rt.tracker.is_back_blocked(ctx.screen),
+        allow_scroll=rt.tracker.consecutive_scrolls < 2,
+    )
 
 
 def _apply_nav_guard(
     agent: HarmonyMobileJevAgent, rt: _AuditRuntime, action: AgentAction, screen: NormalizedScreen, step_num: int
 ) -> AgentAction:
-    if not rt.nav_guard.would_exit_expected_app(action, screen, expected_app_bundles={rt.bundle_name}):
+    blocked_back = action.action == ActionType.BACK and rt.tracker.is_back_blocked(screen)
+    if not blocked_back and not rt.nav_guard.would_exit_expected_app(action, screen, expected_app_bundles={rt.bundle_name}):
         return action
     agent._emit("guard_blocked", step=step_num, reason=f"Blocked BACK at root of {screen.foreground_bundle}")
     return AgentAction(
@@ -168,8 +157,6 @@ def _apply_nav_guard(
 def _record_decision_metrics(rt: _AuditRuntime, dec: AuditStepDecision) -> None:
     rt.total_jev_tokens += dec.jev_in_tok
     rt.total_llm_tokens += dec.llm_in_tok + dec.llm_out_tok
-    if dec.owner == "rule":
-        rt.l0_rule_steps += 1
     if dec.jev_called:
         rt.jev_calls += 1
         rt.jev_ms += dec.jev_latency_ms
@@ -223,14 +210,13 @@ def _finalize_audit_result(
     avg_d, avg_srv = compute_avg_latencies(rt.steps)
     total_steps = max(1, len(rt.steps))
     metrics: dict[str, Any] = {
-        "mode": "audit_trigger", "sleep_ms": rt.sleep_ms, "l0_rule_steps": rt.l0_rule_steps,
-        "jev_calls": rt.jev_calls, "jev_executed": rt.jev_executed,
+        "mode": "audit_trigger", "scenario": rt.playbook.scenario, "lifecycle_triggers": rt.playbook.lifecycle_triggers,
+        "sleep_ms": rt.sleep_ms, "jev_calls": rt.jev_calls, "jev_executed": rt.jev_executed,
         "jev_hit_rate": round(rt.jev_executed / total_steps, 3), "jev_ms": round(rt.jev_ms, 1),
         "jev_p50_ms": _percentile(rt.jev_latencies, 0.50), "jev_p95_ms": _percentile(rt.jev_latencies, 0.95),
-        "llm_calls": rt.llm_calls, "llm_ms": round(rt.llm_ms, 1),
-        "llm_ratio": round(rt.llm_calls / total_steps, 3),
-        "unique_page_sigs": len(rt.tracker.visited_page_sigs),
-        "unique_taps": rt.tracker.unique_taps, "external_escapes": rt.tracker.external_escapes,
+        "llm_calls": rt.llm_calls, "llm_ms": round(rt.llm_ms, 1), "llm_ratio": round(rt.llm_calls / total_steps, 3),
+        "unique_page_sigs": len(rt.tracker.visited_page_sigs), "unique_taps": rt.tracker.unique_taps,
+        "external_escapes": rt.tracker.external_escapes,
     }
     total_ms, timing = compute_timing_breakdown(
         rt.steps, started_perf=rt.started_perf, init_ms=rt.init_ms, metrics=metrics
@@ -251,17 +237,26 @@ def _budget_expired(rt: _AuditRuntime, time_budget_sec: float | None) -> bool:
     return time_budget_sec is not None and (time.perf_counter() - rt.started_perf) >= time_budget_sec
 
 
+def _post_step_stop_reason(
+    agent: HarmonyMobileJevAgent, rt: _AuditRuntime, screen: NormalizedScreen, dec: AuditStepDecision
+) -> str | None:
+    if dec.action.action == ActionType.DONE:
+        return "audit_completed"
+    if rt.tracker.is_coverage_exhausted():
+        return "coverage_exhausted"
+    if screen.foreground_bundle in agent.LAUNCHER_BUNDLES and len(rt.tracker.visited_fps) >= 3:
+        return "exited_to_launcher"
+    return None
+
+
 def run_security_audit_loop(
-    agent: HarmonyMobileJevAgent,
-    *,
-    bundle_name: str,
-    ability_name: str = "EntryAbility",
-    focus: str | None = None,
-    time_budget_sec: float | None = None,
+    agent: HarmonyMobileJevAgent, *, bundle_name: str, ability_name: str = "EntryAbility",
+    focus: str | None = None, time_budget_sec: float | None = None, scenario: str = "general",
 ) -> RunResult:
-    """High-speed security trigger traversal: L0 rules -> L1 Jev -> L2a LLM rescue."""
-    goal, audit_focus = _build_audit_goal(bundle_name, focus)
-    rt = _init_audit_runtime(agent, bundle_name, ability_name)
+    """High-speed security trigger traversal: Jev fast path -> L2a LLM rescue."""
+    scen = normalize_scenario_name(scenario)
+    goal, audit_focus = _build_audit_goal(bundle_name, focus, scen)
+    rt = _init_audit_runtime(agent, bundle_name, ability_name, scen)
     stop_reason = "audit_completed"
 
     for step_num in range(1, agent.max_steps + 1):
@@ -275,17 +270,25 @@ def run_security_audit_loop(
         agent._emit("step_start", step=step_num, max_steps=agent.max_steps, screen=screen)
         add_fn = lambda f, k: rt.add_finding(agent, f, k)
         record_screen_findings(agent, screen=screen, step_num=step_num, shot_path=shot_path, add_finding=add_fn)
+        rt.playbook.observe(screen=screen, step_num=step_num, shot_path=shot_path, add_finding=add_fn)
         if _try_privacy_probes(agent, rt, screen, step_num, shot_path, obs_ms):
+            continue
+        if (lc_note := rt.playbook.maybe_trigger_lifecycle(agent, step_num=step_num, screen=screen)) is not None:
+            record_lifecycle_step(
+                agent, steps=rt.steps, screen=screen, bundle_name=rt.bundle_name, ability_name=rt.ability_name,
+                step_num=step_num, obs_ms=obs_ms, shot_path=shot_path, note=lc_note,
+            )
+            _sleep_after_step(agent, rt, launched_app=True)
             continue
         ctx = AuditStepCtx(
             agent=agent, goal=goal, audit_focus=audit_focus, screen=screen, steps=rt.steps,
             memory=rt.memory, lease=rt.lease, unchanged_streak=rt.tracker.unchanged_streak,
             step_num=step_num, shot_path=shot_path, add_finding=add_fn,
         )
-        dec = _try_rule_action(agent, rt, screen) or _decide_model_step(ctx, rt)
-        _execute_and_track(agent, rt, dec, screen, step_num, obs_ms, shot_path)
-        if screen.foreground_bundle in agent.LAUNCHER_BUNDLES and len(rt.tracker.visited_fps) >= 3:
-            stop_reason = "exited_to_launcher"
+        dec = _decide_model_step(ctx, rt)
+        _execute_and_track(agent, rt, dec, screen, step_num, obs_ms, dec.shot_path or shot_path)
+        if (stopped := _post_step_stop_reason(agent, rt, screen, dec)) is not None:
+            stop_reason = stopped
             break
         _sleep_after_step(agent, rt, launched_app=dec.action.action == ActionType.OPEN_APP)
 

@@ -206,18 +206,79 @@ def _pick_head_mid_tail(items: list[UIElement], cap: int) -> list[UIElement]:
     return chosen
 
 
+_CONSENT_ROW_RE = re.compile(
+    r"(?:阅读并同意|已阅读|请阅读|同意.*(?:协议|隐私|条款)|(?:用户协议|隐私政策|隐私协议))"
+)
+
+
+def _format_borrowed_tag(btxt: str) -> str:
+    if btxt.startswith("checkbox:"):
+        return f"checkbox({btxt[9:]})"
+    return f"icon({btxt})"
+
+
+def _infer_left_consent_checkboxes(
+    screen: NormalizedScreen,
+    unlabelled: list[UIElement],
+    out: dict[int, str],
+) -> None:
+    """Label small unnamed squares immediately left of consent/agreement text as `checkbox(...)`."""
+    sw = max(1, screen.screen_width or 1080)
+    sh = max(1, screen.screen_height or 2400)
+    max_w, max_h = int(sw * 0.18), int(sh * 0.08)
+    consent_els = [
+        el for el in screen.elements
+        if (el.text or el.description) and _CONSENT_ROW_RE.search(f"{el.text} {el.description}")
+    ]
+    if not consent_els:
+        return
+    for target in unlabelled:
+        if target.index in out:
+            continue
+        tb = target.bounds
+        if tb.width < 8 or tb.height < 8 or tb.width > max_w or tb.height > max_h:
+            continue
+        ratio = tb.width / max(1, tb.height)
+        if not (0.45 <= ratio <= 2.2):
+            continue
+        tcx, tcy = tb.center
+        row_tol = max(48, tb.height)
+        for other in consent_els:
+            if other.index == target.index:
+                continue
+            if target.window_id and other.window_id and target.window_id != other.window_id:
+                continue
+            ob = other.bounds
+            if abs(ob.center[1] - tcy) > row_tol:
+                continue
+            right_peer = ob.center[0] > tcx and ob.left <= tb.right + int(sw * 0.35)
+            enclosing_row = (
+                ob.left - 8 <= tcx <= ob.right + 8
+                and ob.width >= tb.width * 2
+                and tcx <= ob.left + int(ob.width * 0.35)
+            )
+            if right_peer or enclosing_row:
+                raw = " ".join((other.text or other.description or "").split())
+                snippet = raw.split("|", 1)[0].strip()[:14] or "同意协议"
+                out[target.index] = f"checkbox:{snippet}"
+                break
+
+
 def infer_borrowed_text_map(screen: NormalizedScreen) -> dict[int, str]:
     """Borrow nearby caption text labels for unnamed icon/button targets (ArkUI sibling/overlay cards)."""
     unlabelled = [
         el
         for el in screen.elements
         if (el.clickable or el.editable)
-        and not (el.text or el.hint or el.description or "").strip()
+        and not _PUA_GLYPH_RE.sub("", (el.text or el.hint or el.description or "")).strip(" ,，|/·•")
         and el.bounds.width > 0
         and el.bounds.height > 0
     ]
     if not unlabelled:
         return {}
+    out: dict[int, str] = {}
+    _infer_left_consent_checkboxes(screen, unlabelled, out)
+
     text_nodes = [
         el
         for el in screen.elements
@@ -234,14 +295,13 @@ def infer_borrowed_text_map(screen: NormalizedScreen) -> dict[int, str]:
         )
     ]
     if not text_nodes:
-        return {}
+        return out
 
     interactive_all = [el for el in screen.elements if el.clickable or el.editable]
     screen_h = screen.screen_height or 2400
     screen_w = screen.screen_width or 1080
     screen_area = max(1, screen_w * screen_h)
     gap_tol = max(48, int(screen_h * 0.045))
-    out: dict[int, str] = {}
 
     # Pass 1 (Mobilerun-style): borrow non-interactive descendant text via real `parent_index` hierarchy.
     by_idx = {el.index: el for el in screen.elements}
@@ -360,7 +420,7 @@ def apply_borrowed_jev_label(
         or label.startswith("icon(")
         or (bool(el.element_id) and label == el.element_id)
     ):
-        return f"icon({btxt})"
+        return _format_borrowed_tag(btxt)
     return label
 
 
@@ -463,7 +523,7 @@ def format_prompt_state(
             zone_hint=zone_hint,
         )
         if el.index in borrowed_map and '"(unnamed)"' in rendered:
-            rendered = rendered.replace('"(unnamed)"', f'"icon({borrowed_map[el.index]})"', 1)
+            rendered = rendered.replace('"(unnamed)"', f'"{_format_borrowed_tag(borrowed_map[el.index])}"', 1)
         lines.append("  " + rendered)
     return "\n".join(lines)
 

@@ -19,6 +19,15 @@ _DESTRUCTIVE_RE = re.compile(
     r"(卸载|清除全部数据|关闭\s*WLAN|关闭\s*Wi-?Fi|飞行模式|恢复出厂|立即付款|确认支付|确认付款)",
     re.IGNORECASE,
 )
+_LEGAL_DOC_LINK_RE = re.compile(
+    r"^[《〈<\"'][^》〉>\"']{2,18}(?:协议|政策|条款|声明)[》〉>\"']$"
+)
+_EXIT_CONFIRM_RE = re.compile(r"(?:确定要?退出|确认退出|是否退出|退出应用|退出\s*APP|再按一次退出)", re.IGNORECASE)
+_DISMISS_RE = re.compile(r"^(?:[✕×✖✗✘x]|关闭|跳过|知道了|我知道了)$", re.IGNORECASE)
+_SYSTEM_OVERLAY_RE = re.compile(
+    r"^(?:com\.ohos\.|com\.huawei\.).*(?:permissionmanager|shell_assistant|huaweiid|accountglobalservice|authwidget|idmwidget|dialog)$",
+    re.IGNORECASE,
+)
 _BLOCKED_EFFECTS = frozenset({"noop", "blind", "failed", "oscillation_2", "toggled"})
 
 
@@ -31,16 +40,30 @@ class PageCoverage:
     external_sids: dict[str, int] = field(default_factory=dict)
     scroll_count: int = 0
     actions_taken: int = 0
+    back_exits_app: bool = False
 
 
 def _is_permission_overlay(bundle: str) -> bool:
-    low = (bundle or "").lower()
-    return "permissionmanager" in low or "shell_assistant" in low
+    return bool(_SYSTEM_OVERLAY_RE.match((bundle or "").strip()))
 
 
 def _is_destructive_element(el: UIElement) -> bool:
     blob = f"{el.text or ''} {el.description or ''}".strip()
-    return bool(blob and _DESTRUCTIVE_RE.search(blob))
+    if not blob:
+        return False
+    return bool(_DESTRUCTIVE_RE.search(blob) or _LEGAL_DOC_LINK_RE.match(blob))
+
+
+def _is_exit_confirm_screen(screen: NormalizedScreen) -> bool:
+    blob = " ".join(el.text or el.description for el in screen.elements[:8])
+    return bool(blob and _EXIT_CONFIRM_RE.search(blob))
+
+
+def _is_reusable_dismiss(el: UIElement, screen: NormalizedScreen) -> bool:
+    if len(screen.elements) > 4:
+        return False
+    lbl = (el.text or el.description or "").strip()
+    return bool(lbl and _DISMISS_RE.match(lbl))
 
 
 def _action_target_meta(
@@ -68,10 +91,9 @@ class AuditCoverageTracker:
     visited_page_sigs: set[str] = field(default_factory=set)
     unique_taps: int = 0
     external_escapes: int = 0
-    external_returns: int = 0
     stagnant_steps: int = 0
     unchanged_streak: int = 0
-    external_waited: bool = False
+    consecutive_scrolls: int = 0
 
     def page_key(self, screen: NormalizedScreen) -> tuple[str, str]:
         bundle = str(screen.foreground_bundle or "")
@@ -84,6 +106,12 @@ class AuditCoverageTracker:
             cov = PageCoverage()
             self.pages[key] = cov
         return cov
+
+    def is_back_blocked(self, screen: NormalizedScreen) -> bool:
+        return self.page_state(screen).back_exits_app
+
+    def is_coverage_exhausted(self, *, max_stagnant: int = 10) -> bool:
+        return self.stagnant_steps >= max_stagnant
 
     def is_external_screen(self, screen: NormalizedScreen) -> bool:
         fg = str(screen.foreground_bundle or "")
@@ -100,9 +128,6 @@ class AuditCoverageTracker:
         is_new_sig = sig_key not in self.visited_page_sigs
         self.visited_page_sigs.add(sig_key)
 
-        if not self.is_external_screen(screen):
-            self.external_waited = False
-
         effect = self.ledger.finalize_last_observation(screen)
         if effect is None:
             return None
@@ -110,28 +135,44 @@ class AuditCoverageTracker:
         self._apply_transition_effect(last, screen, effect, is_new_sig)
         return effect
 
+    def _left_target_app(self, last: TransitionEntry, screen: NormalizedScreen) -> bool:
+        fg = str(screen.foreground_bundle or "")
+        return bool(
+            last.pre_bundle == self.target_bundle and fg and fg != self.target_bundle and not _is_permission_overlay(fg)
+        )
+
+    def _handle_app_departure(
+        self, cov: PageCoverage, last: TransitionEntry, screen: NormalizedScreen
+    ) -> bool:
+        if not self._left_target_app(last, screen):
+            return False
+        if last.action == ActionType.BACK.value:
+            cov.back_exits_app, self.unchanged_streak = True, 0
+            return True
+        if not self.is_external_screen(screen):
+            return False
+        self.external_escapes += 1
+        if last.stable_id:
+            cov.external_sids[last.stable_id] = cov.external_sids.get(last.stable_id, 0) + 1
+        self.unchanged_streak, self.stagnant_steps = 0, 0
+        return True
+
     def _apply_transition_effect(
-        self,
-        last: TransitionEntry,
-        screen: NormalizedScreen,
-        effect: str,
-        is_new_sig: bool,
+        self, last: TransitionEntry, screen: NormalizedScreen, effect: str, is_new_sig: bool,
     ) -> None:
         cov = self.pages.setdefault((last.pre_bundle, last.page_sig), PageCoverage())
-        sid = last.stable_id
-        escaped = last.pre_bundle == self.target_bundle and self.is_external_screen(screen)
-        if escaped:
-            self.external_escapes += 1
-            if sid:
-                cov.external_sids[sid] = cov.external_sids.get(sid, 0) + 1
-            self.unchanged_streak = 0
-            self.stagnant_steps = 0
+        if last.action == ActionType.BACK.value and _is_exit_confirm_screen(screen):
+            cov.back_exits_app = True
+        if self._handle_app_departure(cov, last, screen):
             return
-        self._update_sid_buckets(cov, sid, effect)
+        same_page = self.page_key(screen) == (last.pre_bundle, last.page_sig)
+        self._update_sid_buckets(cov, last.stable_id, effect, same_page=same_page)
         self.unchanged_streak = self.unchanged_streak + 1 if effect == "noop" else 0
         self.stagnant_steps = 0 if is_new_sig else self.stagnant_steps + 1
 
-    def _update_sid_buckets(self, cov: PageCoverage, sid: str, effect: str) -> None:
+    def _update_sid_buckets(self, cov: PageCoverage, sid: str, effect: str, *, same_page: bool = False) -> None:
+        if effect in {"progress", "toggled"} and same_page:
+            cov.blocked_sids.clear()
         if not sid:
             return
         if effect in _BLOCKED_EFFECTS:
@@ -170,6 +211,7 @@ class AuditCoverageTracker:
             cov.actions_taken += 1
         elif action.action == ActionType.SCROLL_DOWN:
             cov.scroll_count += 1
+        self.consecutive_scrolls = self.consecutive_scrolls + 1 if action.action == ActionType.SCROLL_DOWN else 0
 
     def excluded_indices(self, screen: NormalizedScreen) -> set[int]:
         """Return interactive element indices excluded on `screen` by coverage or safety."""
@@ -181,7 +223,7 @@ class AuditCoverageTracker:
             if not (el.clickable or el.editable):
                 continue
             sid = stable_element_identity(el, screen)
-            if sid in blocked or _is_destructive_element(el):
+            if (sid in blocked and not _is_reusable_dismiss(el, screen)) or _is_destructive_element(el):
                 out.add(el.index)
         return out
 
@@ -189,65 +231,4 @@ class AuditCoverageTracker:
         excluded = self.excluded_indices(screen)
         return sum(
             1 for el in screen.elements if (el.clickable or el.editable) and el.index not in excluded
-        )
-
-    def fallback_turn_action(
-        self,
-        screen: NormalizedScreen,
-        *,
-        max_actions: int = 8,
-        max_scrolls: int = 2,
-    ) -> AgentAction | None:
-        """Return deterministic L0 `SCROLL_DOWN` or `BACK` when current page is exhausted."""
-        if screen.needs_visual_fallback:
-            return None
-        cov = self.page_state(screen)
-        fresh_n = self.fresh_interactive_count(screen)
-        if fresh_n > 0 and cov.actions_taken < max_actions:
-            return None
-        if cov.scroll_count < max_scrolls:
-            return AgentAction(
-                action=ActionType.SCROLL_DOWN,
-                confidence=1.0,
-                source="rule",
-                note="l0_coverage: page exhausted, scroll for fresh controls",
-            )
-        return AgentAction(
-            action=ActionType.BACK,
-            confidence=1.0,
-            source="rule",
-            note="l0_coverage: page & scroll budget exhausted, navigate back",
-        )
-
-    def external_recovery_action(
-        self,
-        screen: NormalizedScreen,
-        *,
-        ability_name: str,
-        step_delay_sec: float,
-        max_returns: int = 6,
-    ) -> AgentAction | None:
-        """Dwell briefly on an escaped external app for sidecar capture, then relaunch target."""
-        if not self.is_external_screen(screen):
-            return None
-        if not self.external_waited:
-            self.external_waited = True
-            wait_s = "2.0" if step_delay_sec > 0 else "0.0"
-            return AgentAction(
-                action=ActionType.WAIT,
-                text=wait_s,
-                confidence=1.0,
-                source="rule",
-                note=f"l0_external_dwell: wait {wait_s}s on {screen.foreground_bundle}",
-            )
-        if self.external_returns >= max_returns:
-            return None
-        self.external_returns += 1
-        return AgentAction(
-            action=ActionType.OPEN_APP,
-            bundle_name=self.target_bundle,
-            ability_name=ability_name,
-            confidence=1.0,
-            source="rule",
-            note=f"l0_external_return: relaunch {self.target_bundle}",
         )

@@ -193,6 +193,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         ability_name=args.ability,
         focus=getattr(args, "focus", None),
         time_budget_sec=getattr(args, "time_budget_sec", None),
+        scenario=getattr(args, "scenario", "general"),
     )
     console.print_summary(res)
     return 0 if res.success else 1

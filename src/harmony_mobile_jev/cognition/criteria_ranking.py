@@ -260,6 +260,30 @@ def _format_jev_candidate_label(
     return label
 
 
+_PUA_GLYPH_RE = re.compile(r"[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]+")
+
+
+def _is_center_blocked_by_inner_clickable(screen: NormalizedScreen, target: UIElement) -> bool:
+    """True when `target`'s tap center lands inside a strictly smaller named clickable control."""
+    if target.editable:
+        return False
+    cx, cy = target.bounds.center
+    target_area = max(1, target.bounds.area)
+    for other in screen.elements:
+        if other.index == target.index or not other.enabled or not (other.clickable or other.editable):
+            continue
+        if other.window_id and target.window_id and other.window_id != target.window_id:
+            continue
+        if other.bounds.area >= int(target_area * 0.75):
+            continue
+        clean_lbl = _PUA_GLYPH_RE.sub("", f"{other.text or ''} {other.description or ''}").strip()
+        if not (clean_lbl or other.editable):
+            continue
+        if other.bounds.left <= cx <= other.bounds.right and other.bounds.top <= cy <= other.bounds.bottom:
+            return True
+    return False
+
+
 def build_jev_candidates(
     screen: NormalizedScreen,
     *,
@@ -279,6 +303,11 @@ def build_jev_candidates(
     ]
     if not interactive:
         return {}
+    wants_long_press = bool(goal and re.search(r"(?:长按|long[\s_-]*press)", goal, re.IGNORECASE))
+    if not wants_long_press and len(interactive) > 1:
+        unblocked = [el for el in interactive if not _is_center_blocked_by_inner_clickable(screen, el)]
+        if unblocked:
+            interactive = unblocked
 
     goal_ordinal = extract_goal_ordinal(goal)
     ordinals = compute_goal_ordinals(screen, goal) if goal_ordinal is not None else {}

@@ -138,6 +138,13 @@ class ComplianceFinding:
         return asdict(self)
 
 
+def format_screen_dump_lines(screen: NormalizedScreen, max_elements: int = 80) -> list[str]:
+    """Extract compact per-element dump lines (`[0] Button(click) ...`) for step logs/traces."""
+    raw = screen.to_prompt_state(max_elements=max_elements, max_text_len=64)
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip().startswith("[")]
+    return lines
+
+
 @dataclass
 class StepTrace:
     step: int
@@ -160,6 +167,7 @@ class StepTrace:
     error: str | None = None
     target_label: str = ""
     owner: str = ""
+    screen_dump: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -168,6 +176,8 @@ class StepTrace:
             "screen_fingerprint": self.screen_fingerprint,
             "foreground_bundle": self.foreground_bundle,
             "element_count": self.element_count,
+            "target_label": self.target_label,
+            "screen_dump": self.screen_dump,
             "action": self.action.to_dict(),
             "owner": self.owner or self.action.source,
             "executed": self.executed,
@@ -265,6 +275,7 @@ __all__ = [
     "RunResult",
     "SanitizerAlert",
     "StepTrace",
+    "format_screen_dump_lines",
     "UIElement",
     "_GENERIC_JEV_NODE_TYPES",
     "_is_synthetic_element_id",

@@ -16,7 +16,13 @@ from ..cognition.criteria import rank_installed_apps_for_llm, shrink_for_token_b
 from ..cognition.jev_client import JevClientError
 from ..cognition.llm_client import LLMDecision
 from ..cognition.router import WorkingMemory
-from ..core.models import ActionType, AgentAction, NormalizedScreen, StepTrace
+from ..core.models import (
+    ActionType,
+    AgentAction,
+    NormalizedScreen,
+    StepTrace,
+    format_screen_dump_lines,
+)
 from ..reporting.console import format_tool_output
 
 if TYPE_CHECKING:
@@ -147,6 +153,7 @@ def execute_and_record_step(
         error=err,
         target_label=target_label,
         owner=owner or action.source,
+        screen_dump=format_screen_dump_lines(screen),
     )
     steps.append(trace)
     if agent.trace_dir is not None:

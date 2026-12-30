@@ -14,6 +14,9 @@ from ..core.models import ActionType, AgentAction, NormalizedScreen, UIElement
 from .drivers.base import HarmonyDriver
 
 
+_PUA_RE = re.compile(r"[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]+")
+
+
 def find_tap_conflict(
     screen: NormalizedScreen,
     target: UIElement,
@@ -51,7 +54,9 @@ def find_tap_conflict(
             and other.bounds.top <= y <= other.bounds.bottom
         ):
             continue
-        if not (str(other.text or "").strip() or str(other.description or "").strip() or other.editable):
+        clean_txt = _PUA_RE.sub("", str(other.text or "")).strip()
+        clean_desc = _PUA_RE.sub("", str(other.description or "")).strip()
+        if not (clean_txt or clean_desc or other.editable):
             continue
         if conflict is None or other.bounds.area < conflict.bounds.area:
             conflict = other
@@ -148,7 +153,7 @@ class ActionExecutor:
             except Exception:
                 cur_fg = ""
         fg_changed = bool(cur_fg and screen.foreground_bundle and cur_fg != screen.foreground_bundle)
-        if not fg_changed and decide_ms < 1500.0:
+        if not fg_changed and decide_ms < 8000.0:
             return None
 
         dump_fn = getattr(self.driver, "dump_layout", None)
@@ -178,13 +183,22 @@ class ActionExecutor:
             if screen.foreground_bundle and eff_fg and eff_fg != screen.foreground_bundle:
                 return f"stale_screen: foreground changed {screen.foreground_bundle} -> {eff_fg}"
 
-            if decide_ms >= 1500.0 and fresh_scr.elements and fresh_scr.fingerprint != screen.fingerprint:
+            collapsed_webview = len(screen.elements) >= 5 and len(fresh_scr.elements) <= 2
+            if (
+                decide_ms >= 8000.0
+                and fresh_scr.elements
+                and not collapsed_webview
+                and fresh_scr.fingerprint != screen.fingerprint
+            ):
                 old_lbl = (el.text or el.description or el.hint or "").strip().lower()
                 hit_match = any(
                     (fe.clickable or fe.editable)
                     and fe.enabled
                     and (
-                        (fe.bounds.left <= cx <= fe.bounds.right and fe.bounds.top <= cy <= fe.bounds.bottom)
+                        (
+                            fe.bounds.left - 36 <= cx <= fe.bounds.right + 36
+                            and fe.bounds.top - 36 <= cy <= fe.bounds.bottom + 36
+                        )
                         or (old_lbl and old_lbl == (fe.text or fe.description or fe.hint or "").strip().lower())
                     )
                     for fe in fresh_scr.elements

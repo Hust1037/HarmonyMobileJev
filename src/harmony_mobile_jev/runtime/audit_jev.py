@@ -17,6 +17,7 @@ from ..cognition.llm_client import LLMClientError
 from ..cognition.router import SystemTwoLease, WorkingMemory
 from ..core.models import ActionType, AgentAction, ComplianceFinding, NormalizedScreen, StepTrace
 from .audit_probes import find_privacy_buttons, record_llm_audit_findings, record_noul_findings
+from .audit_scenarios import is_system_permission_dialog
 
 if TYPE_CHECKING:
     from .agent import HarmonyMobileJevAgent
@@ -61,6 +62,7 @@ class AuditStepDecision:
     jev_called: bool = False
     llm_called: bool = False
     noul_map: dict[str, float] = field(default_factory=dict)
+    shot_path: str | None = None
 
 
 @dataclass
@@ -85,27 +87,27 @@ def _should_attach_nouls(screen: NormalizedScreen) -> bool:
 
 
 def _build_audit_questions(
-    goal: str, cands: dict[str, str], screen: NormalizedScreen, allow_delegate: bool, repeat_hint: str
+    goal: str, cands: dict[str, str], screen: NormalizedScreen, allow_delegate: bool,
+    repeat_hint: str, allow_back: bool = True, allow_scroll: bool = True,
 ) -> dict[str, dict[str, Any]]:
     action_criteria = {
         ActionType.TAP.value: "Tap highest-value unvisited trigger control",
-        ActionType.SCROLL_DOWN.value: "Scroll down for more unvisited controls",
+        ActionType.SCROLL_DOWN.value: "Only scroll down when no useful button/tab is visible",
         ActionType.BACK.value: "Go back after current subpage is covered",
     }
     if not cands:
         action_criteria.pop(ActionType.TAP.value, None)
+    if not allow_scroll or is_system_permission_dialog(screen):
+        action_criteria.pop(ActionType.SCROLL_DOWN.value, None)
+    if not allow_back:
+        action_criteria.pop(ActionType.BACK.value, None)
     if allow_delegate:
         action_criteria[DELEGATE_ACTION] = "Only when stuck on text input, login wall, or complex popup"
     questions: dict[str, dict[str, Any]] = {
-        "action": make_choice(
-            f"Goal: {goal}. Prefer high-trigger unvisited features/popups/search/settings.{repeat_hint}",
-            action_criteria,
-        )
+        "action": make_choice(f"Goal: {goal}. Prefer high-trigger unvisited features/popups/search/settings.{repeat_hint}", action_criteria)
     }
     if len(cands) >= 2:
-        questions["target"] = make_choice(
-            f"Goal: {goal}. Pick best unvisited trigger target index.{repeat_hint}", cands
-        )
+        questions["target"] = make_choice(f"Goal: {goal}. Pick best unvisited trigger target index.{repeat_hint}", cands)
     if _should_attach_nouls(screen):
         questions["is_fake_system_dialog"] = make_noul("Imitates HarmonyOS system warning or fake permission popup?")
         questions["is_forced_permission_wall"] = make_noul("Forces sensitive permissions without fair decline?")
@@ -219,7 +221,7 @@ def run_audit_l2a_step(ctx: AuditStepCtx, *, reason: str, request_vision: bool) 
     return AuditStepDecision(
         action=action, owner="l2a", llm_in_tok=llm_dec.input_tokens, llm_out_tok=llm_dec.output_tokens,
         decide_ms=llm_dec.latency_ms, server_decide_ms=llm_dec.server_latency_ms,
-        llm_latency_ms=llm_dec.latency_ms, llm_called=True,
+        llm_latency_ms=llm_dec.latency_ms, llm_called=True, shot_path=shot_path,
     )
 
 
@@ -272,20 +274,19 @@ def _rescue_with_l2a(ctx: AuditStepCtx, pick: _JevRawPick, reason: str, req_vis:
     return dec
 
 
-def decide_audit_jev_step(ctx: AuditStepCtx, *, excluded_idxs: set[int]) -> AuditStepDecision:
+def decide_audit_jev_step(
+    ctx: AuditStepCtx, *, excluded_idxs: set[int], allow_back: bool = True, allow_scroll: bool = True,
+) -> AuditStepDecision:
     """Run one fast Jev trigger selection, escalating to L2a only on genuine blockers."""
     assert ctx.agent.jev is not None
     cands = build_jev_candidates(
-        ctx.screen,
-        goal=f"{DEFAULT_TRIGGER_FOCUS} {ctx.audit_focus}".strip(),
-        max_items=resolve_jev_max_candidates(default=64),
-        excluded_indices=excluded_idxs,
-        compact=True,
+        ctx.screen, goal=f"{DEFAULT_TRIGGER_FOCUS} {ctx.audit_focus}".strip(),
+        max_items=resolve_jev_max_candidates(default=64), excluded_indices=excluded_idxs, compact=True,
     )
     warning = ctx.agent._unchanged_screen_warning(ctx.steps, ctx.screen)
     allow_delegate = ctx.agent.brain == "hybrid" and ctx.agent.llm is not None
     questions = _build_audit_questions(
-        ctx.goal, cands, ctx.screen, allow_delegate, " Avoid repeat." if warning else ""
+        ctx.goal, cands, ctx.screen, allow_delegate, " Avoid repeat." if warning else "", allow_back, allow_scroll
     )
     state = _build_audit_state(
         ctx, resolve_jev_max_elements(default=40), {int(k) for k in cands if k.isdigit()}, excluded_idxs, warning

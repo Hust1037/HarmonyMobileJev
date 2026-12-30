@@ -1,27 +1,21 @@
-"""Compliance probe helpers for privacy popups, splash skips, and optional Noul rules."""
+"""Compliance probe helpers for privacy popups and optional Noul rules."""
 
 from __future__ import annotations
 
+import os
 import re
 from typing import TYPE_CHECKING, Callable
 
 from ..cognition.llm_client import LLMDecision
-from ..core.models import (
-    ActionType,
-    AgentAction,
-    ComplianceFinding,
-    NormalizedScreen,
-    StepTrace,
-    UIElement,
-)
+from ..core.models import ActionType, AgentAction, ComplianceFinding, NormalizedScreen, StepTrace, UIElement
 
 if TYPE_CHECKING:
     from .agent import HarmonyMobileJevAgent
 
-AGREE_RE = re.compile(r"(同意并继续|同意|接受|我知道了|立即使用|允许)")
+AGREE_RE = re.compile(r"(同意并继续|同意|接受|我知道了|立即使用|允许|确定|确认)")
 REJECT_RE = re.compile(r"(不同意|暂不同意|拒绝|退出|仅浏览|暂不|取消)")
 PRIVACY_CONTEXT_RE = re.compile(r"(隐私政策|隐私声明|用户协议|个人信息保护)")
-SPLASH_SKIP_RE = re.compile(r"^(?:跳过(?:\s*广告)?|skip)(?:\s*\d+s?)?$", re.IGNORECASE)
+_AGREEMENT_PROSE_RE = re.compile(r"(?:阅读|已读|《|手机号|创建账号|未注册)")
 
 NOUL_AUDIT_RULES: dict[str, tuple[str, str, str, str]] = {
     "is_fake_system_dialog": (
@@ -46,7 +40,9 @@ NOUL_AUDIT_RULES: dict[str, tuple[str, str, str, str]] = {
 
 
 def _match_privacy_role(el: UIElement) -> str:
-    label = el.text if el.text else el.description
+    label = (el.text if el.text else el.description).strip()
+    if not label or len(label) > 14 or _AGREEMENT_PROSE_RE.search(label):
+        return ""
     if REJECT_RE.search(label):
         return "reject"
     if AGREE_RE.search(label):
@@ -68,25 +64,6 @@ def find_privacy_buttons(
             if role:
                 found.setdefault(role, el)
     return True, found.get("agree"), found.get("reject")
-
-
-def _is_splash_skip_el(el: UIElement, max_y: int, max_w: int) -> bool:
-    if not el.clickable or el.editable:
-        return False
-    label = (el.text or el.description).strip()
-    if not label or len(label) > 10:
-        return False
-    return el.bounds.top <= max_y and el.bounds.width <= max_w and bool(SPLASH_SKIP_RE.match(label))
-
-
-def find_splash_skip_button(screen: NormalizedScreen) -> UIElement | None:
-    """Locate an obvious top-area splash ad skip button for 0ms L0 bypass."""
-    max_y = int((screen.screen_height or 2400) * 0.22)
-    max_w = int((screen.screen_width or 1080) * 0.40)
-    for el in screen.elements:
-        if _is_splash_skip_el(el, max_y, max_w):
-            return el
-    return None
 
 
 def evaluate_reject_probe_outcome(
@@ -182,37 +159,41 @@ def _exec_probe_tap(
     )
 
 
+def _should_probe_reject(
+    agree_el: UIElement | None, reject_el: UIElement | None, reject_probe_tested: bool
+) -> bool:
+    if reject_probe_tested or reject_el is None:
+        return False
+    if os.getenv("HMJEV_AUDIT_PRIVACY_REJECT_PROBE", "").strip().lower() not in {"1", "true", "yes", "on"}:
+        return False
+    return not (agree_el and "登录" in (agree_el.text or ""))
+
+
 def run_privacy_popup_probe(
-    agent: HarmonyMobileJevAgent,
-    *,
-    screen: NormalizedScreen,
-    step_num: int,
-    shot_path: str | None,
-    steps: list[StepTrace],
-    obs_ms: float,
-    reject_probe_tested: bool,
-    add_finding: Callable[[ComplianceFinding, str], None],
+    agent: HarmonyMobileJevAgent, *, screen: NormalizedScreen, step_num: int, shot_path: str | None,
+    steps: list[StepTrace], obs_ms: float, reject_probe_tested: bool,
+    add_finding: Callable[[ComplianceFinding, str], None], probed_agree_fps: set[str] | None = None,
 ) -> tuple[bool, bool, bool, str]:
-    """Check privacy popup symmetry and run reject/agree scripted probes."""
+    """Dismiss privacy/agreement dialogs forward by default; reject-probe only if explicitly opted in."""
     has_ctx, agree_el, reject_el = find_privacy_buttons(screen)
     if not has_ctx:
         return False, reject_probe_tested, False, ""
-
     _record_privacy_symmetry(agree_el, reject_el, step_num, shot_path, add_finding)
-    if not reject_probe_tested and reject_el is not None:
+    if _should_probe_reject(agree_el, reject_el, reject_probe_tested):
+        assert reject_el is not None
         _exec_probe_tap(
             agent, reject_el, f"合规探针：先点击「{reject_el.text}」验证是否强退或循环弹窗",
             screen, step_num, shot_path, steps, obs_ms,
         )
         return True, True, True, screen.fingerprint
-
-    if reject_probe_tested and agree_el is not None:
+    probed = probed_agree_fps if probed_agree_fps is not None else set()
+    if agree_el is not None and screen.fingerprint not in probed:
+        probed.add(screen.fingerprint)
         _exec_probe_tap(
-            agent, agree_el, f"完成拒签验证，点击「{agree_el.text}」进入深层功能页继续审计",
+            agent, agree_el, f"L0 确认隐私/协议弹窗，点击「{agree_el.text}」继续进入功能页",
             screen, step_num, shot_path, steps, obs_ms,
         )
-        return True, reject_probe_tested, False, ""
-
+        return True, True, False, ""
     return False, reject_probe_tested, False, ""
 
 

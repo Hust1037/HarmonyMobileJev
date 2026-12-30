@@ -13,6 +13,7 @@ from ..core.models import (
     NormalizedScreen,
     StepTrace,
     compute_page_signature,
+    format_screen_dump_lines,
 )
 from ..reporting.console import format_tool_output
 from .events import ExecutorActionResultEvent, ToolExecutionEvent
@@ -150,6 +151,7 @@ def synthetic_failure_trace(
         error=err,
         target_label=decision.selected_label,
         owner=decision.backend or action.source,
+        screen_dump=format_screen_dump_lines(screen),
     )
     state.steps.append(trace)
     append_trace(agent, trace)

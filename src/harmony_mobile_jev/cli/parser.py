@@ -180,13 +180,20 @@ def build_cli_parser(
     )
     p_run.set_defaults(func=cmd_run)
 
-    p_audit = sub.add_parser("audit", help="鸿蒙应用动态安全触发遍历模式（L0 规则 + Jev 巡航 + L2a 破障）")
+    p_audit = sub.add_parser("audit", help="鸿蒙应用动态安全触发遍历模式（Jev 巡航 + L2a 破障 + PUA 场景剧本）")
     add_common(p_audit)
     p_audit.add_argument("bundle_pos", nargs="?", metavar="BUNDLE", help="待测鸿蒙应用 BundleName")
     p_audit.add_argument("--bundle", dest="bundle", default=None, help="待测鸿蒙应用 BundleName（默认 com.demo.harmonyshop）")
     p_audit.add_argument("--ability", default="EntryAbility", help="入口 Ability 名称")
     p_audit.add_argument("--steps", "--max-steps", dest="max_steps", type=int, default=None, help="最大探索步数（默认 15）")
     p_audit.add_argument("--budget", dest="time_budget_sec", type=float, default=None, help="可选：最大墙钟时间预算（秒），到时主动收尾")
+    p_audit.add_argument(
+        "--scenario",
+        dest="scenario",
+        choices=["general", "enforce-grant", "clipboard-leak", "contact-leak", "fake-ability", "cookie-leak"],
+        default="general",
+        help="安全触发场景剧本（默认 general；支持 enforce-grant / clipboard-leak / contact-leak / fake-ability / cookie-leak）",
+    )
     p_audit.add_argument("--focus", dest="focus", default=None, help="可选：本次优先触发的安全行为焦点关键词（如：剪贴板 搜索 权限）")
     p_audit.add_argument("--delay", type=float, default=0.4, help="每步操作后等待秒数")
     p_audit.add_argument("--trace-dir", help="轨迹与 HTML 报告输出目录")
