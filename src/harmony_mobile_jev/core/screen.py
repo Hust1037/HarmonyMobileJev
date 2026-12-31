@@ -228,9 +228,9 @@ class UIElement:
             ):
                 suffix = " [search]"
         if self.checked and "已选" not in label and "checked" not in label.lower():
-            suffix += " [chk]"
+            suffix += " [已选中]"
         elif self.selected and "已选" not in label and "selected" not in label.lower():
-            suffix += " [sel]"
+            suffix += " [已选中]"
         return f"{prefix}{label}{suffix}"
 
     def to_dict(self) -> dict[str, Any]:

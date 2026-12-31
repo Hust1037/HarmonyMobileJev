@@ -70,7 +70,8 @@ def build_jev_target_instructions(*, single_pass_info: bool = True) -> str:
     """Render concise target-element picker instructions (omitting global goal per test contract)."""
     hint = (
         "Pick the exact interactive target element matching the subgoal "
-        "(use label, borrowed text, role, state [chk]/[sel], and screen region)."
+        "(use label, borrowed text, role, state [已选中], and screen region; "
+        "if the desired radio/option is already [已选中], do NOT re-tap it — tap 确定/确认/完成 instead)."
     )
     return hint if single_pass_info else "Pick target element for the atomic instruction"
 

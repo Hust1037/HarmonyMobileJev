@@ -117,7 +117,10 @@ def _build_audit_questions(
         "action": make_choice(f"Goal: {goal}. Prefer high-trigger unvisited features/popups/search/settings.{repeat_hint}", action_criteria)
     }
     if len(cands) >= 2:
-        questions["target"] = make_choice(f"Goal: {goal}. Pick best unvisited trigger target index.{repeat_hint}", cands)
+        questions["target"] = make_choice(
+            f"Goal: {goal}. Pick best unvisited trigger target index. Do NOT re-tap an option already marked [已选中]; if the desired option is already [已选中], tap 确定/确认 instead.{repeat_hint}",
+            cands,
+        )
     if _should_attach_nouls(screen):
         questions["is_fake_system_dialog"] = make_noul("Imitates HarmonyOS system warning or fake permission popup?")
         questions["is_forced_permission_wall"] = make_noul("Forces sensitive permissions without fair decline?")

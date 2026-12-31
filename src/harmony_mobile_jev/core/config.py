@@ -44,6 +44,7 @@ CONFIG_TO_ENV: dict[str, str] = {
     "router_literal_direct": "HMJEV_ROUTER_LITERAL_DIRECT",
     "settle_reobserve_sec": "HMJEV_SETTLE_REOBSERVE_SEC",
     "audit_focus": "HMJEV_AUDIT_FOCUS",
+    "audit_scenario_prompts": "HMJEV_AUDIT_SCENARIO_PROMPTS",
 }
 
 DEFAULT_DANGER_KEYWORDS: tuple[str, ...] = (
@@ -175,7 +176,7 @@ def save_user_config(data: dict[str, Any], config_path: Path | None = None) -> P
     """Persist configuration keys into `~/.hmjev/config.json`."""
     path = config_path or get_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    cleaned = {k: v for k, v in data.items() if v is not None and v != ""}
+    cleaned = {k: v for k, v in data.items() if v is not None and v != "" and v != {}}
     path.write_text(
         json.dumps(cleaned, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -226,6 +227,9 @@ def apply_runtime_config(
             joined = ",".join(str(x).strip() for x in val if str(x).strip())
             if joined:
                 os.environ[env_key] = joined
+        elif isinstance(val, dict):
+            if val:
+                os.environ[env_key] = json.dumps(val, ensure_ascii=False)
         elif val is not None and str(val) != "":
             os.environ[env_key] = str(val)
     try:

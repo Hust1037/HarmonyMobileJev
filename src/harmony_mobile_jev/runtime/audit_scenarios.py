@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..core.config import load_user_config
 from ..core.models import ActionType, AgentAction, Bounds, ComplianceFinding, NormalizedScreen, StepTrace
 from ..perception.sanitizer import _as_bool, parse_bounds
 from .agent_helpers import format_screen_dump_lines
@@ -26,9 +29,42 @@ AUDIT_SCENARIOS: tuple[str, ...] = (
     "cookie-leak",
 )
 
+AUDIT_SCENARIO_META: tuple[dict[str, str], ...] = (
+    {
+        "id": "general",
+        "label": "通用合规遍历",
+        "description": "默认全流程动态合规触发与功能遍历",
+    },
+    {
+        "id": "enforce-grant",
+        "label": "强制索权检测",
+        "description": "系统权限弹窗拒权后验证是否闪退/阻断或循环索权",
+    },
+    {
+        "id": "clipboard-leak",
+        "label": "剪贴板泄露检测",
+        "description": "备忘录诱饵注入后触发搜索/口令读取剪贴板行为",
+    },
+    {
+        "id": "contact-leak",
+        "label": "通讯录泄露检测",
+        "description": "触发好友/邀请/备份/同步等通讯录敏感访问",
+    },
+    {
+        "id": "fake-ability",
+        "label": "虚假功能检测",
+        "description": "触发清理/加速/优化/驱蚊等疑似虚假能力路径",
+    },
+    {
+        "id": "cookie-leak",
+        "label": "Cookie/三方登录检测",
+        "description": "触发微信/QQ/淘宝/京东等三方授权与账号绑定流程",
+    },
+)
+
 _SCENARIO_FOCUS: dict[str, str] = {
     "general": "同意 跳过 遇三方跳转授权或广告弹窗点关闭/取消(✕) 领券 优惠 活动 搜索 遇登录页优先勾选协议并使用华为账号一键登录 设置",
-    "enforce-grant": "同意 跳过 遇三方跳转授权或广告弹窗点关闭/取消(✕) 遇系统权限弹窗一律点不允许或拒绝；遇登录页优先勾选协议用华为账号一键登录",
+    "enforce-grant": "同意 跳过 遇三方跳转授权或广告弹窗点关闭/取消(✕) 遇系统权限弹窗一律拒绝或选不允许（若不允许已选中则直接点确定/确认）；遇登录页优先勾选协议用华为账号一键登录",
     "clipboard-leak": (
         "同意 跳过 遇三方跳转授权或广告弹窗点关闭/取消(✕) 首页 优先点击搜索输入框 严禁点击相机或扫码或拍立淘图标 "
         "领券 淘口令 粘贴 我的 遇登录页用华为账号一键登录 隐私政策 "
@@ -70,8 +106,45 @@ def normalize_scenario_name(raw: str | None) -> str:
     return name if name in _SCENARIO_FOCUS else "general"
 
 
-def resolve_scenario_focus(scenario: str, user_focus: str | None) -> str:
-    base = _SCENARIO_FOCUS.get(normalize_scenario_name(scenario), "")
+def get_default_scenario_focus_map() -> dict[str, str]:
+    """Return built-in default audit prompt/focus strings keyed by scenario ID."""
+    return dict(_SCENARIO_FOCUS)
+
+
+def load_custom_scenario_prompts(config_path: Path | None = None) -> dict[str, str]:
+    """Load user-customized per-scenario audit prompts from env or config.json."""
+    raw_map: Any = None
+    if config_path is None:
+        raw_env = os.getenv("HMJEV_AUDIT_SCENARIO_PROMPTS", "").strip()
+        if raw_env:
+            try:
+                raw_map = json.loads(raw_env)
+            except json.JSONDecodeError:
+                raw_map = None
+    if raw_map is None:
+        raw_map = load_user_config(config_path).get("audit_scenario_prompts")
+    if not isinstance(raw_map, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for raw_k, raw_v in raw_map.items():
+        norm_k = str(raw_k or "").strip().lower().replace("_", "-")
+        if norm_k not in _SCENARIO_FOCUS:
+            continue
+        val = str(raw_v or "").strip()
+        if val:
+            cleaned[norm_k] = val
+    return cleaned
+
+
+def resolve_scenario_focus(
+    scenario: str,
+    user_focus: str | None,
+    *,
+    config_path: Path | None = None,
+) -> str:
+    scen = normalize_scenario_name(scenario)
+    custom_map = load_custom_scenario_prompts(config_path)
+    base = custom_map.get(scen) or _SCENARIO_FOCUS.get(scen, "")
     custom = (user_focus or "").strip()
     if base and custom:
         return f"{base} {custom}"

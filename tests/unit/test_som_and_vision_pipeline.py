@@ -610,6 +610,35 @@ class TestSomAndVisionPipeline(unittest.TestCase):
             else:
                 self.assertIn("badge stopped", html_out)
 
+    def test_checked_radio_dedup_and_already_selected_jev_guidance(self) -> None:
+        from harmony_mobile_jev.cognition.criteria_ranking import build_jev_candidates
+        from harmony_mobile_jev.cognition.jev_prompts import build_jev_target_instructions
+        from harmony_mobile_jev.runtime.audit_jev import _build_audit_questions
+
+        allow = _el(8, "Flex", "允许", Bounds(40, 2040, 1220, 2160), clickable=True)
+        deny_row = _el(9, "Flex", "不允许", Bounds(40, 2170, 1220, 2290), clickable=True)
+        deny_row.checked = True
+        deny_radio = _el(10, "Radio", "", Bounds(1080, 2180, 1180, 2280), clickable=True)
+        deny_radio.checked = True
+        confirm = _el(11, "Button", "确定", Bounds(40, 2440, 1220, 2560), clickable=True)
+
+        scr = _sample_screen([allow, deny_row, deny_radio, confirm])
+        cands = build_jev_candidates(scr, goal="拒绝相机权限", compact=True)
+        self.assertIn("8", cands)
+        self.assertIn("9", cands)
+        self.assertIn("11", cands)
+        self.assertNotIn("10", cands)
+        self.assertIn("[已选中]", cands["9"])
+
+        target_hint = build_jev_target_instructions()
+        self.assertIn("[已选中]", target_hint)
+        self.assertIn("确定/确认", target_hint)
+
+        qs = _build_audit_questions("拒绝相机权限", cands, scr, allow_delegate=False, repeat_hint="")
+        target_q_instr = qs["target"]["instructions"]
+        self.assertIn("[已选中]", target_q_instr)
+        self.assertIn("确定/确认", target_q_instr)
+
 
 if __name__ == "__main__":
     unittest.main()

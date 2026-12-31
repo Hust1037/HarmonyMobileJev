@@ -18,6 +18,11 @@ from ..core.config import (
     save_user_config,
 )
 from ..execution.drivers.hdc_driver import HdcUitestDriver, resolve_hdc_bin
+from ..runtime.audit_scenarios import (
+    AUDIT_SCENARIO_META,
+    get_default_scenario_focus_map,
+    normalize_scenario_name,
+)
 
 VALID_SETUP_BRAINS = ("hybrid", "jev", "llm")
 
@@ -110,6 +115,23 @@ def get_setup_snapshot(config_path: Path | None = None) -> dict[str, Any]:
         or (claude_env.get("ANTHROPIC_MODEL", "") if llm_provider == "anthropic" else "")
     ).strip()
 
+    default_prompts = get_default_scenario_focus_map()
+    raw_custom_prompts = saved.get("audit_scenario_prompts")
+    custom_prompts: dict[str, str] = {}
+    if isinstance(raw_custom_prompts, dict):
+        for raw_k, raw_v in raw_custom_prompts.items():
+            norm_k = str(raw_k or "").strip().lower().replace("_", "-")
+            if norm_k not in default_prompts:
+                continue
+            val = str(raw_v or "").strip()
+            if val and val != default_prompts[norm_k]:
+                custom_prompts[norm_k] = val
+    audit_focus = str(saved.get("audit_focus") or os.getenv("HMJEV_AUDIT_FOCUS") or "").strip()
+    scenario_presets = [
+        {**meta, "default_prompt": default_prompts.get(meta["id"], "")}
+        for meta in AUDIT_SCENARIO_META
+    ]
+
     return {
         "config_path": str(cfg_path),
         "config_exists": cfg_path.is_file() if _safe_is_file(cfg_path) else False,
@@ -133,11 +155,14 @@ def get_setup_snapshot(config_path: Path | None = None) -> dict[str, Any]:
             "has_llm_key": bool(raw_llm_key),
             "llm_key_masked": mask_secret(raw_llm_key),
             "llm_from_claude": llm_from_claude,
+            "audit_focus": audit_focus,
+            "audit_scenario_prompts": custom_prompts,
         },
         "presets": {
             "brains": list(BRAIN_MODE_OPTIONS),
             "jev": list(JEV_PRESETS),
             "llm": list(LLM_PRESETS),
+            "audit_scenarios": scenario_presets,
         },
         "sample_command": build_sample_command(brain, max_steps),
     }
@@ -245,6 +270,30 @@ def apply_and_save_setup(
         k = str(payload["llm_api_key"] or "").strip()
         if k and "..." not in k and k != "****":
             updated["llm_api_key"] = k
+
+    # Audit prompt settings
+    if "audit_focus" in payload:
+        val = str(payload["audit_focus"] or "").strip()
+        if val:
+            updated["audit_focus"] = val
+        else:
+            updated.pop("audit_focus", None)
+
+    if "audit_scenario_prompts" in payload and isinstance(payload["audit_scenario_prompts"], dict):
+        default_prompts = get_default_scenario_focus_map()
+        cleaned_prompts: dict[str, str] = {}
+        for raw_k, raw_v in payload["audit_scenario_prompts"].items():
+            norm_k = str(raw_k or "").strip().lower().replace("_", "-")
+            if norm_k not in default_prompts:
+                continue
+            key = normalize_scenario_name(norm_k)
+            val = str(raw_v or "").strip()
+            if val and val != default_prompts[key]:
+                cleaned_prompts[key] = val
+        if cleaned_prompts:
+            updated["audit_scenario_prompts"] = cleaned_prompts
+        else:
+            updated.pop("audit_scenario_prompts", None)
 
     saved_path = save_user_config(updated, cfg_path)
     snap = get_setup_snapshot(saved_path)

@@ -3,6 +3,8 @@
 SETUP_PAGE_SCRIPT = r"""  <script>
     let STATE = null;
     let ACTIVE_MODE = 'hybrid';
+    let ACTIVE_SCENARIO = 'general';
+    let SCENARIO_PROMPTS = {};
 
     function toast(msg, isErr = false) {
       const el = document.getElementById('toast');
@@ -17,6 +19,93 @@ SETUP_PAGE_SCRIPT = r"""  <script>
       const inp = document.getElementById(id);
       if (inp.type === 'password') { inp.type = 'text'; btn.textContent = '隐藏'; }
       else { inp.type = 'password'; btn.textContent = '显示'; }
+    }
+
+    function getScenarioMeta(id) {
+      const list = (STATE && STATE.presets && STATE.presets.audit_scenarios) || [];
+      return list.find(item => item.id === id) || list[0] || null;
+    }
+
+    function isScenarioCustomized(id) {
+      const meta = getScenarioMeta(id);
+      if (!meta) return false;
+      const cur = String(SCENARIO_PROMPTS[id] ?? meta.default_prompt ?? '').trim();
+      const def = String(meta.default_prompt || '').trim();
+      return Boolean(cur) && cur !== def;
+    }
+
+    function renderScenarioTabs() {
+      const box = document.getElementById('scenario-tabs');
+      if (!box) return;
+      box.innerHTML = '';
+      const list = (STATE && STATE.presets && STATE.presets.audit_scenarios) || [];
+      list.forEach(item => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'chip' + (item.id === ACTIVE_SCENARIO ? ' selected' : '');
+        b.dataset.scenario = item.id;
+        b.textContent = item.label;
+        if (isScenarioCustomized(item.id)) {
+          const dot = document.createElement('span');
+          dot.className = 'badge-dot';
+          dot.title = '已自定义提示词';
+          b.appendChild(dot);
+        }
+        b.onclick = () => selectScenario(item.id);
+        box.appendChild(b);
+      });
+    }
+
+    function syncScenarioStatusTag(id) {
+      const tag = document.getElementById('scenario-status-tag');
+      if (!tag) return;
+      const customized = isScenarioCustomized(id);
+      tag.textContent = customized ? '已自定义' : '默认模板';
+      tag.className = 'tag ' + (customized ? 'required' : 'optional');
+    }
+
+    function refreshAuditCmd() {
+      const el = document.getElementById('audit-sample-cmd');
+      if (!el) return;
+      const stepsEl = document.getElementById('max_steps');
+      const steps = parseInt((stepsEl && stepsEl.value) || '15', 10);
+      const stepsPart = steps !== 15 ? ` --steps ${steps}` : '';
+      el.textContent = `hmjev audit <bundle_name> --scenario ${ACTIVE_SCENARIO} --brain ${ACTIVE_MODE}${stepsPart}`;
+    }
+
+    function selectScenario(id) {
+      const meta = getScenarioMeta(id);
+      if (!meta) return;
+      ACTIVE_SCENARIO = meta.id;
+      const desc = document.getElementById('scenario-desc');
+      if (desc) desc.textContent = `${meta.label} (${meta.id}) · ${meta.description}`;
+      const ta = document.getElementById('scenario_prompt_input');
+      if (ta) {
+        const val = SCENARIO_PROMPTS[meta.id];
+        ta.value = val !== undefined ? val : (meta.default_prompt || '');
+      }
+      syncScenarioStatusTag(meta.id);
+      renderScenarioTabs();
+      refreshAuditCmd();
+    }
+
+    function onScenarioPromptInput() {
+      const ta = document.getElementById('scenario_prompt_input');
+      if (!ta) return;
+      SCENARIO_PROMPTS[ACTIVE_SCENARIO] = ta.value;
+      syncScenarioStatusTag(ACTIVE_SCENARIO);
+      renderScenarioTabs();
+    }
+
+    function resetActiveScenarioPrompt() {
+      const meta = getScenarioMeta(ACTIVE_SCENARIO);
+      if (!meta) return;
+      SCENARIO_PROMPTS[meta.id] = meta.default_prompt || '';
+      const ta = document.getElementById('scenario_prompt_input');
+      if (ta) ta.value = meta.default_prompt || '';
+      syncScenarioStatusTag(meta.id);
+      renderScenarioTabs();
+      toast(`已恢复「${meta.label}」默认提示词（点击保存后生效）`);
     }
 
     function selectMode(mode) {
@@ -49,6 +138,7 @@ SETUP_PAGE_SCRIPT = r"""  <script>
       const stepsPart = steps !== 15 ? ` --steps ${steps}` : '';
       document.getElementById('sample-cmd').textContent =
         `hmjev run "打开设置并查看当前 WLAN 和电量" --brain ${ACTIVE_MODE}${stepsPart}`;
+      refreshAuditCmd();
     }
 
     function renderPresets() {
@@ -113,7 +203,21 @@ SETUP_PAGE_SCRIPT = r"""  <script>
       document.getElementById('serial').value = s.serial || '';
       document.getElementById('max_steps').value = s.max_steps || 15;
       document.getElementById('vision').checked = !!s.vision;
+
+      SCENARIO_PROMPTS = {};
+      const scenarios = (snap.presets && snap.presets.audit_scenarios) || [];
+      const customMap = s.audit_scenario_prompts || {};
+      scenarios.forEach(item => {
+        SCENARIO_PROMPTS[item.id] = customMap[item.id] || item.default_prompt || '';
+      });
+      const focusEl = document.getElementById('audit_focus');
+      if (focusEl) focusEl.value = s.audit_focus || '';
+      if (!scenarios.some(item => item.id === ACTIVE_SCENARIO) && scenarios.length) {
+        ACTIVE_SCENARIO = scenarios[0].id;
+      }
+
       renderPresets();
+      selectScenario(ACTIVE_SCENARIO);
       refreshCmd();
     }
 
@@ -134,6 +238,14 @@ SETUP_PAGE_SCRIPT = r"""  <script>
     }
 
     function collectPayload() {
+      const customPrompts = {};
+      const scenarios = (STATE && STATE.presets && STATE.presets.audit_scenarios) || [];
+      scenarios.forEach(item => {
+        const cur = String(SCENARIO_PROMPTS[item.id] ?? '').trim();
+        const def = String(item.default_prompt || '').trim();
+        if (cur && cur !== def) customPrompts[item.id] = cur;
+      });
+      const focusEl = document.getElementById('audit_focus');
       return {
         brain: ACTIVE_MODE,
         hybrid_conf: parseFloat(document.getElementById('hybrid_conf').value),
@@ -148,6 +260,8 @@ SETUP_PAGE_SCRIPT = r"""  <script>
         serial: document.getElementById('serial').value.trim(),
         max_steps: parseInt(document.getElementById('max_steps').value || '15', 10),
         vision: document.getElementById('vision').checked,
+        audit_focus: focusEl ? focusEl.value.trim() : '',
+        audit_scenario_prompts: customPrompts,
       };
     }
 

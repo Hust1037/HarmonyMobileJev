@@ -109,6 +109,10 @@ SETUP_PAGE_HEAD = r"""<!DOCTYPE html>
     }
     .chip:hover { border-color: var(--accent); color: var(--accent); }
     .chip.selected { background: rgba(56, 189, 248, 0.16); border-color: var(--accent); color: var(--accent); }
+    .chip .badge-dot {
+      display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+      background: var(--accent-2); margin-left: 6px; vertical-align: middle;
+    }
 
     .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
     @media (max-width: 720px) { .grid-2 { grid-template-columns: 1fr; } }
@@ -116,12 +120,15 @@ SETUP_PAGE_HEAD = r"""<!DOCTYPE html>
     .field.full { grid-column: 1 / -1; }
     .field label { font-size: 12.5px; color: var(--muted); display: flex; justify-content: space-between; }
     .input-wrap { position: relative; display: flex; align-items: center; }
-    input[type="text"], input[type="password"], input[type="number"], select {
+    input[type="text"], input[type="password"], input[type="number"], select, textarea {
       width: 100%; padding: 10px 12px; border-radius: 9px;
       border: 1px solid var(--border); background: #0c1324; color: var(--text);
       font-size: 13.5px; outline: none; transition: border-color 0.15s;
     }
-    input:focus, select:focus { border-color: var(--accent); }
+    textarea {
+      min-height: 92px; line-height: 1.55; resize: vertical; font-family: inherit;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     .eye-btn {
       position: absolute; right: 8px; background: transparent; border: none;
       color: var(--muted); cursor: pointer; font-size: 12px; padding: 4px 6px;
@@ -342,6 +349,31 @@ SETUP_PAGE_BODY = r"""<body>
             <input type="checkbox" id="vision" style="width:18px;height:18px;accent-color:var(--accent);" />
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- 5. Per-Scenario Audit Prompts -->
+    <section class="section" id="sec-audit-prompts">
+      <div class="section-head">
+        <div class="section-title">
+          5. 安全审计提示词配置 (按任务类型)
+          <span class="tag optional" id="scenario-status-tag">默认模板</span>
+        </div>
+        <button type="button" class="btn" onclick="resetActiveScenarioPrompt()">↺ 恢复默认</button>
+      </div>
+      <div class="chips" id="scenario-tabs"></div>
+      <div class="field full">
+        <label>
+          <span id="scenario-desc">选择任务类型以编辑对应的审计焦点与交互提示词</span>
+        </label>
+        <textarea id="scenario_prompt_input" oninput="onScenarioPromptInput()" placeholder="输入该任务类型的审计焦点与交互指导提示词..."></textarea>
+      </div>
+      <div class="field full" style="margin-top:12px;">
+        <label>全局附加焦点关键词（可选，追加到所有审计任务后，对应 <code>--focus</code> / <code>HMJEV_AUDIT_FOCUS</code>）</label>
+        <input type="text" id="audit_focus" placeholder="可选：所有审计任务都会追加的额外焦点关键词（对应 --focus / HMJEV_AUDIT_FOCUS）" />
+      </div>
+      <div style="margin-top:12px;font-size:12px;color:var(--muted);">
+        审计命令预览：<code id="audit-sample-cmd" style="color:#bae6fd;">hmjev audit &lt;bundle_name&gt; --scenario general --brain hybrid</code>
       </div>
     </section>
   </div>

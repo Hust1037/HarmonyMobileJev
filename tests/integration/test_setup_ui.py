@@ -206,6 +206,90 @@ class TestSetupInterfaces(unittest.TestCase):
                     os.environ.clear()
                     os.environ.update(old_env)
 
+    def test_web_setup_custom_audit_scenario_prompts_roundtrip(self) -> None:
+        from harmony_mobile_jev.cli.setup_web import dispatch_setup_request
+        from harmony_mobile_jev.runtime.audit_scenarios import (
+            get_default_scenario_focus_map,
+            resolve_scenario_focus,
+        )
+
+        defaults = get_default_scenario_focus_map()
+        custom_enforce = "遇到权限单选弹窗若不允许已选中则直接点击确定；其余广告弹窗点击关闭"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            with patch("harmony_mobile_jev.cli.setup_service.load_claude_settings_env", return_value={}):
+                # 1. GET / exposes Section 5 prompt editor controls
+                st_html, _, raw_html = dispatch_setup_request("GET", "/", config_path=cfg_path)
+                self.assertEqual(st_html, 200)
+                html = raw_html.decode("utf-8")
+                self.assertIn("安全审计提示词配置", html)
+                self.assertIn("scenario-tabs", html)
+                self.assertIn("scenario_prompt_input", html)
+
+                # 2. GET /api/state returns all 6 scenario templates
+                st_state, _, raw_state = dispatch_setup_request("GET", "/api/state", config_path=cfg_path)
+                self.assertEqual(st_state, 200)
+                state = json.loads(raw_state.decode("utf-8"))
+                self.assertEqual(len(state["presets"]["audit_scenarios"]), 6)
+                self.assertEqual(state["settings"]["audit_scenario_prompts"], {})
+
+                # 3. POST /api/save stores only customized non-empty prompts differing from default
+                st_save, _, raw_save = dispatch_setup_request(
+                    "POST",
+                    "/api/save",
+                    {
+                        "brain": "hybrid",
+                        "audit_focus": "隐私弹窗",
+                        "audit_scenario_prompts": {
+                            "enforce-grant": custom_enforce,
+                            "clipboard-leak": defaults["clipboard-leak"],  # matches default -> ignored
+                            "contact-leak": "   ",  # empty -> ignored
+                            "unknown_scenario": "should be dropped",
+                        },
+                    },
+                    config_path=cfg_path,
+                )
+                self.assertEqual(st_save, 200)
+                save_data = json.loads(raw_save.decode("utf-8"))
+                self.assertTrue(save_data["ok"])
+                self.assertEqual(
+                    save_data["snapshot"]["settings"]["audit_scenario_prompts"],
+                    {"enforce-grant": custom_enforce},
+                )
+                self.assertEqual(save_data["snapshot"]["settings"]["audit_focus"], "隐私弹窗")
+
+                # 4. Subsequent save omitting audit_scenario_prompts preserves existing overrides
+                st_save2, _, _ = dispatch_setup_request(
+                    "POST",
+                    "/api/save",
+                    {"brain": "jev"},
+                    config_path=cfg_path,
+                )
+                self.assertEqual(st_save2, 200)
+                saved = load_user_config(cfg_path)
+                self.assertEqual(saved["audit_scenario_prompts"], {"enforce-grant": custom_enforce})
+
+                # 5. apply_runtime_config propagates overrides to HMJEV_AUDIT_SCENARIO_PROMPTS
+                old_env = os.environ.copy()
+                try:
+                    os.environ.pop("HMJEV_AUDIT_SCENARIO_PROMPTS", None)
+                    os.environ.pop("HMJEV_AUDIT_FOCUS", None)
+                    apply_runtime_config(dotenv_files=(), config_path=cfg_path)
+                    self.assertEqual(os.environ.get("HMJEV_AUDIT_FOCUS"), "隐私弹窗")
+                    self.assertEqual(
+                        json.loads(os.environ["HMJEV_AUDIT_SCENARIO_PROMPTS"]),
+                        {"enforce-grant": custom_enforce},
+                    )
+                    self.assertEqual(resolve_scenario_focus("enforce-grant", None), custom_enforce)
+                    self.assertEqual(
+                        resolve_scenario_focus("clipboard-leak", None),
+                        defaults["clipboard-leak"],
+                    )
+                finally:
+                    os.environ.clear()
+                    os.environ.update(old_env)
+
 
 if __name__ == "__main__":
     unittest.main()

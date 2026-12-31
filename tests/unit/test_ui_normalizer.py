@@ -530,7 +530,7 @@ class TestUiNormalizer(unittest.TestCase):
         self.assertIn("¥298起", card.text)
         self.assertTrue(card.selected)
         self.assertIn("selected", card.to_compact_str())
-        self.assertIn("[sel]", card.to_jev_label())
+        self.assertIn("[已选中]", card.to_jev_label())
 
         # 3. Large WebView with only 2 outer shell buttons preserves visual fallback
         web_shell = {

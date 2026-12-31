@@ -366,6 +366,37 @@ class TestAuditScenarios(unittest.TestCase):
         self.assertIn("拍立淘", focus)
         self.assertIn("DONE", focus)
 
+    def test_resolve_scenario_focus_uses_custom_config_and_env_overrides(self) -> None:
+        import json
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            cfg_path.write_text(
+                json.dumps({"audit_scenario_prompts": {"enforce-grant": "自定义拒权规则"}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                resolve_scenario_focus("enforce-grant", "额外焦点", config_path=cfg_path),
+                "自定义拒权规则 额外焦点",
+            )
+            with patch.dict(
+                os.environ,
+                {"HMJEV_AUDIT_SCENARIO_PROMPTS": json.dumps({"general": "环境变量通用提示"}, ensure_ascii=False)},
+                clear=False,
+            ):
+                self.assertEqual(
+                    resolve_scenario_focus("general", None),
+                    "环境变量通用提示",
+                )
+                self.assertEqual(
+                    resolve_scenario_focus("general", "我的 设置"),
+                    "环境变量通用提示 我的 设置",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

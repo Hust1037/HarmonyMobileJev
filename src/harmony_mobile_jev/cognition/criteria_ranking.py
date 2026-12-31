@@ -288,6 +288,36 @@ def _is_center_blocked_by_inner_clickable(screen: NormalizedScreen, target: UIEl
     return False
 
 
+def _is_redundant_row_radio(screen: NormalizedScreen, el: UIElement) -> bool:
+    """True when an unnamed Radio/Checkbox duplicates a labeled same-row clickable with the same checked state."""
+    if el.editable or el.node_type.split(".")[-1] not in {"Radio", "Checkbox"}:
+        return False
+    el_lbl = _PUA_GLYPH_RE.sub("", f"{el.text or ''} {el.hint or ''} {el.description or ''}").strip()
+    if el_lbl:
+        return False
+    cx, cy = el.bounds.center
+    wide_row_min = int(screen.screen_width * 0.35) if screen.screen_width > 0 else 0
+    for other in screen.elements:
+        if other.index == el.index or not other.enabled or not other.clickable or other.editable:
+            continue
+        if other.checked != el.checked:
+            continue
+        other_lbl = _PUA_GLYPH_RE.sub("", f"{other.text or ''} {other.hint or ''} {other.description or ''}").strip()
+        if not other_lbl:
+            continue
+        row_tol = max(36, int(max(other.bounds.height, el.bounds.height) * 0.6))
+        if abs(other.bounds.center[1] - cy) > row_tol:
+            continue
+        encloses_center = (
+            other.bounds.left <= cx <= other.bounds.right
+            and other.bounds.top <= cy <= other.bounds.bottom
+        )
+        is_wide_row = wide_row_min > 0 and other.bounds.width >= wide_row_min
+        if encloses_center or is_wide_row:
+            return True
+    return False
+
+
 def build_jev_candidates(
     screen: NormalizedScreen,
     *,
@@ -307,6 +337,10 @@ def build_jev_candidates(
     ]
     if not interactive:
         return {}
+    if len(interactive) > 1:
+        deduped = [el for el in interactive if not _is_redundant_row_radio(screen, el)]
+        if deduped:
+            interactive = deduped
     wants_long_press = bool(goal and re.search(r"(?:长按|long[\s_-]*press)", goal, re.IGNORECASE))
     if not wants_long_press and len(interactive) > 1:
         unblocked = [el for el in interactive if not _is_center_blocked_by_inner_clickable(screen, el)]
