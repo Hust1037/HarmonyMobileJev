@@ -23,6 +23,8 @@ WORKBENCH_SCRIPT = r"""<script>
     hoveredIdx: null,
     sse: null,
     previewTimer: null,
+    scenarioMap: {},
+    promptDrafts: {},
   };
 
   function esc(v) {
@@ -639,9 +641,85 @@ WORKBENCH_SCRIPT = r"""<script>
     }, 1200);
   }
 
+  function flashPromptMsg(text, isErr) {
+    const el = $("promptSaveMsg");
+    if (!el) return;
+    el.style.color = isErr ? "#b91c1c" : "#15803d";
+    el.textContent = text;
+    clearTimeout(window._promptMsgTimer);
+    if (text) window._promptMsgTimer = setTimeout(() => { el.textContent = ""; }, 2600);
+  }
+
+  function syncPromptBarForScenario(scenId) {
+    const meta = state.scenarioMap[scenId];
+    const ta = $("scenarioPromptInput");
+    const desc = $("promptDesc");
+    const badge = $("promptBadge");
+    if (!meta || !ta || !desc || !badge) return;
+    const draft = state.promptDrafts[scenId];
+    const val = draft !== undefined ? draft : (meta.effective_prompt || meta.default_prompt || "");
+    ta.value = val;
+    const defVal = String(meta.default_prompt || "").trim();
+    const curVal = String(val || "").trim();
+    const isCustom = Boolean(curVal) && curVal !== defVal;
+    badge.textContent = isCustom ? "已自定义" : "默认";
+    badge.className = "badge " + (isCustom ? "jev" : "rule");
+    desc.textContent = meta.label + " (" + meta.id + ") · " + (meta.description || "") + " — 改动后点「启动运行」立即生效，点「保存默认」写入配置。";
+  }
+
+  function applyPromptsResponse(data) {
+    const list = (data && data.scenarios) || [];
+    state.scenarioMap = {};
+    list.forEach((item) => {
+      state.scenarioMap[item.id] = item;
+      state.promptDrafts[item.id] = item.effective_prompt || item.default_prompt || "";
+    });
+    const sel = $("scenarioSel");
+    if (sel && list.length) {
+      const prev = sel.value || "enforce-grant";
+      Array.from(sel.options).forEach((opt) => {
+        const meta = state.scenarioMap[opt.value];
+        if (meta) opt.textContent = meta.id + " · " + meta.label;
+      });
+      sel.value = state.scenarioMap[prev] ? prev : list[0].id;
+      syncPromptBarForScenario(sel.value);
+    }
+  }
+
+  async function loadScenarioPrompts() {
+    try {
+      const r = await fetch("/api/prompts");
+      if (!r.ok) return;
+      const d = await r.json();
+      applyPromptsResponse(d);
+    } catch (_) {}
+  }
+
+  async function saveScenarioPrompt(resetToDefault) {
+    const scen = $("scenarioSel").value;
+    const promptVal = resetToDefault ? "" : $("scenarioPromptInput").value.trim();
+    try {
+      const r = await fetch("/api/prompts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenario: scen, prompt: promptVal }),
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) {
+        flashPromptMsg(d.error || "保存失败", true);
+        return;
+      }
+      applyPromptsResponse(d);
+      flashPromptMsg(resetToDefault ? "已恢复默认" : "已保存为默认", false);
+    } catch (e) {
+      flashPromptMsg("保存失败: " + e, true);
+    }
+  }
+
   async function startRun() {
     showErr("");
     const mode = $("modeSel").value;
+    const scenPromptEl = $("scenarioPromptInput");
     const payload = {
       mode,
       driver: $("driverSel").value,
@@ -649,6 +727,7 @@ WORKBENCH_SCRIPT = r"""<script>
       bundle: $("bundleInput").value.trim(),
       goal: $("goalInput").value.trim(),
       scenario: $("scenarioSel").value,
+      scenario_prompt: scenPromptEl ? scenPromptEl.value.trim() : "",
       brain: $("brainSel").value,
       focus: $("focusInput").value.trim(),
       steps: Number($("stepsInput").value || 30),
@@ -677,8 +756,20 @@ WORKBENCH_SCRIPT = r"""<script>
     $("goalField").style.display = isGoal ? "flex" : "none";
     $("scenarioField").style.display = isGoal ? "none" : "flex";
     $("focusField").style.display = isGoal ? "none" : "flex";
+    if ($("promptBar")) $("promptBar").style.display = isGoal ? "none" : "flex";
     $("targetLbl").textContent = isGoal ? "起始包" : "包名";
   });
+  $("scenarioSel").addEventListener("change", (e) => {
+    syncPromptBarForScenario(e.target.value);
+    flashPromptMsg("", false);
+  });
+  $("scenarioPromptInput").addEventListener("input", (e) => {
+    const scen = $("scenarioSel").value;
+    state.promptDrafts[scen] = e.target.value;
+    syncPromptBarForScenario(scen);
+  });
+  $("savePromptBtn").addEventListener("click", () => saveScenarioPrompt(false));
+  $("resetPromptBtn").addEventListener("click", () => saveScenarioPrompt(true));
   $("startBtn").addEventListener("click", startRun);
   $("stopBtn").addEventListener("click", stopRun);
   $("refreshDevBtn").addEventListener("click", refreshDevices);
@@ -711,6 +802,7 @@ WORKBENCH_SCRIPT = r"""<script>
 
   // Boot
   hydrateSession();
+  loadScenarioPrompts();
   refreshDevices();
   refreshTraces();
   connectSSE();

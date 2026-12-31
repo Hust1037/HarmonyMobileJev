@@ -242,6 +242,7 @@ class HarmonyMobileJevAgent:
         focus: str | None = None,
         time_budget_sec: float | None = None,
         scenario: str = "general",
+        scenario_prompt: str | None = None,
     ) -> RunResult:
         try:
             return run_security_audit_loop(
@@ -251,6 +252,7 @@ class HarmonyMobileJevAgent:
                 focus=focus,
                 time_budget_sec=time_budget_sec,
                 scenario=scenario,
+                scenario_prompt=scenario_prompt,
             )
         finally:
             self._cleanup_ondemand_tmp()

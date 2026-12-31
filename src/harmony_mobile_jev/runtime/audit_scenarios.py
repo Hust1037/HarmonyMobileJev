@@ -141,10 +141,15 @@ def resolve_scenario_focus(
     user_focus: str | None,
     *,
     config_path: Path | None = None,
+    base_override: str | None = None,
 ) -> str:
     scen = normalize_scenario_name(scenario)
-    custom_map = load_custom_scenario_prompts(config_path)
-    base = custom_map.get(scen) or _SCENARIO_FOCUS.get(scen, "")
+    override = (base_override or "").strip()
+    if override:
+        base = override
+    else:
+        custom_map = load_custom_scenario_prompts(config_path)
+        base = custom_map.get(scen) or _SCENARIO_FOCUS.get(scen, "")
     custom = (user_focus or "").strip()
     if base and custom:
         return f"{base} {custom}"

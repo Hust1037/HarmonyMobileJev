@@ -77,6 +77,26 @@ WORKBENCH_HTML_HEAD_AND_BODY = r"""<!DOCTYPE html>
   button.danger { background: #fee2e2; border-color: #fca5a5; color: #991b1b; font-weight: 600; }
   button.danger:hover:not(:disabled) { background: #fecaca; }
 
+  .prompt-bar {
+    display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px;
+    padding: 7px 14px; background: var(--surface-alt); border-bottom: 1px solid var(--border); flex-shrink: 0;
+  }
+  .prompt-meta {
+    display: flex; align-items: center; gap: 6px; padding-top: 6px; flex-shrink: 0;
+    color: var(--ink-2); font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  }
+  .prompt-editor { flex: 1; min-width: 260px; display: flex; flex-direction: column; gap: 3px; }
+  textarea#scenarioPromptInput {
+    width: 100%; min-height: 44px; max-height: 120px; resize: vertical;
+    padding: 6px 9px; border: 1px solid var(--border); border-radius: 5px;
+    font-size: 12px; line-height: 1.45; font-family: var(--sans);
+    background: var(--surface); color: var(--ink);
+  }
+  textarea#scenarioPromptInput:focus { outline: 2px solid rgba(37,99,235,.2); border-color: var(--accent); }
+  .prompt-desc { font-size: 11px; color: var(--muted); }
+  .prompt-actions { display: flex; align-items: center; gap: 6px; padding-top: 6px; flex-shrink: 0; }
+  .prompt-msg { font-size: 11px; color: #15803d; white-space: nowrap; }
+
   /* KPI Strip */
   .kpi-bar {
     background: var(--surface-alt); border-bottom: 1px solid var(--border);
@@ -338,6 +358,22 @@ WORKBENCH_HTML_HEAD_AND_BODY = r"""<!DOCTYPE html>
       <label>回放</label>
       <select id="traceSel" class="w-trace"><option value="">-- 当前实时 / 选择历史轨迹 --</option></select>
       <button id="refreshTracesBtn" type="button" title="刷新历史轨迹">↻</button>
+    </div>
+  </div>
+
+  <div id="promptBar" class="prompt-bar">
+    <div class="prompt-meta">
+      <span>任务提示词</span>
+      <span id="promptBadge" class="badge rule">默认</span>
+    </div>
+    <div class="prompt-editor">
+      <textarea id="scenarioPromptInput" rows="2" placeholder="根据当前场景自由输入/修改提示词（点「启动运行」立即生效；点「保存默认」持久化到配置）"></textarea>
+      <div id="promptDesc" class="prompt-desc"></div>
+    </div>
+    <div class="prompt-actions">
+      <button id="savePromptBtn" type="button" title="保存为该场景的默认提示词">💾 保存默认</button>
+      <button id="resetPromptBtn" type="button" title="恢复该场景的内置默认提示词">↺ 恢复默认</button>
+      <span id="promptSaveMsg" class="prompt-msg"></span>
     </div>
   </div>
 

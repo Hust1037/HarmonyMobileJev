@@ -15,9 +15,15 @@ from typing import Any
 
 from ..cli.helpers import build_driver, build_jev, build_llm, resolve_context_window, resolve_vision_flags
 from ..cli.setup_service import list_online_devices
-from ..core.config import apply_runtime_config
+from ..core.config import apply_runtime_config, load_user_config, save_user_config
 from ..execution.drivers.hdc_driver import HdcUitestDriver
 from ..runtime.agent import HarmonyMobileJevAgent
+from ..runtime.audit_scenarios import (
+    AUDIT_SCENARIO_META,
+    get_default_scenario_focus_map,
+    load_custom_scenario_prompts,
+    normalize_scenario_name,
+)
 from .trace_store import rewrite_step_media_urls, to_trace_file_url
 
 _PRESET_APPS = (
@@ -102,8 +108,9 @@ def _build_args_namespace(params: dict[str, Any]) -> argparse.Namespace:
 class WorkbenchSessionManager:
     """Manages active Web Workbench execution, live SSE subscribers, and frame previews."""
 
-    def __init__(self, traces_root: Path | None = None) -> None:
+    def __init__(self, traces_root: Path | None = None, config_path: Path | None = None) -> None:
         self.traces_root = Path(traces_root) if traces_root is not None else Path("traces")
+        self.config_path = config_path
         self._lock = threading.RLock()
         self._frame_lock = threading.Lock()
         self._subscribers: list[queue.Queue[str]] = []
@@ -122,6 +129,7 @@ class WorkbenchSessionManager:
             "mode": "audit",
             "brain": "hybrid",
             "scenario": "enforce-grant",
+            "scenario_prompt": "",
             "goal": "",
             "bundle": "",
             "driver": "hmdriver2",
@@ -134,6 +142,72 @@ class WorkbenchSessionManager:
             "latest_screen_size": [1260, 2720],
             "latest_som_boxes": [],
         }
+
+    def get_scenario_prompts(self) -> dict[str, Any]:
+        default_map = get_default_scenario_focus_map()
+        custom_map = load_custom_scenario_prompts(self.config_path)
+        return {
+            "ok": True,
+            "scenarios": [
+                {
+                    **meta,
+                    "default_prompt": default_map.get(meta["id"], ""),
+                    "custom_prompt": custom_map.get(meta["id"], ""),
+                    "effective_prompt": custom_map.get(meta["id"]) or default_map.get(meta["id"], ""),
+                    "customized": bool(
+                        custom_map.get(meta["id"])
+                        and custom_map.get(meta["id"]) != default_map.get(meta["id"], "")
+                    ),
+                }
+                for meta in AUDIT_SCENARIO_META
+            ],
+        }
+
+    def save_scenario_prompt(self, payload: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        default_map = get_default_scenario_focus_map()
+        current = load_user_config(self.config_path)
+        raw_existing = current.get("audit_scenario_prompts")
+        prompt_map: dict[str, str] = {}
+        if isinstance(raw_existing, dict):
+            for k, v in raw_existing.items():
+                nk = str(k or "").strip().lower().replace("_", "-")
+                sv = str(v or "").strip()
+                if nk in default_map and sv and sv != default_map[nk]:
+                    prompt_map[nk] = sv
+
+        saved_scenario = ""
+        if isinstance(payload.get("prompts"), dict):
+            for raw_k, raw_v in payload["prompts"].items():
+                nk = str(raw_k or "").strip().lower().replace("_", "-")
+                if nk not in default_map:
+                    continue
+                val = str(raw_v or "").strip()
+                if val and val != default_map[nk]:
+                    prompt_map[nk] = val
+                else:
+                    prompt_map.pop(nk, None)
+        else:
+            raw_scen = str(payload.get("scenario") or "").strip().lower().replace("_", "-")
+            if raw_scen not in default_map:
+                return False, {"ok": False, "error": f"未知场景：{raw_scen or '(empty)'}"}
+            saved_scenario = normalize_scenario_name(raw_scen)
+            val = str(payload.get("prompt") or "").strip()
+            if val and val != default_map[saved_scenario]:
+                prompt_map[saved_scenario] = val
+            else:
+                prompt_map.pop(saved_scenario, None)
+
+        if prompt_map:
+            current["audit_scenario_prompts"] = prompt_map
+        else:
+            current.pop("audit_scenario_prompts", None)
+        save_user_config(current, self.config_path)
+        if self.config_path is None:
+            if prompt_map:
+                os.environ["HMJEV_AUDIT_SCENARIO_PROMPTS"] = json.dumps(prompt_map, ensure_ascii=False)
+            else:
+                os.environ.pop("HMJEV_AUDIT_SCENARIO_PROMPTS", None)
+        return True, {**self.get_scenario_prompts(), "saved_scenario": saved_scenario}
 
     # ------------------------------------------------------------------
     # SSE subscription & broadcast
@@ -257,6 +331,7 @@ class WorkbenchSessionManager:
                 "mode": mode,
                 "brain": str(params.get("brain") or "hybrid"),
                 "scenario": str(params.get("scenario") or "enforce-grant"),
+                "scenario_prompt": str(params.get("scenario_prompt") or "").strip(),
                 "goal": str(params.get("goal") or ""),
                 "bundle": str(params.get("bundle") or "com.gaosheng.mall"),
                 "driver": str(params.get("driver") or "hmdriver2"),
@@ -329,12 +404,14 @@ class WorkbenchSessionManager:
                 budget_raw = params.get("budget")
                 budget = float(budget_raw) if budget_raw not in (None, "", 0, "0") else None
                 scenario = str(params.get("scenario") or "enforce-grant").strip()
+                scenario_prompt = (str(params.get("scenario_prompt") or "").strip() or None)
                 res = agent.run_security_audit(
                     bundle_name=bundle,
                     ability_name=ability,
                     focus=focus,
                     time_budget_sec=budget,
                     scenario=scenario,
+                    scenario_prompt=scenario_prompt,
                 )
             else:
                 goal = str(params.get("goal") or "").strip() or "打开设置"

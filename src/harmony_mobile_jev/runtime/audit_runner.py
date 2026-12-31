@@ -62,9 +62,14 @@ class _AuditRuntime:
             agent._emit("finding", step=finding.step, finding=finding)
 
 
-def _build_audit_goal(bundle_name: str, focus: str | None, scenario: str = "general") -> tuple[str, str]:
+def _build_audit_goal(
+    bundle_name: str,
+    focus: str | None,
+    scenario: str = "general",
+    scenario_prompt: str | None = None,
+) -> tuple[str, str]:
     raw_focus = focus if focus is not None else os.getenv("HMJEV_AUDIT_FOCUS", "")
-    audit_focus = resolve_scenario_focus(scenario, raw_focus)
+    audit_focus = resolve_scenario_focus(scenario, raw_focus, base_override=scenario_prompt)
     if audit_focus:
         return f"安全动态触发遍历：{bundle_name}（焦点：{audit_focus}）", audit_focus
     return f"安全动态触发遍历：{bundle_name}", ""
@@ -259,10 +264,11 @@ def _post_step_stop_reason(
 def run_security_audit_loop(
     agent: HarmonyMobileJevAgent, *, bundle_name: str, ability_name: str = "EntryAbility",
     focus: str | None = None, time_budget_sec: float | None = None, scenario: str = "general",
+    scenario_prompt: str | None = None,
 ) -> RunResult:
     """High-speed security trigger traversal: Jev fast path -> L2a LLM rescue."""
     scen = normalize_scenario_name(scenario)
-    goal, audit_focus = _build_audit_goal(bundle_name, focus, scen)
+    goal, audit_focus = _build_audit_goal(bundle_name, focus, scen, scenario_prompt=scenario_prompt)
     rt = _init_audit_runtime(agent, bundle_name, ability_name, scen)
     stop_reason = "max_steps_reached"
 

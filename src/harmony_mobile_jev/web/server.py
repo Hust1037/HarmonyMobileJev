@@ -66,6 +66,8 @@ def dispatch_workbench_request(
             return _json_response(HTTPStatus.OK, {"ok": True, "apps": manager.list_apps(serial=serial)})
         if path == "/api/traces":
             return _json_response(HTTPStatus.OK, {"ok": True, "traces": list_traces(manager.traces_root)})
+        if path == "/api/prompts":
+            return _json_response(HTTPStatus.OK, manager.get_scenario_prompts())
         if path.startswith("/api/traces/"):
             rest = path[len("/api/traces/") :]
             if "/file/" in rest:
@@ -96,6 +98,9 @@ def dispatch_workbench_request(
             return _json_response(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, res)
         if path == "/api/run/stop":
             return _json_response(HTTPStatus.OK, manager.stop_run())
+        if path == "/api/prompts":
+            ok, res = manager.save_scenario_prompt(payload)
+            return _json_response(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, res)
         return _json_response(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
 
     return _json_response(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "Method not allowed"})

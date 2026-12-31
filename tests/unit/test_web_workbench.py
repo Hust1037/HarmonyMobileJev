@@ -222,6 +222,82 @@ class TestWebWorkbench(unittest.TestCase):
         self.assertTrue(args.no_browser)
         self.assertEqual(args.traces_dir, "my_traces")
 
+    def test_prompts_api_and_per_run_scenario_prompt_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_path = tmp_path / "config.json"
+            mgr = WorkbenchSessionManager(traces_root=tmp_path / "traces", config_path=cfg_path)
+
+            # 1. HTML exposes the inline prompt editor bar controls
+            st_html, _, raw_html = dispatch_workbench_request("GET", "/", manager=mgr)
+            self.assertEqual(st_html, 200)
+            html = raw_html.decode("utf-8")
+            for token in ("promptBar", "scenarioPromptInput", "savePromptBtn", "resetPromptBtn"):
+                self.assertIn(token, html)
+
+            # 2. GET /api/prompts returns all 6 scenarios with defaults
+            st_get, _, raw_get = dispatch_workbench_request("GET", "/api/prompts", manager=mgr)
+            self.assertEqual(st_get, 200)
+            data_get = json.loads(raw_get.decode("utf-8"))
+            self.assertTrue(data_get["ok"])
+            self.assertEqual(len(data_get["scenarios"]), 6)
+            by_id = {s["id"]: s for s in data_get["scenarios"]}
+            self.assertFalse(by_id["enforce-grant"]["customized"])
+            self.assertEqual(
+                by_id["enforce-grant"]["effective_prompt"],
+                by_id["enforce-grant"]["default_prompt"],
+            )
+
+            # 3. POST /api/prompts saves custom prompt to config.json and resets when empty
+            custom_text = "自定义工作台拒权提示词：若不允许已选中直接点确定"
+            st_save, _, raw_save = dispatch_workbench_request(
+                "POST",
+                "/api/prompts",
+                {"scenario": "enforce-grant", "prompt": custom_text},
+                manager=mgr,
+            )
+            self.assertEqual(st_save, 200)
+            saved_data = json.loads(raw_save.decode("utf-8"))
+            saved_enforce = {s["id"]: s for s in saved_data["scenarios"]}["enforce-grant"]
+            self.assertTrue(saved_enforce["customized"])
+            self.assertEqual(saved_enforce["effective_prompt"], custom_text)
+
+            st_reset, _, raw_reset = dispatch_workbench_request(
+                "POST",
+                "/api/prompts",
+                {"scenario": "enforce-grant", "prompt": ""},
+                manager=mgr,
+            )
+            self.assertEqual(st_reset, 200)
+            reset_enforce = {s["id"]: s for s in json.loads(raw_reset.decode("utf-8"))["scenarios"]}["enforce-grant"]
+            self.assertFalse(reset_enforce["customized"])
+
+            # 4. POST /api/run/start with per-run scenario_prompt overrides goal focus immediately
+            override_prompt = "自定义单次测试提示词"
+            st_run, _, raw_run = dispatch_workbench_request(
+                "POST",
+                "/api/run/start",
+                {
+                    "mode": "audit",
+                    "driver": "mock",
+                    "mock_scenario": "compliant",
+                    "brain": "jev",
+                    "bundle": "com.demo.harmonyshop",
+                    "scenario": "enforce-grant",
+                    "scenario_prompt": override_prompt,
+                    "steps": 2,
+                },
+                manager=mgr,
+            )
+            self.assertEqual(st_run, 200)
+            self.assertTrue(json.loads(raw_run.decode("utf-8"))["ok"])
+            deadline = time.monotonic() + 8.0
+            while mgr.status != "idle" and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(mgr.status, "idle")
+            snap = mgr.get_snapshot()
+            self.assertIn(override_prompt, snap["active_run"]["summary"]["goal"])
+
 
 if __name__ == "__main__":
     unittest.main()
