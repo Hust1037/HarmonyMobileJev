@@ -209,6 +209,8 @@ class UIElement:
             clean_id = self.element_id if (self.element_id and not _is_synthetic_element_id(self.element_id)) else ""
             raw_label = f"icon({hint_tok})" if hint_tok else (clean_id or "(icon)")
         label = compact_pipe_text(raw_label, max_len=max_text_len)
+        if label.strip() in {"✕", "×", "✖", "✗", "✘", "╳"}:
+            label = f"关闭/取消({label.strip()})"
         prefix = ""
         if self.editable:
             prefix = "in:"

@@ -31,6 +31,9 @@ _SYSTEM_OVERLAY_RE = re.compile(
 _CLIPBOARD_PERM_RE = re.compile(r"(?:粘贴板|剪贴板|pasteboard)", re.IGNORECASE)
 _PRIVACY_HELP_LINK_RE = re.compile(r"(?:进一步了解|隐私说明|权限说明|了解详情)\s*$")
 _PRIVACY_CONTEXT_RE = re.compile(r"(?:仅可访问|图库|相册|隐私|权限|个人信息|数据安全|安全访问)")
+_THIRD_PARTY_AUTH_JUMP_RE = re.compile(
+    r"(?:前往|去|立即)(?:淘宝|天猫|京东|拼多多|抖音|快手|微信|支付宝|美团|微博)(?:授权|绑定|登录)"
+)
 _BLOCKED_EFFECTS = frozenset({"noop", "blind", "failed", "oscillation_2", "toggled"})
 
 
@@ -90,6 +93,11 @@ def _is_reusable_dismiss(el: UIElement, screen: NormalizedScreen) -> bool:
     return bool(lbl and _DISMISS_RE.match(lbl))
 
 
+def _is_third_party_auth_jump(el: UIElement) -> bool:
+    blob = f"{el.text or ''} {el.description or ''}".strip()
+    return bool(blob and _THIRD_PARTY_AUTH_JUMP_RE.search(blob))
+
+
 def _action_target_meta(
     screen: NormalizedScreen, action: AgentAction
 ) -> tuple[str, str, tuple[int, int] | None]:
@@ -109,6 +117,7 @@ class AuditCoverageTracker:
 
     target_bundle: str
     launcher_bundles: frozenset[str] = frozenset()
+    allow_third_party_auth_jump: bool = False
     ledger: TransitionLedger = field(default_factory=TransitionLedger)
     pages: dict[tuple[str, str], PageCoverage] = field(default_factory=dict)
     visited_fps: set[str] = field(default_factory=set)
@@ -270,6 +279,7 @@ class AuditCoverageTracker:
             if (
                 ((sid in blocked or in_cooled) and not _is_reusable_dismiss(el, screen))
                 or _is_destructive_element(el)
+                or (not self.allow_third_party_auth_jump and _is_third_party_auth_jump(el))
             ):
                 out.add(el.index)
         return out

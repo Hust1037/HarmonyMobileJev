@@ -312,6 +312,14 @@ class GenerativeLLMClient:
             force_vision=force_vision,
             allow_fallback_xy_only_with_vision=True,
         )
+        self._last_prompt_debug = {
+            "role": role,
+            "mode": mode,
+            "system_prompt": sys_prompt,
+            "user_prompt": user_prompt,
+            "used_vision": bool(use_vision),
+            "screenshot_path": str(screenshot_path) if screenshot_path else None,
+        }
         allow_tap_xy = bool(use_vision)
         allow_app_launch = bool(installed_apps) or (role == "manager" and mode != "audit")
         tool_spec = build_mobile_action_tool(

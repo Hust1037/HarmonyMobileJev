@@ -95,6 +95,8 @@ class HarmonyMobileJevAgent:
         danger_keywords: str | tuple[str, ...] | None = None,
         danger_policy: str | None = None,
         jev_single_choice: bool | None = None,
+        capture_inspector: bool = False,
+        stop_event: Any | None = None,
     ) -> None:
         if brain not in {"jev", "llm", "hybrid"}:
             raise ValueError(f"Unsupported brain mode: {brain}")
@@ -116,6 +118,9 @@ class HarmonyMobileJevAgent:
         self.jev_images = jev_images
         self.capture_screenshots = capture_screenshots or jev_images
         self.allow_ondemand_screenshots = bool(allow_ondemand_screenshots)
+        self.capture_inspector = bool(capture_inspector) or _env_flag("HMJEV_WEB_INSPECTOR")
+        self.stop_event = stop_event
+        self._step_inspector_buf: dict[str, Any] = {}
         self.trace_dir = trace_dir
         self.noul_threshold = noul_threshold
         self.on_event = on_event
@@ -278,6 +283,10 @@ class HarmonyMobileJevAgent:
             foreground_ability=fg_ability,
             max_elements=norm_max_elements,
         )
+        if self.capture_inspector:
+            from ..web.som_data import build_step_inspector_base
+
+            self._step_inspector_buf = build_step_inspector_base(screen)
         t2 = time.perf_counter()
         return screen, (t2 - t0) * 1000.0, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0
 

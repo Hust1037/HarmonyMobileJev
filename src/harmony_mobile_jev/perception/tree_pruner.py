@@ -550,6 +550,8 @@ def evaluate_node_emission(
         and (
             (bounds.bottom <= int(screen_h * 0.04) and (not (info["clickable"] or editable) or info["node_bundle"] == "com.ohos.systemui"))
             or (bounds.center[1] <= int(screen_h * 0.036) and bounds.bottom <= int(screen_h * 0.048) and not editable)
+            or (node_type == "__Common__" and bounds.center[1] <= int(screen_h * 0.055) and bounds.bottom <= int(screen_h * 0.075) and not editable)
+            or "长按时间切换显示格式" in effective_text
             or effective_text.lower() in SYSTEM_OVERLAY_TEXTS
         )
     )

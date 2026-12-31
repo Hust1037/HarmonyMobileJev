@@ -19,6 +19,7 @@ def build_cli_parser(
     cmd_dump: Any,
     cmd_run: Any,
     cmd_audit: Any,
+    cmd_web: Any = None,
 ) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hmjev",
@@ -198,5 +199,15 @@ def build_cli_parser(
     p_audit.add_argument("--delay", type=float, default=0.4, help="每步操作后等待秒数")
     p_audit.add_argument("--trace-dir", help="轨迹与 HTML 报告输出目录")
     p_audit.set_defaults(func=cmd_audit)
+
+    if cmd_web is not None:
+        p_web = sub.add_parser(
+            "web",
+            help="启动本地实时可视化决策工作台（左轨迹提示词 + 右实时手机画面与交互式 SoM 标注）",
+        )
+        p_web.add_argument("--port", type=int, default=8766, help="Web 工作台监听端口（默认 8766）")
+        p_web.add_argument("--no-browser", action="store_true", help="启动服务但不自动打开浏览器")
+        p_web.add_argument("--traces-dir", default="traces", help="轨迹与截图目录（默认 traces）")
+        p_web.set_defaults(func=cmd_web)
 
     return parser

@@ -78,6 +78,9 @@ def run_manager_loop(
     success = False
     stop_reason = "max_steps_reached"
     for step_num in range(1, agent.max_steps + 1):
+        if agent.stop_event is not None and agent.stop_event.is_set():
+            stop_reason = "stopped_by_user"
+            break
         try:
             screen, shot_path, obs_ms, dump_ms, normalize_ms = observe_screen(agent, step_num)
         except Exception as exc:

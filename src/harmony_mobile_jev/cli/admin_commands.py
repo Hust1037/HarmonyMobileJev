@@ -246,6 +246,17 @@ def cmd_ui(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_web(args: argparse.Namespace) -> int:
+    from ..web import launch_workbench_web
+
+    traces_dir = Path(str(getattr(args, "traces_dir", "traces") or "traces"))
+    return launch_workbench_web(
+        port=int(getattr(args, "port", 8766)),
+        open_browser=not bool(getattr(args, "no_browser", False)),
+        traces_root=traces_dir,
+    )
+
+
 def cmd_dump(args: argparse.Namespace) -> int:
     driver, _ = build_driver(args)
     if args.bundle:

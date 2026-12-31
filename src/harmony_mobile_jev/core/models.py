@@ -168,9 +168,10 @@ class StepTrace:
     target_label: str = ""
     owner: str = ""
     screen_dump: list[str] = field(default_factory=list)
+    inspector: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "step": self.step,
             "timestamp": self.timestamp,
             "screen_fingerprint": self.screen_fingerprint,
@@ -195,6 +196,9 @@ class StepTrace:
             "screenshot_path": self.screenshot_path,
             "error": self.error,
         }
+        if self.inspector:
+            out["inspector"] = self.inspector
+        return out
 
 
 @dataclass

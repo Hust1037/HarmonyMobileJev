@@ -82,7 +82,11 @@ def _init_audit_runtime(
         reset_run_artifacts(agent.trace_dir)
     return _AuditRuntime(
         bundle_name=bundle_name, ability_name=ability_name,
-        tracker=AuditCoverageTracker(target_bundle=bundle_name, launcher_bundles=agent.LAUNCHER_BUNDLES),
+        tracker=AuditCoverageTracker(
+            target_bundle=bundle_name,
+            launcher_bundles=agent.LAUNCHER_BUNDLES,
+            allow_third_party_auth_jump=(scenario == "cookie-leak"),
+        ),
         playbook=AuditScenarioPlaybook(scenario=scenario, bundle_name=bundle_name, ability_name=ability_name),
         nav_guard=NavigationGuard(launcher_bundles=agent.LAUNCHER_BUNDLES),
         started_perf=t0, init_ms=(time.perf_counter() - t0) * 1000.0,
@@ -263,6 +267,9 @@ def run_security_audit_loop(
     stop_reason = "max_steps_reached"
 
     for step_num in range(1, agent.max_steps + 1):
+        if agent.stop_event is not None and agent.stop_event.is_set():
+            stop_reason = "stopped_by_user"
+            break
         if _budget_expired(rt, time_budget_sec):
             stop_reason = "time_budget_reached"
             break

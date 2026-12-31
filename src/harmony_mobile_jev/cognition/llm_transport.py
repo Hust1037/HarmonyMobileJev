@@ -313,6 +313,15 @@ def run_manager_decision(client: Any, kwargs: dict[str, Any]) -> LLMDecision:
         force_vision=bool(kwargs.get("force_vision", False)),
         allow_fallback_xy_only_with_vision=False,
     )
+    shot = kwargs.get("screenshot_path")
+    client._last_prompt_debug = {
+        "role": "manager",
+        "mode": mode,
+        "system_prompt": sys_prompt,
+        "user_prompt": user_prompt,
+        "used_vision": bool(use_vision),
+        "screenshot_path": str(shot) if shot else None,
+    }
     tool_spec = (
         build_final_review_tool(allow_tap_xy=bool(use_vision))
         if final_review_mode

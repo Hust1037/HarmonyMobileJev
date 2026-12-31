@@ -504,6 +504,39 @@ class TestAuditTriggerEngine(unittest.TestCase):
             )
         self.assertEqual(tracker.consecutive_scrolls, 2)
 
+    def test_close_glyph_label_and_third_party_auth_jump_exclusion(self) -> None:
+        from harmony_mobile_jev.core.models import Bounds, NormalizedScreen, UIElement
+        from harmony_mobile_jev.runtime.audit_coverage import AuditCoverageTracker
+
+        close_el = UIElement(
+            index=1, element_id="", node_type="Text", text="✕", description="",
+            clickable=True, scrollable=False, editable=False, bounds=Bounds(580, 990, 680, 1080),
+        )
+        self.assertEqual(close_el.to_jev_label(), "关闭/取消(✕)")
+
+        auth_modal = NormalizedScreen(
+            foreground_bundle="com.gaosheng.mall",
+            fingerprint="tb_auth_modal",
+            elements=[
+                close_el,
+                UIElement(
+                    index=2, element_id="", node_type="Text", text="申请淘宝授权", description="",
+                    clickable=False, scrollable=False, editable=False, bounds=Bounds(300, 1280, 960, 1340),
+                ),
+                UIElement(
+                    index=4, element_id="", node_type="Text", text="前往淘宝授权", description="",
+                    clickable=True, scrollable=False, editable=False, bounds=Bounds(260, 1460, 1000, 1560),
+                ),
+            ],
+        )
+        default_tracker = AuditCoverageTracker(target_bundle="com.gaosheng.mall", allow_third_party_auth_jump=False)
+        excl = default_tracker.excluded_indices(auth_modal)
+        self.assertIn(4, excl)
+        self.assertNotIn(1, excl)
+
+        cookie_tracker = AuditCoverageTracker(target_bundle="com.gaosheng.mall", allow_third_party_auth_jump=True)
+        self.assertNotIn(4, cookie_tracker.excluded_indices(auth_modal))
+
 
 if __name__ == "__main__":
     unittest.main()

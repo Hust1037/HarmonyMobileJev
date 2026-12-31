@@ -24,6 +24,7 @@ from .admin_commands import (
     cmd_setup,
     cmd_status,
     cmd_ui,
+    cmd_web,
 )
 from .helpers import (
     VALID_BRAINS,
@@ -210,6 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
         cmd_dump=cmd_dump,
         cmd_run=cmd_run,
         cmd_audit=cmd_audit,
+        cmd_web=cmd_web,
     )
 
 
@@ -244,6 +246,7 @@ __all__ = [
     "cmd_setup",
     "cmd_status",
     "cmd_ui",
+    "cmd_web",
     "main",
 ]
 

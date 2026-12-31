@@ -81,6 +81,27 @@ def encode_shot_for_jev(enabled: bool, shot_path: str | None) -> list[str] | Non
         return None
 
 
+def _build_jev_debug_payload(
+    resp: Any, state_payload: str | dict[str, Any], questions: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    choices_out: dict[str, Any] = {}
+    for k, v in (getattr(resp, "choices", None) or {}).items():
+        probs = sorted((getattr(v, "probabilities", None) or {}).items(), key=lambda kv: -float(kv[1]))[:12]
+        choices_out[str(k)] = {
+            "choice": str(getattr(v, "choice", "")),
+            "confidence": round(float(getattr(v, "confidence", 0.0) or 0.0), 4),
+            "probabilities": {str(ck): round(float(cv), 4) for ck, cv in probs},
+        }
+    return {
+        "model": str(getattr(resp, "model", "")),
+        "input_tokens": int(getattr(resp, "input_tokens", 0) or 0),
+        "latency_ms": round(float(getattr(resp, "latency_ms", 0.0) or 0.0), 1),
+        "state": state_payload,
+        "questions": questions,
+        "choices": choices_out,
+    }
+
+
 def call_jev_with_retry(
     agent: HarmonyMobileJevAgent,
     state_payload: str | dict[str, Any],
@@ -91,14 +112,22 @@ def call_jev_with_retry(
     assert agent.jev is not None
     shot_imgs = encode_shot_for_jev(agent.jev_images, shot_path)
     kwargs: dict[str, Any] = {"images": shot_imgs, "enable_images": True} if shot_imgs else {}
+    used_state, used_qs = state_payload, questions
     try:
-        return agent.jev.system_one(state_payload, questions, **kwargs)
+        resp = agent.jev.system_one(used_state, used_qs, **kwargs)
     except JevClientError as exc:
         msg = str(exc)
         if "token_budget_exceeded" not in msg and "32768" not in msg:
             raise
-        compact_state, compact_qs = shrink_for_token_budget(state_payload, questions)
-        return agent.jev.system_one(compact_state, compact_qs, **kwargs)
+        used_state, used_qs = shrink_for_token_budget(state_payload, questions)
+        resp = agent.jev.system_one(used_state, used_qs, **kwargs)
+    if getattr(agent, "capture_inspector", False):
+        jev_debug = _build_jev_debug_payload(resp, used_state, used_qs)
+        buf = getattr(agent, "_step_inspector_buf", None)
+        if isinstance(buf, dict):
+            buf["jev"] = jev_debug
+        agent._emit("jev_prompt_debug", **jev_debug)
+    return resp
 
 
 def execute_and_record_step(
@@ -134,6 +163,21 @@ def execute_and_record_step(
     )
     executed, exec_ms, err = agent._execute_action(action, screen, decide_ms=decide_ms)
     target_label = target_el.to_jev_label(max_text_len=24) if target_el is not None else ""
+    inspector_snap: dict[str, Any] = {}
+    if getattr(agent, "capture_inspector", False):
+        raw_buf = getattr(agent, "_step_inspector_buf", None)
+        inspector_snap = dict(raw_buf) if isinstance(raw_buf, dict) else {}
+        if "som_boxes" not in inspector_snap or "screen_size" not in inspector_snap:
+            from ..web.som_data import build_step_inspector_base
+
+            base = build_step_inspector_base(screen)
+            inspector_snap.setdefault("screen_size", base["screen_size"])
+            inspector_snap.setdefault("som_boxes", base["som_boxes"])
+        if target_el is not None:
+            inspector_snap["tap_pixel"] = list(target_el.bounds.center)
+        elif action.tap_xy is not None:
+            inspector_snap["tap_pixel"] = list(action.tap_xy)
+        agent._step_inspector_buf = {}
     trace = StepTrace(
         step=step_num,
         timestamp=datetime.now(timezone.utc).isoformat(),
@@ -156,6 +200,7 @@ def execute_and_record_step(
         target_label=target_label,
         owner=owner or action.source,
         screen_dump=format_screen_dump_lines(screen),
+        inspector=inspector_snap,
     )
     steps.append(trace)
     if agent.trace_dir is not None:
@@ -328,6 +373,31 @@ def decide_with_llm(
             kwargs["final_review_mode"] = True
 
     dec = agent.llm.decide(**kwargs)
+    if getattr(agent, "capture_inspector", False):
+        raw_dbg = getattr(agent.llm, "_last_prompt_debug", None) or {}
+        llm_debug: dict[str, Any] = {
+            "role": role,
+            "mode": mode,
+            "model": dec.model,
+            "hybrid_hint": hybrid_hint,
+            "used_vision": bool(raw_dbg.get("used_vision", will_use_vision)),
+            "som_screenshot_path": str(effective_shot) if (will_use_vision and effective_shot) else None,
+            "system_prompt": str(raw_dbg.get("system_prompt") or "")[:6000],
+            "user_prompt": str(raw_dbg.get("user_prompt") or mob_state.screen_state)[:10000],
+            "reasoning": dec.reasoning,
+            "action": dec.action,
+            "target_index": dec.target_index,
+            "tap_xy": list(dec.tap_xy) if dec.tap_xy else None,
+            "tap_xy_normalized": bool(dec.tap_xy_normalized),
+            "raw_text": (dec.raw_text or "")[:3000],
+            "input_tokens": dec.input_tokens,
+            "output_tokens": dec.output_tokens,
+            "latency_ms": round(float(dec.latency_ms or 0.0), 1),
+        }
+        buf = getattr(agent, "_step_inspector_buf", None)
+        if isinstance(buf, dict):
+            buf["llm"] = llm_debug
+        agent._emit("llm_prompt_debug", **llm_debug)
     if dec.tap_xy is not None and getattr(dec, "tap_xy_normalized", False):
         dec.tap_xy = denormalize_tap_xy(dec.tap_xy, screen.screen_width, screen.screen_height)
         dec.tap_xy_normalized = False

@@ -266,6 +266,33 @@ class TestUiNormalizer(unittest.TestCase):
         self.assertNotIn("TabBar", types)
         self.assertEqual(texts, ["首页", "行情"])
 
+    def test_prunes_harmony_status_bar_common_clock_node(self) -> None:
+        tree = {
+            "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2844]"},
+            "children": [
+                {
+                    "attributes": {
+                        "type": "__Common__",
+                        "text": "05, :, 02|长按时间切换显示格式|:|100",
+                        "clickable": True,
+                        "bounds": "[0,20][1260,150]",
+                    },
+                    "children": [],
+                },
+                {
+                    "attributes": {
+                        "type": "Text",
+                        "text": "✕",
+                        "clickable": True,
+                        "bounds": "[590,1040][670,1120]",
+                    },
+                    "children": [],
+                },
+            ],
+        }
+        scr = normalize_harmony_layout(tree)
+        self.assertEqual([el.text for el in scr.elements], ["✕"])
+
     def test_dedups_nested_same_label_clickable_tab_keeps_inner_target(self) -> None:
         tree = {
             "attributes": {"type": "RootNode", "bounds": "[0,0][1260,2720]"},

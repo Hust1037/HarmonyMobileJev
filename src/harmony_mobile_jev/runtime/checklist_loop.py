@@ -434,6 +434,9 @@ def run_checklist_loop(agent: HarmonyMobileJevAgent, *, state: RunState) -> RunR
     spec_box = SpeculativeBox()
     try:
         for step_num in range(1, agent.max_steps + 1):
+            if agent.stop_event is not None and agent.stop_event.is_set():
+                stop_reason = "stopped_by_user"
+                break
             try:
                 screen, shot_path, obs_ms, dump_ms, normalize_ms = observe_checklist_screen(
                     agent, state=state, step_num=step_num
